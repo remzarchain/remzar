@@ -176,6 +176,12 @@ fn tx_from_spec(spec: TxSpec) -> AuditTransaction {
         sender: spec.sender,
         receiver: spec.receiver,
         amount: spec.amount,
+        public_key: None,
+        signature: None,
+        authorization_version: None,
+        genesis_hash: None,
+        sequence: None,
+        timestamp: None,
     }
 }
 
@@ -236,7 +242,7 @@ fn one_block_with_sig(sig: String) -> AuditReport {
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]

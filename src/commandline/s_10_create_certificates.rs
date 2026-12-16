@@ -59,13 +59,24 @@ impl S10CreateCertificates {
 
     fn read_line_capped(stage: &'static str, cap: usize) -> Result<String, ErrorDetection> {
         let mut s = String::new();
-        io::stdin()
+        let bytes_read = io::stdin()
             .read_line(&mut s)
             .map_err(|e| ErrorDetection::IoError {
                 message: format!("Failed to read input ({stage}): {e}"),
                 code: e.raw_os_error(),
                 source: Some(Box::new(e)),
             })?;
+
+        if bytes_read == 0 {
+            return Err(ErrorDetection::IoError {
+                message: format!("Input closed ({stage}); operation canceled."),
+                code: None,
+                source: Some(Box::new(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Standard input reached EOF.",
+                ))),
+            });
+        }
 
         if s.len() > cap {
             return Err(ErrorDetection::ValidationError {

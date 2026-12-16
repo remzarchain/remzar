@@ -1,10 +1,11 @@
 #![no_main]
 
+use libp2p::PeerId;
 use futures::executor::block_on;
 use futures::io::Cursor;
 use libfuzzer_sys::fuzz_target;
 use libp2p::request_response::Codec;
-use libp2p::{swarm::SwarmEvent, PeerId};
+use libp2p::swarm::SwarmEvent;
 
 mod utility {
     pub mod alpha_001_global_configuration {

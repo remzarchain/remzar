@@ -105,11 +105,6 @@ impl TransactionBatch {
     }
 
     pub fn sign_batch(&mut self, sk: &SigningKey) -> Result<(), ErrorDetection> {
-        if cfg!(test) {
-            self.guardian_signature = Some(vec![0xAB; ml_dsa_65::SIG_LEN]);
-            return Ok(());
-        }
-
         let serialized: Vec<Vec<u8>> = self
             .transactions
             .iter()
@@ -426,6 +421,17 @@ impl TransactionBatch {
     }
 
     pub fn deserialize(bytes: &[u8]) -> Result<Self, ErrorDetection> {
+        if bytes.len()
+            > usize::try_from(GlobalConfiguration::MAX_BLOCK_SIZE).map_err(|_| {
+                ErrorDetection::SerializationError {
+                    details: "Block size does not fit platform".into(),
+                }
+            })?
+        {
+            return Err(ErrorDetection::SerializationError {
+                details: "Batch exceeds block size limit".into(),
+            });
+        }
         let (batch, remaining): (Self, &[u8]) =
             postcard::take_from_bytes(bytes).map_err(|e| ErrorDetection::SerializationError {
                 details: format!("Deserialize TransactionBatch failed: {e}"),
@@ -437,6 +443,17 @@ impl TransactionBatch {
             });
         }
 
+        for kind in &batch.transactions {
+            kind.validate()?;
+        }
+        if postcard::to_allocvec(&batch).map_err(|e| ErrorDetection::SerializationError {
+            details: e.to_string(),
+        })? != bytes
+        {
+            return Err(ErrorDetection::SerializationError {
+                details: "Noncanonical batch encoding".into(),
+            });
+        }
         Ok(batch)
     }
 }

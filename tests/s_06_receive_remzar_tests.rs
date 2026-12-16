@@ -54,6 +54,43 @@ impl Drop for TempTree {
     }
 }
 
+fn test_signer(label: &[u8]) -> (String, fips204::ml_dsa_65::PrivateKey) {
+    use fips204::traits::{KeyGen, SerDes};
+    let seed = blake3::hash(label);
+    let (public, secret) = fips204::ml_dsa_65::KG::keygen_from_seed(seed.as_bytes());
+    (
+        remzar::utility::helper::derive_wallet_id_from_pubkey_bytes(&public.into_bytes()),
+        secret,
+    )
+}
+
+thread_local! {
+    static TEST_SIGNERS: std::cell::RefCell<std::collections::HashMap<String, fips204::ml_dsa_65::PrivateKey>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn fixture_address(label: &[u8]) -> String {
+    let (address, key) = test_signer(label);
+    TEST_SIGNERS.with(|keys| {
+        keys.borrow_mut().insert(address.clone(), key);
+    });
+    address
+}
+
+fn signed_transfer(
+    sender: String,
+    receiver: String,
+    amount: u64,
+) -> Result<Transaction, remzar::utility::alpha_002_error_detection_system::ErrorDetection> {
+    TEST_SIGNERS.with(|keys| {
+        let keys = keys.borrow();
+        let key = keys
+            .get(&sender.to_ascii_lowercase())
+            .expect("registered fixture signer");
+        Transaction::new(sender, receiver, amount, 0, key)
+    })
+}
+
 fn make_writable_recursive(path: &Path) {
     let metadata = match fs::symlink_metadata(path) {
         Ok(value) => value,
@@ -121,7 +158,7 @@ fn assert_validation_error(err: ErrorDetection) {
 }
 
 fn wallet_from_label(label: &str) -> String {
-    format!("r{}", RemzarHash::compute_bytes_hash_hex(label.as_bytes()))
+    fixture_address(label.as_bytes())
 }
 
 fn reward_txkind_bytes(receiver: &str, amount: u64, block_height: u64) -> Vec<u8> {
@@ -172,15 +209,7 @@ fn make_node_opts(data_dir: &Path) -> NodeOpts {
 }
 
 fn valid_wallet_id(seed: u8) -> String {
-    let mut address = String::with_capacity(REMZAR_WALLET_LEN);
-    address.push('r');
-
-    for index in 0usize..128usize {
-        let value = usize::from(seed).wrapping_add(index).wrapping_rem(16);
-        address.push_str(&format!("{value:x}"));
-    }
-
-    address
+    fixture_address(&[seed])
 }
 
 fn make_transfer_to(receiver: &str, amount: u64) -> Transaction {
@@ -188,14 +217,14 @@ fn make_transfer_to(receiver: &str, amount: u64) -> Transaction {
     assert_ne!(sender, receiver);
 
     assert_ok(
-        Transaction::new(sender, receiver.to_owned(), amount),
+        signed_transfer(sender, receiver.to_owned(), amount),
         "Transaction::new transfer to receiver",
     )
 }
 
 fn make_transfer_between(sender: &str, receiver: &str, amount: u64) -> Transaction {
     assert_ok(
-        Transaction::new(sender.to_owned(), receiver.to_owned(), amount),
+        signed_transfer(sender.to_owned(), receiver.to_owned(), amount),
         "Transaction::new transfer between wallets",
     )
 }
@@ -553,7 +582,7 @@ fn test_24_scan_amount_one_micro_unit_converts_to_fraction() {
 fn test_25_scan_amount_zero_raw_transfer_is_rejected_by_deserialize_validation() {
     let receiver = valid_wallet_id(33);
     let sender = valid_wallet_id(34);
-    let tx_result = Transaction::new(sender, receiver.clone(), 0);
+    let tx_result = signed_transfer(sender, receiver.clone(), 0);
 
     let err = assert_err(tx_result, "zero transaction construction");
 
@@ -929,7 +958,7 @@ fn test_49_scan_accepts_transaction_created_with_uppercase_receiver() {
     let sender = wallet_from_label("test_49_sender");
 
     let tx = assert_ok(
-        Transaction::new(sender, receiver.to_ascii_uppercase(), 300_000_000),
+        signed_transfer(sender, receiver.to_ascii_uppercase(), 300_000_000),
         "Transaction::new uppercase receiver",
     );
     let entries = vec![txkind_transfer_bytes(&tx)];
@@ -946,7 +975,7 @@ fn test_50_scan_accepts_transaction_created_with_uppercase_sender() {
     let sender = wallet_from_label("test_50_sender");
 
     let tx = assert_ok(
-        Transaction::new(sender.to_ascii_uppercase(), receiver.clone(), 400_000_000),
+        signed_transfer(sender.to_ascii_uppercase(), receiver.clone(), 400_000_000),
         "Transaction::new uppercase sender",
     );
     let entries = vec![txkind_transfer_bytes(&tx)];

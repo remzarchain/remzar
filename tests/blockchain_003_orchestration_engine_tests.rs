@@ -1,6 +1,7 @@
 #![cfg(test)]
 
 use fips204::ml_dsa_65;
+use fips204::traits::SerDes;
 use libp2p::gossipsub::IdentTopic;
 use libp2p::{Multiaddr, identity};
 use remzar::blockchain::block_001_metadata::BlockMetadata;
@@ -31,6 +32,7 @@ use remzar::runtime::p2p_006_sync_runtime::NodeOpts;
 use remzar::storage::rocksdb_005_manager::RockDBManager;
 use remzar::utility::alpha_001_global_configuration::GlobalConfiguration;
 use remzar::utility::alpha_003_detection_system::DetectionSystem;
+use remzar::utility::helper::derive_wallet_id_from_pubkey_bytes;
 use remzar::utility::send_file::FileChunkMessage;
 use std::fs;
 use std::future::Future;
@@ -175,7 +177,9 @@ fn make_harness(prefix: &str, wallet: &str) -> TestResult<Harness> {
     )));
 
     let (_verifying_key, signing_key) = ml_dsa_65::try_keygen().map_err(fmt_err)?;
-    let tm = Arc::new(TimeManager::new(TimeConfig::from_genesis_ts(1)));
+    let tm = Arc::new(TimeManager::new(TimeConfig::from_genesis_ts(
+        GlobalConfiguration::DEFAULT_USER_CHAIN_GENESIS_TIMESTAMP,
+    )));
 
     Ok(Harness {
         _temp_root: temp_root,
@@ -242,7 +246,9 @@ fn register_kind(wallet: &str) -> TestResult<TxKind> {
 }
 
 fn transfer_tx() -> TestResult<Transaction> {
-    Transaction::new(genesis_wallet(), peer_wallet(), 1).map_err(fmt_err)
+    let (public_key, signing_key) = ml_dsa_65::try_keygen().map_err(fmt_err)?;
+    let sender = derive_wallet_id_from_pubkey_bytes(&public_key.into_bytes());
+    Transaction::new(sender, peer_wallet(), 1, 0, &signing_key).map_err(fmt_err)
 }
 
 fn transfer_kind() -> TestResult<TxKind> {

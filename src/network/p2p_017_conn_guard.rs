@@ -126,12 +126,12 @@ impl ConnGuard {
     fn subnet_key(ip: IpAddr) -> SubnetKey {
         match ip {
             IpAddr::V4(v4) => {
-                let o = v4.octets();
-                SubnetKey::V4_24([o[0], o[1], o[2]])
+                let [a, b, c, _] = v4.octets();
+                SubnetKey::V4_24([a, b, c])
             }
             IpAddr::V6(v6) => {
-                let o = v6.octets();
-                SubnetKey::V6_64([o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]])
+                let [a, b, c, d, e, f, g, h, ..] = v6.octets();
+                SubnetKey::V6_64([a, b, c, d, e, f, g, h])
             }
         }
     }
@@ -183,23 +183,41 @@ impl ConnGuard {
         }
         q.push_back(now);
 
-        // Pending handshake pool cap.
-        if self.pending.len() >= self.cfg.max_handshaking && !self.pending.contains_key(&peer) {
+        let already_admitted = self.admitted.contains(&peer);
+
+        // Additional connections from an admitted peer do not occupy a
+        // pending handshake slot. New peers still obey the existing cap.
+        let needs_deadline = !already_admitted && !self.pending.contains_key(&peer);
+        if needs_deadline && self.pending.len() >= self.cfg.max_handshaking {
             return GuardDecision::Drop(DropReason::HandshakePoolFull);
         }
 
-        // Track peer state + multiplicity.
-        let st = self.peer_state.entry(peer).or_default();
-        st.conns = st.conns.saturating_add(1);
-        st.ip = Some(ip);
-        st.subnet = Some(Self::subnet_key(ip));
-
-        // Ensure it’s in pending with a deadline (if not already).
-        if !self.pending.contains_key(&peer) {
-            let deadline = match now.checked_add(self.cfg.handshake_deadline) {
-                Some(d) => d,
+        // Resolve fallible setup before changing connection accounting.
+        let deadline = if needs_deadline {
+            match now.checked_add(self.cfg.handshake_deadline) {
+                Some(deadline) => Some(deadline),
                 None => return GuardDecision::Drop(DropReason::HandshakeDeadlineOverflow),
-            };
+            }
+        } else {
+            None
+        };
+        let conns = self.peer_state.get(&peer).map(|st| st.conns).unwrap_or(0);
+        let Some(next_conns) = conns.checked_add(1) else {
+            return GuardDecision::Drop(DropReason::CounterOverflow);
+        };
+
+        let st = self.peer_state.entry(peer).or_default();
+        st.conns = next_conns;
+        if !already_admitted {
+            st.ip = Some(ip);
+            st.subnet = Some(Self::subnet_key(ip));
+        }
+        // Once admitted, retain the IP/subnet used to charge admission.
+        // An extra connection must not move those counters implicitly.
+
+        if already_admitted {
+            self.pending.remove(&peer);
+        } else if let Some(deadline) = deadline {
             self.pending.insert(peer, deadline);
         }
 
@@ -304,6 +322,12 @@ impl ConnGuard {
 
         let mut drop: Vec<PeerId> = Vec::new();
         for peer in keys {
+            // Admission is peer-wide; a stale deadline must not disconnect an
+            // already authenticated peer with another established connection.
+            if self.admitted.contains(&peer) {
+                self.pending.remove(&peer);
+                continue;
+            }
             if let Some(&deadline) = self.pending.get(&peer)
                 && now > deadline
             {

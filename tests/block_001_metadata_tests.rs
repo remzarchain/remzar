@@ -662,7 +662,7 @@ fn block_34_validate_structural_accepts_valid_non_genesis() -> TestResult {
 }
 
 #[test]
-fn block_35_validate_structural_accepts_max_reasonable_index() -> TestResult {
+fn block_35_validate_structural_accepts_former_index_limit() -> TestResult {
     let meta = valid_metadata(10_000_000_u64, 52);
 
     meta.validate_structural()?;
@@ -670,10 +670,15 @@ fn block_35_validate_structural_accepts_max_reasonable_index() -> TestResult {
 }
 
 #[test]
-fn block_36_validate_structural_rejects_index_over_limit() -> TestResult {
-    let meta = valid_metadata(10_000_001_u64, 53);
-
-    require_validation_error(meta.validate_structural(), "fields out of bounds")
+fn block_36_validate_structural_accepts_indices_above_former_limit() -> TestResult {
+    // Structural metadata validation no longer imposes a 10-million height cap.
+    // Parent continuity and schedule bounds belong to contextual validation.
+    for index in [10_000_001_u64, u64::MAX] {
+        let mut meta = valid_metadata(1, 53);
+        meta.index = index;
+        meta.validate_structural()?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -1101,20 +1106,39 @@ fn block_68_validate_timestamp_accepts_later_than_interval() -> TestResult {
 }
 
 #[test]
-fn block_69_validate_timestamp_rejects_too_soon() -> TestResult {
-    let previous_timestamp = GlobalConfiguration::MIN_TIMESTAMP_SECS;
-
+fn block_69_validate_timestamp_enforces_strict_parent_order() -> TestResult {
+    let previous_timestamp = GlobalConfiguration::MIN_TIMESTAMP_SECS + 1;
     let mut meta = valid_metadata(8, 90);
-    meta.timestamp = previous_timestamp
-        .saturating_add(GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS)
-        .saturating_sub(1);
 
-    // Current TimePolicy wording is:
-    // "block.timestamp too early: block_ts=... parent_ts=... min_delta_secs=..."
+    // Equal and decreasing timestamps are invalid.
+    for timestamp in [previous_timestamp, previous_timestamp - 1] {
+        meta.timestamp = timestamp;
+        require_validation_error(
+            meta.validate_timestamp(previous_timestamp),
+            "block.timestamp too early",
+        )?;
+    }
+
+    // A positive gap smaller than the slot cadence is valid parent ordering.
+    meta.timestamp = previous_timestamp + 1;
+    meta.validate_timestamp(previous_timestamp)?;
+    meta.timestamp = previous_timestamp + GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS - 1;
+    meta.validate_timestamp(previous_timestamp)?;
+
+    // The explicit-delta API still enforces the caller's requested gap.
     require_validation_error(
-        meta.validate_timestamp(previous_timestamp),
+        meta.validate_timestamp_with_min_delta(
+            previous_timestamp,
+            GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS,
+        ),
         "block.timestamp too early",
-    )
+    )?;
+    meta.timestamp = previous_timestamp + GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS;
+    meta.validate_timestamp_with_min_delta(
+        previous_timestamp,
+        GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS,
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -1414,7 +1438,8 @@ fn block_82_puzzle_commitment_hex_matches_hex_encoded_commitment_bytes() -> Test
 
 #[test]
 fn block_83_max_index_and_max_size_valid_metadata_roundtrips() -> TestResult {
-    let mut meta = valid_metadata(10_000_000_u64, 122);
+    let mut meta = valid_metadata(1, 122);
+    meta.index = u64::MAX;
     meta.size = GlobalConfiguration::MAX_BLOCK_SIZE;
 
     meta.validate_structural()?;

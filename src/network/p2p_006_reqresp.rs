@@ -93,62 +93,50 @@ impl Codec for BlockTxCodec {
 
     /* --- read --- */
 
-    fn read_request<'a, 'b, 'c, 'd, R>(
-        &'a mut self,
-        _p: &'b Self::Protocol,
-        io: &'c mut R,
-    ) -> std::pin::Pin<Box<dyn futures::Future<Output = std::io::Result<Self::Request>> + Send + 'd>>
+    fn read_request<R>(
+        &mut self,
+        _p: &Self::Protocol,
+        io: &mut R,
+    ) -> impl futures::Future<Output = std::io::Result<Self::Request>> + Send
     where
-        R: AsyncRead + Unpin + Send + 'd,
-        'a: 'd,
-        'b: 'd,
-        'c: 'd,
+        R: AsyncRead + Unpin + Send,
     {
         boxed_read(io)
     }
 
-    fn read_response<'a, 'b, 'c, 'd, R>(
-        &'a mut self,
-        _p: &'b Self::Protocol,
-        io: &'c mut R,
-    ) -> std::pin::Pin<Box<dyn futures::Future<Output = std::io::Result<Self::Response>> + Send + 'd>>
+    fn read_response<R>(
+        &mut self,
+        _p: &Self::Protocol,
+        io: &mut R,
+    ) -> impl futures::Future<Output = std::io::Result<Self::Response>> + Send
     where
-        R: AsyncRead + Unpin + Send + 'd,
-        'a: 'd,
-        'b: 'd,
-        'c: 'd,
+        R: AsyncRead + Unpin + Send,
     {
         boxed_read(io)
     }
 
     /* --- write --- */
 
-    fn write_request<'a, 'b, 'c, 'd, W>(
-        &'a mut self,
-        _p: &'b Self::Protocol,
-        io: &'c mut W,
+    fn write_request<W>(
+        &mut self,
+        _p: &Self::Protocol,
+        io: &mut W,
         req: Self::Request,
-    ) -> std::pin::Pin<Box<dyn futures::Future<Output = std::io::Result<()>> + Send + 'd>>
+    ) -> impl futures::Future<Output = std::io::Result<()>> + Send
     where
-        W: AsyncWrite + Unpin + Send + 'd,
-        'a: 'd,
-        'b: 'd,
-        'c: 'd,
+        W: AsyncWrite + Unpin + Send,
     {
         boxed_write(io, req)
     }
 
-    fn write_response<'a, 'b, 'c, 'd, W>(
-        &'a mut self,
-        _p: &'b Self::Protocol,
-        io: &'c mut W,
+    fn write_response<W>(
+        &mut self,
+        _p: &Self::Protocol,
+        io: &mut W,
         rsp: Self::Response,
-    ) -> std::pin::Pin<Box<dyn futures::Future<Output = std::io::Result<()>> + Send + 'd>>
+    ) -> impl futures::Future<Output = std::io::Result<()>> + Send
     where
-        W: AsyncWrite + Unpin + Send + 'd,
-        'a: 'd,
-        'b: 'd,
-        'c: 'd,
+        W: AsyncWrite + Unpin + Send,
     {
         boxed_write(io, rsp)
     }

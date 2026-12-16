@@ -254,7 +254,7 @@ proptest! {
 
     // 05/25
     #[test]
-    fn test_005_structural_validation_rejects_out_of_bounds_index_size_and_timestamp(
+    fn test_005_structural_validation_accepts_large_indices_and_rejects_invalid_size_and_timestamp(
         index_seed in any::<u64>(),
         timestamp_seed in any::<u64>(),
         previous_seed in any::<u64>(),
@@ -272,8 +272,14 @@ proptest! {
             size_seed,
         );
 
+        // Height is not structurally capped; validate it independently of time.
+        for height in [10_000_001, u64::MAX] {
+            metadata.index = height;
+            prop_assert!(metadata.validate_structural().is_ok());
+        }
+
         match invalid_case {
-            0 => metadata.index = 10_000_001,
+            0 => metadata.timestamp = 253_402_300_800, // First second after year 9999.
             1 => metadata.size = GlobalConfiguration::MAX_BLOCK_SIZE.saturating_add(1),
             2 => metadata.size = GlobalConfiguration::MIN_BLOCK_SIZE.saturating_sub(1),
             _ => metadata.timestamp = GlobalConfiguration::MIN_TIMESTAMP_SECS.saturating_sub(1),
@@ -281,7 +287,7 @@ proptest! {
 
         prop_assert!(
             metadata.validate_structural().is_err(),
-            "metadata structural validation must reject out-of-bounds index, size, or timestamp"
+            "metadata structural validation must reject out-of-bounds size or timestamp"
         );
     }
 
@@ -489,7 +495,7 @@ proptest! {
 
     // 10/25
     #[test]
-    fn test_010_validate_timestamp_requires_block_interval_after_previous_timestamp(
+    fn test_010_validate_timestamp_requires_strict_parent_order_and_supports_explicit_min_delta(
         index_seed in any::<u64>(),
         timestamp_seed in any::<u64>(),
         previous_seed in any::<u64>(),
@@ -508,13 +514,13 @@ proptest! {
         );
 
         let min_allowed = previous_timestamp
-            .saturating_add(GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS);
+            .saturating_add(1);
 
         metadata.timestamp = min_allowed;
 
         prop_assert!(
             metadata.validate_timestamp(previous_timestamp).is_ok(),
-            "timestamp exactly one block interval after previous timestamp must be accepted"
+            "timestamp one second after its parent must be accepted"
         );
 
         if min_allowed > 0 {
@@ -522,9 +528,17 @@ proptest! {
 
             prop_assert!(
                 metadata.validate_timestamp(previous_timestamp).is_err(),
-                "timestamp before required block interval must be rejected"
+                "timestamp equal to its parent must be rejected"
             );
         }
+        metadata.timestamp = previous_timestamp - 1;
+        prop_assert!(metadata.validate_timestamp(previous_timestamp).is_err());
+
+        let gap = GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS;
+        metadata.timestamp = previous_timestamp + gap;
+        prop_assert!(metadata.validate_timestamp_with_min_delta(previous_timestamp, gap).is_ok());
+        metadata.timestamp -= 1;
+        prop_assert!(metadata.validate_timestamp_with_min_delta(previous_timestamp, gap).is_err());
     }
 
     // 11/25

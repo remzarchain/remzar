@@ -1,5 +1,7 @@
 // tests/mempool_tests.rs
 
+use fips204::ml_dsa_65;
+use fips204::traits::{KeyGen, SerDes};
 use remzar::blockchain::mempool::MemPool;
 use remzar::blockchain::transaction_001_tx::Transaction;
 use remzar::blockchain::transaction_002_tx_register::RegisterNodeTx;
@@ -11,6 +13,7 @@ use remzar::storage::rocksdb_005_manager::RockDBManager;
 use remzar::utility::alpha_001_global_configuration::GlobalConfiguration;
 use remzar::utility::alpha_003_detection_system::DetectionSystem;
 use remzar::utility::hash_system_remzarhash::RemzarHash;
+use remzar::utility::helper::derive_wallet_id_from_pubkey_bytes;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -148,19 +151,34 @@ fn new_ctx(name: &str) -> MempoolCtx {
     MempoolCtx { db, mempool }
 }
 
-fn transfer(seed: u64, amount: u64) -> Transaction {
+fn signing_wallet(seed: u64) -> (String, ml_dsa_65::PrivateKey) {
+    let key_seed = blake3::hash(&seed.to_le_bytes());
+    let (public, private) = ml_dsa_65::KG::keygen_from_seed(key_seed.as_bytes());
+    (
+        derive_wallet_id_from_pubkey_bytes(&public.into_bytes()),
+        private,
+    )
+}
+
+fn transfer(ctx: &MempoolCtx, seed: u64, amount: u64) -> Transaction {
+    let (sender, key) = signing_wallet(seed);
+    let mut state = ctx.db.load_state().expect("load test account state");
+    state.set_balance(&sender, amount);
+    ctx.db.store_state(&state).expect("fund the test sender");
     match Transaction::new(
-        wallet_u64(seed),
+        sender,
         wallet_u64(seed.saturating_add(10_000)),
         amount,
+        0,
+        &key,
     ) {
         Ok(tx) => tx,
         Err(err) => panic!("Transaction::new failed for seed {seed}: {err:?}"),
     }
 }
 
-fn transfer_kind(seed: u64, amount: u64) -> TxKind {
-    TxKind::Transfer(transfer(seed, amount))
+fn transfer_kind(ctx: &MempoolCtx, seed: u64, amount: u64) -> TxKind {
+    TxKind::Transfer(transfer(ctx, seed, amount))
 }
 
 fn register_kind(seed: u64) -> TxKind {
@@ -243,7 +261,7 @@ fn mempool_01_vector_new_starts_empty() {
 #[test]
 fn mempool_02_vector_add_transfer_increments_size_to_one() {
     let ctx = new_ctx("vector_add_transfer_increments_size_to_one");
-    let tx = transfer(2, 1);
+    let tx = transfer(&ctx, 2, 1);
 
     add_transfer(&ctx, &tx);
 
@@ -253,7 +271,7 @@ fn mempool_02_vector_add_transfer_increments_size_to_one() {
 #[test]
 fn mempool_03_vector_add_tx_kind_transfer_is_fetchable() {
     let ctx = new_ctx("vector_add_tx_kind_transfer_is_fetchable");
-    let kind = transfer_kind(3, 55);
+    let kind = transfer_kind(&ctx, 3, 55);
 
     add_kind(&ctx, &kind);
 
@@ -277,7 +295,7 @@ fn mempool_04_vector_add_register_node_txkind_is_fetchable() {
 #[test]
 fn mempool_05_vector_add_transfer_and_register_fetches_both() {
     let ctx = new_ctx("vector_add_transfer_and_register_fetches_both");
-    let transfer = transfer_kind(5, 100);
+    let transfer = transfer_kind(&ctx, 5, 100);
     let register = register_kind(6);
 
     add_kind(&ctx, &transfer);
@@ -292,7 +310,7 @@ fn mempool_05_vector_add_transfer_and_register_fetches_both() {
 #[test]
 fn mempool_06_edge_duplicate_same_transfer_is_rejected() {
     let ctx = new_ctx("edge_duplicate_same_transfer_is_rejected");
-    let tx = transfer(7, 100);
+    let tx = transfer(&ctx, 7, 100);
 
     add_transfer(&ctx, &tx);
 
@@ -318,7 +336,7 @@ fn mempool_07_edge_duplicate_same_register_hash_is_rejected() {
 #[test]
 fn mempool_08_vector_get_transaction_by_hash_returns_transfer() {
     let ctx = new_ctx("vector_get_transaction_by_hash_returns_transfer");
-    let tx = transfer(9, 250);
+    let tx = transfer(&ctx, 9, 250);
     let kind = TxKind::Transfer(tx.clone());
     let hash = kind_hash(&kind);
 
@@ -364,7 +382,7 @@ fn mempool_10_vector_get_transaction_for_register_hash_returns_none() {
 #[test]
 fn mempool_11_vector_fetch_returns_mempool_keys() {
     let ctx = new_ctx("vector_fetch_returns_mempool_keys");
-    let kind = transfer_kind(11, 111);
+    let kind = transfer_kind(&ctx, 11, 111);
 
     add_kind(&ctx, &kind);
 
@@ -378,7 +396,7 @@ fn mempool_11_vector_fetch_returns_mempool_keys() {
 #[test]
 fn mempool_12_vector_remove_fetched_key_empties_single_entry() {
     let ctx = new_ctx("vector_remove_fetched_key_empties_single_entry");
-    let kind = transfer_kind(12, 100);
+    let kind = transfer_kind(&ctx, 12, 100);
 
     add_kind(&ctx, &kind);
 
@@ -400,8 +418,8 @@ fn mempool_12_vector_remove_fetched_key_empties_single_entry() {
 #[test]
 fn mempool_13_vector_remove_one_of_two_keeps_other() {
     let ctx = new_ctx("vector_remove_one_of_two_keeps_other");
-    let first = transfer_kind(13, 100);
-    let second = transfer_kind(14, 200);
+    let first = transfer_kind(&ctx, 13, 100);
+    let second = transfer_kind(&ctx, 14, 200);
 
     add_kind(&ctx, &first);
     add_kind(&ctx, &second);
@@ -425,7 +443,7 @@ fn mempool_13_vector_remove_one_of_two_keeps_other() {
 #[test]
 fn mempool_14_edge_remove_empty_key_list_is_noop() {
     let ctx = new_ctx("edge_remove_empty_key_list_is_noop");
-    let kind = transfer_kind(15, 100);
+    let kind = transfer_kind(&ctx, 15, 100);
 
     add_kind(&ctx, &kind);
 
@@ -440,7 +458,7 @@ fn mempool_14_edge_remove_empty_key_list_is_noop() {
 #[test]
 fn mempool_15_edge_remove_nonexistent_key_is_noop() {
     let ctx = new_ctx("edge_remove_nonexistent_key_is_noop");
-    let kind = transfer_kind(16, 100);
+    let kind = transfer_kind(&ctx, 16, 100);
 
     add_kind(&ctx, &kind);
 
@@ -455,7 +473,7 @@ fn mempool_15_edge_remove_nonexistent_key_is_noop() {
 #[test]
 fn mempool_16_edge_remove_same_key_twice_is_idempotent() {
     let ctx = new_ctx("edge_remove_same_key_twice_is_idempotent");
-    let kind = transfer_kind(17, 100);
+    let kind = transfer_kind(&ctx, 17, 100);
 
     add_kind(&ctx, &kind);
 
@@ -478,7 +496,7 @@ fn mempool_16_edge_remove_same_key_twice_is_idempotent() {
 #[test]
 fn mempool_17_vector_remove_transactions_in_empty_batch_is_noop() {
     let ctx = new_ctx("vector_remove_transactions_in_empty_batch_is_noop");
-    let kind = transfer_kind(18, 100);
+    let kind = transfer_kind(&ctx, 18, 100);
 
     add_kind(&ctx, &kind);
 
@@ -498,7 +516,7 @@ fn mempool_17_vector_remove_transactions_in_empty_batch_is_noop() {
 #[test]
 fn mempool_18_vector_remove_transactions_in_batch_removes_matching_transfer() {
     let ctx = new_ctx("vector_remove_transactions_in_batch_removes_matching_transfer");
-    let kind = transfer_kind(19, 100);
+    let kind = transfer_kind(&ctx, 19, 100);
 
     add_kind(&ctx, &kind);
 
@@ -538,8 +556,8 @@ fn mempool_19_vector_remove_transactions_in_batch_removes_matching_register() {
 #[test]
 fn mempool_20_vector_remove_transactions_in_batch_keeps_non_matching_tx() {
     let ctx = new_ctx("vector_remove_transactions_in_batch_keeps_non_matching_tx");
-    let kept = transfer_kind(21, 100);
-    let absent = transfer_kind(22, 200);
+    let kept = transfer_kind(&ctx, 21, 100);
+    let absent = transfer_kind(&ctx, 22, 200);
 
     add_kind(&ctx, &kept);
 
@@ -560,7 +578,7 @@ fn mempool_20_vector_remove_transactions_in_batch_keeps_non_matching_tx() {
 #[test]
 fn mempool_21_property_hash_lookup_removed_after_remove_transactions() {
     let ctx = new_ctx("property_hash_lookup_removed_after_remove_transactions");
-    let tx = transfer(23, 100);
+    let tx = transfer(&ctx, 23, 100);
     let kind = TxKind::Transfer(tx);
     let hash = kind_hash(&kind);
 
@@ -588,7 +606,7 @@ fn mempool_21_property_hash_lookup_removed_after_remove_transactions() {
 #[test]
 fn mempool_22_property_hash_lookup_removed_after_batch_prune() {
     let ctx = new_ctx("property_hash_lookup_removed_after_batch_prune");
-    let tx = transfer(24, 100);
+    let tx = transfer(&ctx, 24, 100);
     let kind = TxKind::Transfer(tx);
     let hash = kind_hash(&kind);
 
@@ -673,7 +691,7 @@ fn mempool_27_property_add_many_transfers_all_fetchable() {
     let ctx = new_ctx("property_add_many_transfers_all_fetchable");
 
     for seed in 40u64..50u64 {
-        add_kind(&ctx, &transfer_kind(seed, seed.saturating_add(1)));
+        add_kind(&ctx, &transfer_kind(&ctx, seed, seed.saturating_add(1)));
     }
 
     assert_eq!(mempool_size(&ctx), 10);
@@ -685,7 +703,7 @@ fn mempool_28_property_mixed_many_kinds_all_fetchable() {
     let ctx = new_ctx("property_mixed_many_kinds_all_fetchable");
 
     for seed in 50u64..55u64 {
-        add_kind(&ctx, &transfer_kind(seed, 100));
+        add_kind(&ctx, &transfer_kind(&ctx, seed, 100));
         add_kind(&ctx, &register_kind(seed.saturating_add(100)));
     }
 
@@ -712,7 +730,7 @@ fn mempool_30_load_thirty_two_transfers_fetch_without_loss() {
     let ctx = new_ctx("load_thirty_two_transfers_fetch_without_loss");
 
     for seed in 200u64..232u64 {
-        add_kind(&ctx, &transfer_kind(seed, 1));
+        add_kind(&ctx, &transfer_kind(&ctx, seed, 1));
     }
 
     let entries = fetched_entries(&ctx);
@@ -794,7 +812,7 @@ fn mempool_33_adversarial_duplicate_after_removal_is_accepted_again() {
 #[test]
 fn mempool_34_adversarial_duplicate_transfer_after_removal_is_accepted_again() {
     let ctx = new_ctx("adversarial_duplicate_transfer_after_removal_is_accepted_again");
-    let tx = transfer(501, 100);
+    let tx = transfer(&ctx, 501, 100);
 
     add_transfer(&ctx, &tx);
 
@@ -880,7 +898,8 @@ fn mempool_38_property_different_txkinds_have_different_hashes() {
 
 #[test]
 fn mempool_39_edge_invalid_transfer_constructor_not_admitted() {
-    let result = Transaction::new(wallet_u64(600), wallet_u64(601), 0);
+    let (sender, key) = signing_wallet(600);
+    let result = Transaction::new(sender, wallet_u64(601), 0, 0, &key);
 
     assert_result_err_contains(result, "greater than zero");
 }
@@ -912,7 +931,7 @@ fn mempool_40_load_remove_transactions_in_large_batch_clears_all_matching_entrie
 #[test]
 fn mempool_41_vector_raw_hash_index_transfer_is_gettable() {
     let ctx = new_ctx("vector_raw_hash_index_transfer_is_gettable");
-    let tx = transfer(801, 100);
+    let tx = transfer(&ctx, 801, 100);
     let kind = TxKind::Transfer(tx.clone());
     let hash = kind_hash(&kind);
     let bytes = match kind.serialize() {
@@ -1073,7 +1092,7 @@ fn mempool_49_vector_remove_transaction_deletes_hash_index_for_register() {
 #[test]
 fn mempool_50_vector_remove_transaction_deletes_hash_index_for_transfer() {
     let ctx = new_ctx("vector_remove_transaction_deletes_hash_index_for_transfer");
-    let kind = transfer_kind(810, 100);
+    let kind = transfer_kind(&ctx, 810, 100);
     let hash = kind_hash(&kind);
 
     add_kind(&ctx, &kind);
@@ -1115,7 +1134,7 @@ fn mempool_51_property_remove_transactions_in_batch_deletes_hash_index_for_regis
 #[test]
 fn mempool_52_property_remove_transactions_in_batch_deletes_hash_index_for_transfer() {
     let ctx = new_ctx("property_remove_transactions_in_batch_deletes_hash_index_for_transfer");
-    let kind = transfer_kind(812, 200);
+    let kind = transfer_kind(&ctx, 812, 200);
     let hash = kind_hash(&kind);
 
     add_kind(&ctx, &kind);
@@ -1134,7 +1153,7 @@ fn mempool_52_property_remove_transactions_in_batch_deletes_hash_index_for_trans
 fn mempool_53_vector_batch_prune_removes_multiple_matching_entries() {
     let ctx = new_ctx("vector_batch_prune_removes_multiple_matching_entries");
     let first = register_kind(813);
-    let second = transfer_kind(814, 300);
+    let second = transfer_kind(&ctx, 814, 300);
     let third = register_kind(815);
 
     add_kind(&ctx, &first);
@@ -1158,7 +1177,7 @@ fn mempool_54_vector_batch_prune_with_all_entries_clears_mempool() {
     let ctx = new_ctx("vector_batch_prune_with_all_entries_clears_mempool");
     let kinds = vec![
         register_kind(816),
-        transfer_kind(817, 10),
+        transfer_kind(&ctx, 817, 10),
         register_kind(818),
     ];
 
@@ -1200,7 +1219,7 @@ fn mempool_55_edge_batch_prune_with_same_kind_twice_keeps_unmatched_entries() {
 fn mempool_56_fuzz_fetch_skips_invalid_entries_between_valid_entries() {
     let ctx = new_ctx("fuzz_fetch_skips_invalid_entries_between_valid_entries");
     let first = register_kind(821);
-    let second = transfer_kind(822, 400);
+    let second = transfer_kind(&ctx, 822, 400);
 
     add_kind(&ctx, &first);
     write_raw_mempool_entry(&ctx, b"malformed_middle", &[255u8; 32]);
@@ -1229,7 +1248,7 @@ fn mempool_57_fuzz_malformed_entries_count_but_do_not_fetch() {
 #[test]
 fn mempool_58_vector_direct_raw_transfer_entry_fetches_as_transfer_kind() {
     let ctx = new_ctx("vector_direct_raw_transfer_entry_fetches_as_transfer_kind");
-    let kind = transfer_kind(823, 500);
+    let kind = transfer_kind(&ctx, 823, 500);
     let bytes = match kind.serialize() {
         Ok(bytes) => bytes,
         Err(err) => panic!("TxKind::serialize failed: {err:?}"),
@@ -1361,7 +1380,7 @@ fn mempool_64_property_add_remove_add_different_hash_index_is_clean() {
 #[test]
 fn mempool_65_property_transfer_id_hash_lookup_matches_added_transfer() {
     let ctx = new_ctx("property_transfer_id_hash_lookup_matches_added_transfer");
-    let tx = transfer(830, 123);
+    let tx = transfer(&ctx, 830, 123);
     let kind = TxKind::Transfer(tx.clone());
     let hash = kind_hash(&kind);
     let expected_id = match tx.id() {
@@ -1461,7 +1480,7 @@ fn mempool_70_edge_duplicate_raw_hash_index_blocks_add_of_same_kind() {
 #[test]
 fn mempool_71_edge_duplicate_raw_hash_index_blocks_add_transaction() {
     let ctx = new_ctx("edge_duplicate_raw_hash_index_blocks_add_transaction");
-    let tx = transfer(835, 100);
+    let tx = transfer(&ctx, 835, 100);
     let kind = TxKind::Transfer(tx.clone());
     let hash = kind_hash(&kind);
     let bytes = match kind.serialize() {
@@ -1531,7 +1550,7 @@ fn mempool_76_load_add_forty_transfers_size_matches() {
     let ctx = new_ctx("load_add_forty_transfers_size_matches");
 
     for seed in 980u64..1_020u64 {
-        add_kind(&ctx, &transfer_kind(seed, 1));
+        add_kind(&ctx, &transfer_kind(&ctx, seed, 1));
     }
 
     assert_eq!(mempool_size(&ctx), 40);
@@ -1542,7 +1561,7 @@ fn mempool_77_load_fetch_forty_transfers_without_loss() {
     let ctx = new_ctx("load_fetch_forty_transfers_without_loss");
 
     for seed in 1_020u64..1_060u64 {
-        add_kind(&ctx, &transfer_kind(seed, 2));
+        add_kind(&ctx, &transfer_kind(&ctx, seed, 2));
     }
 
     assert_eq!(fetched_entries(&ctx).len(), 40);
@@ -1630,7 +1649,7 @@ fn mempool_81_load_batch_prune_thirty_matching_transfers() {
     let ctx = new_ctx("load_batch_prune_thirty_matching_transfers");
 
     let kinds = (1_170u64..1_200u64)
-        .map(|seed| transfer_kind(seed, 3))
+        .map(|seed| transfer_kind(&ctx, seed, 3))
         .collect::<Vec<_>>();
 
     for kind in &kinds {
@@ -1652,7 +1671,12 @@ fn mempool_82_load_batch_prune_half_of_mixed_forty() {
     let ctx = new_ctx("load_batch_prune_half_of_mixed_forty");
 
     let all = (0u64..20u64)
-        .flat_map(|i| [register_kind(1_200u64 + i), transfer_kind(1_300u64 + i, 4)])
+        .flat_map(|i| {
+            [
+                register_kind(1_200u64 + i),
+                transfer_kind(&ctx, 1_300u64 + i, 4),
+            ]
+        })
         .collect::<Vec<_>>();
 
     for kind in &all {
@@ -1692,7 +1716,7 @@ fn mempool_83_property_removed_batch_entries_can_be_readded() {
 #[test]
 fn mempool_84_property_removed_transfer_batch_entry_can_be_readded() {
     let ctx = new_ctx("property_removed_transfer_batch_entry_can_be_readded");
-    let kind = transfer_kind(1_402, 10);
+    let kind = transfer_kind(&ctx, 1_402, 10);
 
     add_kind(&ctx, &kind);
 
@@ -1713,7 +1737,7 @@ fn mempool_85_edge_batch_prune_absent_hashes_is_noop() {
     let ctx = new_ctx("edge_batch_prune_absent_hashes_is_noop");
     let present = register_kind(1_403);
     let absent_one = register_kind(1_404);
-    let absent_two = transfer_kind(1_405, 5);
+    let absent_two = transfer_kind(&ctx, 1_405, 5);
 
     add_kind(&ctx, &present);
 
@@ -1748,7 +1772,7 @@ fn mempool_87_property_many_added_transfers_are_gettable_by_hash() {
 
     let pairs = (1_500u64..1_510u64)
         .map(|seed| {
-            let tx = transfer(seed, seed.saturating_add(1));
+            let tx = transfer(&ctx, seed, seed.saturating_add(1));
             let kind = TxKind::Transfer(tx.clone());
             let hash = kind_hash(&kind);
             (hash, tx)
@@ -1939,7 +1963,8 @@ fn mempool_95_property_remove_by_key_removes_only_that_manual_duplicate_key() {
 fn mempool_96_vector_transaction_new_from_remzar_added_to_mempool() {
     let ctx = new_ctx("vector_transaction_new_from_remzar_added_to_mempool");
 
-    let tx = match Transaction::new_from_remzar(wallet_u64(1_530), wallet_u64(1_531), 1.25) {
+    let (sender, key) = signing_wallet(1_530);
+    let tx = match Transaction::new_from_remzar(sender, wallet_u64(1_531), 1.25, 0, &key) {
         Ok(tx) => tx,
         Err(err) => panic!("new_from_remzar failed: {err:?}"),
     };
@@ -1951,23 +1976,25 @@ fn mempool_96_vector_transaction_new_from_remzar_added_to_mempool() {
 
 #[test]
 fn mempool_97_edge_transaction_new_from_remzar_zero_not_admitted() {
-    let result = Transaction::new_from_remzar(wallet_u64(1_532), wallet_u64(1_533), 0.0);
+    let (sender, key) = signing_wallet(1_532);
+    let result = Transaction::new_from_remzar(sender, wallet_u64(1_533), 0.0, 0, &key);
 
     assert_result_err_contains(result, "greater than zero");
 }
 
 #[test]
 fn mempool_98_edge_transaction_new_same_sender_receiver_not_admitted() {
-    let wallet = wallet_u64(1_534);
+    let (wallet, key) = signing_wallet(1_534);
 
-    let result = Transaction::new(wallet.clone(), wallet, 1);
+    let result = Transaction::new(wallet.clone(), wallet, 1, 0, &key);
 
     assert_result_err_contains(result, "same");
 }
 
 #[test]
 fn mempool_99_edge_transaction_new_invalid_wallet_not_admitted() {
-    let result = Transaction::new("not-a-wallet".to_owned(), wallet_u64(1_535), 1);
+    let (_, key) = signing_wallet(1_535);
+    let result = Transaction::new("not-a-wallet".to_owned(), wallet_u64(1_535), 1, 0, &key);
 
     assert_result_err_contains(result, "address");
 }
@@ -1980,7 +2007,7 @@ fn mempool_100_load_final_mixed_add_fetch_remove_cycle_returns_to_empty() {
         add_kind(&ctx, &register_kind(1_600u64 + seed));
         add_kind(
             &ctx,
-            &transfer_kind(1_700u64 + seed, seed.saturating_add(1)),
+            &transfer_kind(&ctx, 1_700u64 + seed, seed.saturating_add(1)),
         );
     }
 

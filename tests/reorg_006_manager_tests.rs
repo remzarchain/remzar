@@ -128,12 +128,15 @@ fn timestamp_at(height: u64) -> u64 {
         .saturating_add(height.saturating_mul(GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS))
 }
 
-fn make_metadata(height: u64, parent_hash: BlockHash, tag: u64) -> BlockMetadata {
-    let merkle_seed = 10_000u64
-        .saturating_add(height.saturating_mul(1_000))
-        .saturating_add(tag);
-
-    let merkle_root = deterministic_hash(merkle_seed);
+fn make_metadata(height: u64, parent_hash: BlockHash, _tag: u64) -> BlockMetadata {
+    let merkle_root = TransactionBatch {
+        index: height,
+        timestamp: timestamp_at(height),
+        transactions: Vec::new(),
+        guardian_signature: None,
+    }
+    .compute_merkle_root()
+    .expect("empty fixture batch root");
     let guardian_signature = if height == 0 {
         [0u8; ml_dsa_65::SIG_LEN]
     } else {
@@ -153,7 +156,7 @@ fn make_metadata(height: u64, parent_hash: BlockHash, tag: u64) -> BlockMetadata
 
 fn make_block(height: u64, parent_hash: BlockHash, tag: u64) -> Result<Block, ErrorDetection> {
     let metadata = make_metadata(height, parent_hash, tag);
-    let batch_key = Some(format!("tx_batch_{height:010}"));
+    let batch_key = Some(format!("tx_batch_{height:010}_fixture_{tag}"));
 
     Block::new(
         metadata,
@@ -457,12 +460,11 @@ fn test_008_handle_new_block_without_tip_returns_not_found_edge() -> TestResult 
 }
 
 #[test]
-fn test_009_apply_noop_plan_on_empty_db_returns_validation_error_vector() -> TestResult {
-    let mut node =
-        default_node("test_009_apply_noop_plan_on_empty_db_returns_validation_error_vector")?;
+fn test_009_apply_noop_plan_on_empty_db_returns_not_found_vector() -> TestResult {
+    let mut node = default_node("test_009_apply_noop_plan_on_empty_db_returns_not_found_vector")?;
     let plan = noop_plan(deterministic_hash(9));
 
-    assert_validation_error(node.manager.apply_reorg_plan(&plan, &mut node.chain, None));
+    assert_not_found(node.manager.apply_reorg_plan(&plan, &mut node.chain, None));
     Ok(())
 }
 
@@ -471,7 +473,7 @@ fn test_010_apply_noop_plan_on_empty_db_does_not_create_tip_vector() -> TestResu
     let mut node = default_node("test_010_apply_noop_plan_on_empty_db_does_not_create_tip_vector")?;
     let plan = noop_plan(deterministic_hash(10));
 
-    assert_validation_error(node.manager.apply_reorg_plan(&plan, &mut node.chain, None));
+    assert_not_found(node.manager.apply_reorg_plan(&plan, &mut node.chain, None));
 
     assert!(node.chain_view.get_tip()?.is_none());
     Ok(())
@@ -568,19 +570,20 @@ fn test_016_chain_reload_missing_non_genesis_batch_errors_vector() -> TestResult
 }
 
 #[test]
-fn test_017_manager_apply_noop_plan_reloads_to_plan_new_tip_height_vector() -> TestResult {
+fn test_017_manager_apply_noop_plan_preserves_current_chain_height_vector() -> TestResult {
     let mut node =
-        default_node("test_017_manager_apply_noop_plan_reloads_to_plan_new_tip_height_vector")?;
+        default_node("test_017_manager_apply_noop_plan_preserves_current_chain_height_vector")?;
     let chain = make_linear_chain(2, 1700)?;
 
     ingest_canonical_chain(&node, &chain)?;
     node.chain.reload_from_db_to_height(1)?;
 
-    let plan = noop_plan(last_block(&chain)?.block_hash);
+    let tip = last_block(&chain)?;
+    let plan = make_plan(tip, tip, tip, Vec::new(), Vec::new());
     node.manager
         .apply_reorg_plan(&plan, &mut node.chain, None)?;
 
-    assert_eq!(node.chain.latest_block_height(), 0);
+    assert_eq!(node.chain.latest_block_height(), 1);
     assert_eq!(
         required(node.chain_view.get_tip_height()?, "tip height")?,
         1
@@ -892,9 +895,9 @@ fn test_032_handle_equal_height_higher_hash_stays_when_lower_tiebreak_vector() -
 }
 
 #[test]
-fn test_033_handle_reorg_missing_side_batch_fails_during_reload_vector() -> TestResult {
+fn test_033_handle_reorg_missing_side_batch_defers_before_mutation_vector() -> TestResult {
     let mut node =
-        default_node("test_033_handle_reorg_missing_side_batch_fails_during_reload_vector")?;
+        default_node("test_033_handle_reorg_missing_side_batch_defers_before_mutation_vector")?;
     let canonical = make_linear_chain(2, 3300)?;
     ingest_canonical_chain(&node, &canonical)?;
 
@@ -908,7 +911,16 @@ fn test_033_handle_reorg_missing_side_batch_fails_during_reload_vector() -> Test
     }
 
     let tip = last_block(&branch)?;
-    assert_validation_error(node.manager.handle_new_block(tip, &mut node.chain, None));
+    let before = node.chain_view.get_tip_hash()?;
+    assert_need_more_data(
+        node.manager.handle_new_block(tip, &mut node.chain, None)?,
+        branch[0].block_hash,
+    );
+    assert_eq!(node.chain_view.get_tip_hash()?, before);
+    assert_eq!(
+        node.block_index.status_of(&branch[0].block_hash)?,
+        Some(ForkBlockStatus::SideBranch)
+    );
     Ok(())
 }
 
@@ -1317,10 +1329,9 @@ fn test_049_apply_attach_height_mismatch_returns_blockchain_error_vector() -> Te
 }
 
 #[test]
-fn test_050_apply_missing_batch_for_attached_non_genesis_returns_validation_error_vector()
--> TestResult {
+fn test_050_apply_missing_batch_for_attached_non_genesis_returns_not_found_vector() -> TestResult {
     let mut node = default_node(
-        "test_050_apply_missing_batch_for_attached_non_genesis_returns_validation_error_vector",
+        "test_050_apply_missing_batch_for_attached_non_genesis_returns_not_found_vector",
     )?;
     let canonical = make_linear_chain(1, 5000)?;
     ingest_canonical_chain(&node, &canonical)?;
@@ -1340,7 +1351,7 @@ fn test_050_apply_missing_batch_for_attached_non_genesis_returns_validation_erro
         vec![reorg_step(&child)],
     );
 
-    assert_validation_error(node.manager.apply_reorg_plan(&plan, &mut node.chain, None));
+    assert_not_found(node.manager.apply_reorg_plan(&plan, &mut node.chain, None));
     Ok(())
 }
 
@@ -1526,7 +1537,8 @@ fn test_057_apply_noop_after_seed_keeps_balances_empty_vector() -> TestResult {
     let canonical = make_linear_chain(2, 5700)?;
     ingest_canonical_chain(&node, &canonical)?;
 
-    let plan = noop_plan(last_block(&canonical)?.block_hash);
+    let tip = last_block(&canonical)?;
+    let plan = make_plan(tip, tip, tip, Vec::new(), Vec::new());
     node.manager
         .apply_reorg_plan(&plan, &mut node.chain, None)?;
 
@@ -1535,10 +1547,10 @@ fn test_057_apply_noop_after_seed_keeps_balances_empty_vector() -> TestResult {
 }
 
 #[test]
-fn test_058_apply_attach_genesis_only_vector() -> TestResult {
-    let mut node = default_node("test_058_apply_attach_genesis_only_vector")?;
+fn test_058_apply_rejects_genesis_reattachment_vector() -> TestResult {
+    let mut node = default_node("test_058_apply_rejects_genesis_reattachment_vector")?;
     let genesis = make_block(0, [0u8; 64], 5800)?;
-    ingest_block(&node, &genesis, ForkBlockStatus::SideBranch, 0, 58)?;
+    ingest_canonical_chain(&node, std::slice::from_ref(&genesis))?;
 
     let plan = make_plan(
         &genesis,
@@ -1547,14 +1559,17 @@ fn test_058_apply_attach_genesis_only_vector() -> TestResult {
         Vec::new(),
         vec![reorg_step(&genesis)],
     );
-    node.manager
-        .apply_reorg_plan(&plan, &mut node.chain, None)?;
-
-    assert_eq!(node.chain.latest_block_height(), 0);
-    assert_eq!(
-        required(node.chain_view.get_hash_at_height(0)?, "genesis hash")?,
-        genesis.block_hash
+    let before_tip = node.chain_view.get_tip_hash()?;
+    let before_height = node.chain.latest_block_height();
+    let before_one = node.chain_view.get_hash_at_height(1)?;
+    assert!(
+        node.manager
+            .apply_reorg_plan(&plan, &mut node.chain, None)
+            .is_err()
     );
+    assert_eq!(node.chain_view.get_tip_hash()?, before_tip);
+    assert_eq!(node.chain.latest_block_height(), before_height);
+    assert_eq!(node.chain_view.get_hash_at_height(1)?, before_one);
     Ok(())
 }
 
@@ -1587,8 +1602,8 @@ fn test_059_apply_attach_without_meta_still_loads_projection_vector() -> TestRes
 }
 
 #[test]
-fn test_060_apply_detach_without_meta_still_reloads_vector() -> TestResult {
-    let mut node = default_node("test_060_apply_detach_without_meta_still_reloads_vector")?;
+fn test_060_apply_rejects_detach_hash_mismatch_vector() -> TestResult {
+    let mut node = default_node("test_060_apply_rejects_detach_hash_mismatch_vector")?;
     let canonical = make_linear_chain(2, 6000)?;
     ingest_canonical_chain(&node, &canonical)?;
     let genesis = block_at(&canonical, 0)?;
@@ -1605,16 +1620,19 @@ fn test_060_apply_detach_without_meta_still_reloads_vector() -> TestResult {
         Vec::new(),
     );
 
-    node.manager
-        .apply_reorg_plan(&plan, &mut node.chain, None)?;
-
-    assert_eq!(node.chain.latest_block_height(), 0);
+    let before_tip = node.chain_view.get_tip_hash()?;
+    let before_height = node.chain.latest_block_height();
+    let before_one = node.chain_view.get_hash_at_height(1)?;
+    assert!(
+        node.manager
+            .apply_reorg_plan(&plan, &mut node.chain, None)
+            .is_err()
+    );
+    assert_eq!(node.chain_view.get_tip_hash()?, before_tip);
+    assert_eq!(node.chain.latest_block_height(), before_height);
+    assert_eq!(node.chain_view.get_hash_at_height(1)?, before_one);
     Ok(())
 }
-
-// ─────────────────────────────────────────────────────────────
-// 61–80: property, edge, adversarial behavior
-// ─────────────────────────────────────────────────────────────
 
 #[test]
 fn test_061_property_direct_extensions_stay_for_many_heights() -> TestResult {
@@ -1773,16 +1791,20 @@ fn test_065_property_reorg_batches_remap_for_many_branch_lengths() -> TestResult
 }
 
 #[test]
-fn test_066_property_noop_plans_many_hashes_succeed_after_genesis_seed() -> TestResult {
-    let mut node =
-        default_node("test_066_property_noop_plans_many_hashes_succeed_after_genesis_seed")?;
+fn test_066_property_noop_plans_many_hashes_reject_stale_hashes_after_genesis_seed() -> TestResult {
+    let mut node = default_node(
+        "test_066_property_noop_plans_many_hashes_reject_stale_hashes_after_genesis_seed",
+    )?;
     let canonical = make_linear_chain(1, 6600)?;
     ingest_canonical_chain(&node, &canonical)?;
 
     for seed in 0u64..16u64 {
         let plan = noop_plan(deterministic_hash(6600u64.saturating_add(seed)));
-        node.manager
-            .apply_reorg_plan(&plan, &mut node.chain, None)?;
+        assert_blockchain_error(node.manager.apply_reorg_plan(&plan, &mut node.chain, None));
+        assert_eq!(
+            node.chain_view.get_tip_hash()?,
+            Some(last_block(&canonical)?.block_hash)
+        );
         assert_eq!(node.chain.latest_block_height(), 0);
     }
 
@@ -1915,10 +1937,9 @@ fn test_071_adversarial_stale_batch_projection_healed_by_manager_vector() -> Tes
 }
 
 #[test]
-fn test_072_adversarial_apply_plan_with_duplicate_attach_height_last_projection_wins_vector()
--> TestResult {
+fn test_072_adversarial_apply_plan_with_duplicate_attach_height_is_rejected_vector() -> TestResult {
     let mut node = default_node(
-        "test_072_adversarial_apply_plan_with_duplicate_attach_height_last_projection_wins_vector",
+        "test_072_adversarial_apply_plan_with_duplicate_attach_height_is_rejected_vector",
     )?;
     let canonical = make_linear_chain(1, 7200)?;
     ingest_canonical_chain(&node, &canonical)?;
@@ -1937,20 +1958,23 @@ fn test_072_adversarial_apply_plan_with_duplicate_attach_height_last_projection_
         vec![reorg_step(&first), reorg_step(&second)],
     );
 
-    node.manager
-        .apply_reorg_plan(&plan, &mut node.chain, None)?;
-
-    assert_eq!(
-        required(node.chain_view.get_hash_at_height(1)?, "duplicate height")?,
-        second.block_hash
+    let before_tip = node.chain_view.get_tip_hash()?;
+    let before_height = node.chain.latest_block_height();
+    let before_one = node.chain_view.get_hash_at_height(1)?;
+    assert!(
+        node.manager
+            .apply_reorg_plan(&plan, &mut node.chain, None)
+            .is_err()
     );
+    assert_eq!(node.chain_view.get_tip_hash()?, before_tip);
+    assert_eq!(node.chain.latest_block_height(), before_height);
+    assert_eq!(node.chain_view.get_hash_at_height(1)?, before_one);
     Ok(())
 }
 
 #[test]
-fn test_073_adversarial_attach_out_of_order_still_replays_when_no_gap_vector() -> TestResult {
-    let mut node =
-        default_node("test_073_adversarial_attach_out_of_order_still_replays_when_no_gap_vector")?;
+fn test_073_adversarial_out_of_order_attach_is_rejected_vector() -> TestResult {
+    let mut node = default_node("test_073_adversarial_out_of_order_attach_is_rejected_vector")?;
     let canonical = make_linear_chain(1, 7300)?;
     ingest_canonical_chain(&node, &canonical)?;
     let genesis = block_at(&canonical, 0)?;
@@ -1968,26 +1992,25 @@ fn test_073_adversarial_attach_out_of_order_still_replays_when_no_gap_vector() -
         vec![reorg_step(two), reorg_step(one)],
     );
 
-    node.manager
-        .apply_reorg_plan(&plan, &mut node.chain, None)?;
-
-    assert_eq!(
-        required(node.chain_view.get_hash_at_height(1)?, "height one")?,
-        one.block_hash
+    let before_tip = node.chain_view.get_tip_hash()?;
+    let before_height = node.chain.latest_block_height();
+    let before_one = node.chain_view.get_hash_at_height(1)?;
+    assert!(
+        node.manager
+            .apply_reorg_plan(&plan, &mut node.chain, None)
+            .is_err()
     );
-    assert_eq!(
-        required(node.chain_view.get_hash_at_height(2)?, "height two")?,
-        two.block_hash
-    );
-    assert_eq!(node.chain.latest_block_height(), 2);
+    assert_eq!(node.chain_view.get_tip_hash()?, before_tip);
+    assert_eq!(node.chain.latest_block_height(), before_height);
+    assert_eq!(node.chain_view.get_hash_at_height(1)?, before_one);
     Ok(())
 }
 
 #[test]
-fn test_074_adversarial_plan_new_tip_height_lower_than_attach_tip_sets_plan_tip_vector()
--> TestResult {
+fn test_074_adversarial_plan_new_tip_height_lower_than_attach_tip_is_rejected_vector() -> TestResult
+{
     let mut node = default_node(
-        "test_074_adversarial_plan_new_tip_height_lower_than_attach_tip_sets_plan_tip_vector",
+        "test_074_adversarial_plan_new_tip_height_lower_than_attach_tip_is_rejected_vector",
     )?;
     let canonical = make_linear_chain(1, 7400)?;
     ingest_canonical_chain(&node, &canonical)?;
@@ -2005,20 +2028,24 @@ fn test_074_adversarial_plan_new_tip_height_lower_than_attach_tip_sets_plan_tip_
     plan.new_tip_height = 0;
     plan.new_tip_hash = genesis.block_hash;
 
-    node.manager
-        .apply_reorg_plan(&plan, &mut node.chain, None)?;
-
-    assert_eq!(
-        required(node.chain_view.get_tip_height()?, "plan tip height")?,
-        0
+    let before_tip = node.chain_view.get_tip_hash()?;
+    let before_height = node.chain.latest_block_height();
+    let before_one = node.chain_view.get_hash_at_height(1)?;
+    assert!(
+        node.manager
+            .apply_reorg_plan(&plan, &mut node.chain, None)
+            .is_err()
     );
+    assert_eq!(node.chain_view.get_tip_hash()?, before_tip);
+    assert_eq!(node.chain.latest_block_height(), before_height);
+    assert_eq!(node.chain_view.get_hash_at_height(1)?, before_one);
     Ok(())
 }
 
 #[test]
-fn test_075_adversarial_plan_with_missing_prefix_reload_fails_vector() -> TestResult {
+fn test_075_adversarial_plan_with_missing_prefix_fails_before_mutation_vector() -> TestResult {
     let mut node =
-        default_node("test_075_adversarial_plan_with_missing_prefix_reload_fails_vector")?;
+        default_node("test_075_adversarial_plan_with_missing_prefix_fails_before_mutation_vector")?;
     let genesis = make_block(0, [0u8; 64], 7500)?;
     let child = make_block(1, genesis.block_hash, 7501)?;
     ingest_block(&node, &child, ForkBlockStatus::SideBranch, 10, 75)?;
@@ -2031,7 +2058,7 @@ fn test_075_adversarial_plan_with_missing_prefix_reload_fails_vector() -> TestRe
         vec![reorg_step(&child)],
     );
 
-    assert_validation_error(node.manager.apply_reorg_plan(&plan, &mut node.chain, None));
+    assert_not_found(node.manager.apply_reorg_plan(&plan, &mut node.chain, None));
     Ok(())
 }
 
@@ -2290,15 +2317,18 @@ fn test_086_load_custom_128_depth_allows_65_attach_steps_vector() -> TestResult 
 }
 
 #[test]
-fn test_087_fuzz_many_noop_plans_after_seed_vector() -> TestResult {
-    let mut node = default_node("test_087_fuzz_many_noop_plans_after_seed_vector")?;
+fn test_087_fuzz_stale_noop_plans_rejected_after_seed_vector() -> TestResult {
+    let mut node = default_node("test_087_fuzz_stale_noop_plans_rejected_after_seed_vector")?;
     let canonical = make_linear_chain(2, 8700)?;
     ingest_canonical_chain(&node, &canonical)?;
 
     for seed in 0u64..32u64 {
         let plan = noop_plan(deterministic_hash(8700u64.saturating_add(seed)));
-        node.manager
-            .apply_reorg_plan(&plan, &mut node.chain, None)?;
+        assert_blockchain_error(node.manager.apply_reorg_plan(&plan, &mut node.chain, None));
+        assert_eq!(
+            node.chain_view.get_tip_hash()?,
+            Some(last_block(&canonical)?.block_hash)
+        );
         assert_eq!(node.chain.latest_block_height(), 0);
     }
 

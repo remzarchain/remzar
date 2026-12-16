@@ -4,20 +4,7 @@ use libfuzzer_sys::fuzz_target;
 
 mod utility {
     pub mod alpha_001_global_configuration {
-        pub struct GlobalConfiguration;
-
-        impl GlobalConfiguration {
-            pub const STATE_COLUMN_NAME: &'static str = "state_data";
-
-            pub const VALIDATOR_ACTIVATION_DELAY_BLOCKS: u64 = 2;
-            pub const REWARD_DELAY_BLOCKS: usize = 2;
-            pub const CANONICAL_LEASE_BLOCKS: u64 = 20;
-
-            // Needed by real time_policy.rs.
-            pub const BLOCK_CREATION_INTERVAL_SECS: u64 = 30;
-            pub const SLOT_GATE_DRIFT_SECS: u64 = 2;
-            pub const MAX_FUTURE_SKEW_SECS: u64 = 2 * 60 * 60;
-        }
+        include!("../../src/utility/alpha_001_global_configuration.rs");
     }
 
     pub mod alpha_002_error_detection_system {
@@ -82,6 +69,7 @@ mod utility {
     }
 
     pub mod helper {
+        pub const UNIT_DIVISOR: u64 = 100_000_000;
         use super::alpha_002_error_detection_system::ErrorDetection;
 
         pub const REMZAR_WALLET_LEN: usize = 129;
@@ -638,6 +626,13 @@ fn fuzz_register_and_apply_block(
 
     assert!(state.is_canonically_known(validator_1).unwrap_or(false));
     assert_eq!(state.join_height(validator_1), Some(height_1));
+    let renew_interval = GlobalConfiguration::CANONICAL_RENEW_INTERVAL_BLOCKS
+        .min((GlobalConfiguration::CANONICAL_LEASE_BLOCKS / 2).max(1));
+    assert!(!state.registration_due_at(validator_1, height_1).expect("renewal query"));
+    assert!(!state.registration_due_at(validator_1, height_1 + renew_interval - 1).expect("renewal query"));
+    assert!(state.registration_due_at(validator_1, height_1 + renew_interval).expect("renewal query"));
+    assert!(state.registration_due_at(invalid_wallet, height_1).is_err());
+
 
     // Duplicate/same-height register should be a no-change or safe renew, not a crash.
     state

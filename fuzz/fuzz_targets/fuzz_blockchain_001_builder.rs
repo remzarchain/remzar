@@ -12,21 +12,8 @@ mod network {
 
 mod utility {
     pub mod alpha_001_global_configuration {
-        pub struct GlobalConfiguration;
-
-        impl GlobalConfiguration {
-            pub const MAX_BLOCK_SIZE: u64 = 2 * 1024 * 1024;
-            pub const BLOCK_OVERHEAD_RESERVE: usize = 16 * 1024;
-            pub const MAX_TXS_PER_BLOCK: u64 = 7_500;
-            pub const REWARD_DELAY_BLOCKS: usize = 1;
-            pub const MAX_BLOCK_REWARD: u64 = 5_000_000_000;
-            pub const TRANSACTION_BATCH_COLUMN_NAME: &'static str = "transaction_batch";
-
-            // Required by the real src/utility/time_policy.rs.
-            pub const BLOCK_CREATION_INTERVAL_SECS: u64 = 30;
-            pub const SLOT_GATE_DRIFT_SECS: u64 = 2;
-            pub const MAX_FUTURE_SKEW_SECS: u64 = 2 * 60 * 60;
-        }
+        // Keep harness limits and timing tied to the production configuration.
+        include!("../../src/utility/alpha_001_global_configuration.rs");
     }
 
     pub mod alpha_002_error_detection_system {
@@ -88,6 +75,7 @@ mod utility {
     }
 
     pub mod helper {
+        pub const UNIT_DIVISOR: u64 = 100_000_000;
         use crate::utility::alpha_002_error_detection_system::ErrorDetection;
 
         pub const REMZAR_WALLET_LEN: usize = 129;
@@ -244,8 +232,7 @@ mod consensus {
     }
 
     pub mod por_005_time_management {
-        #[derive(Debug, Clone, Default)]
-        pub struct TimeManager;
+        pub use crate::real_time_management::*;
     }
 }
 
@@ -257,6 +244,8 @@ mod storage {
 
         #[derive(Debug)]
         pub struct RockDBManager {
+            parent: crate::blockchain::block_002_blocks::Block,
+            reject_state: Mutex<bool>,
             tip_height: Mutex<u64>,
             latest_hash: Mutex<[u8; 64]>,
             blocks_by_index: Mutex<BTreeMap<u64, Vec<u8>>>,
@@ -266,14 +255,47 @@ mod storage {
             change_hash_on_hash_check: Mutex<bool>,
         }
 
+        // Boundary double: transactions remain synthetic; this models rejection
+        // propagation, not production signature, balance or sequence validation.
+        pub struct FuzzState { reject: bool }
+        impl FuzzState {
+            pub fn validate_batch_against_state(&self, batch: &crate::blockchain::transaction_005_tx_batch::TransactionBatch,
+                _hash: [u8; 64], _parent: [u8; 64]) -> Result<(), ErrorDetection> {
+                if self.reject { return Err(ErrorDetection::ValidationError { message: "injected state rejection".into(), tx_id: None }); }
+                for tx in &batch.transactions { tx.validate()?; }
+                Ok(())
+            }
+        }
         impl RockDBManager {
+            pub fn load_state(&self) -> Result<FuzzState, ErrorDetection> {
+                Ok(FuzzState { reject: *self.reject_state.lock().unwrap() })
+            }
+            pub fn get_block_by_index(&self, index: u64) -> Result<Option<crate::blockchain::block_002_blocks::Block>, ErrorDetection> {
+                if let Some(bytes) = self.get_block_bytes_by_index(index)? {
+                    return postcard::from_bytes(&bytes).map(Some).map_err(|e| ErrorDetection::SerializationError { details: e.to_string() });
+                }
+                Ok((index == self.parent.metadata.index).then(|| self.parent.clone()))
+            }
+            pub fn fuzz_reject_state(&self, reject: bool) { *self.reject_state.lock().unwrap() = reject; }
+            pub fn fuzz_write_count(&self) -> usize {
+                self.blocks_by_index.lock().unwrap().len() + self.blocks_by_hash.lock().unwrap().len() + self.writes.lock().unwrap().len()
+            }
+
             pub fn new_for_fuzz(
                 tip_height: u64,
                 latest_hash: [u8; 64],
                 advance_tip_on_hash_check: bool,
                 change_hash_on_hash_check: bool,
             ) -> Self {
+                use crate::blockchain::{block_001_metadata::BlockMetadata, block_002_blocks::Block};
+                let parent = Block {
+                    metadata: BlockMetadata::new(tip_height, 946_684_800, [0; 64]),
+                    batch_key: None, miner: format!("r{}", "0".repeat(128)),
+                    block_hash: latest_hash, reward: 0,
+                };
                 Self {
+                    parent,
+                    reject_state: Mutex::new(false),
                     tip_height: Mutex::new(tip_height),
                     latest_hash: Mutex::new(latest_hash),
                     blocks_by_index: Mutex::new(BTreeMap::new()),
@@ -367,6 +389,31 @@ mod storage {
 }
 
 mod blockchain {
+    pub mod genesis_002_file {
+        use crate::utility::alpha_002_error_detection_system::ErrorDetection;
+        pub struct GenesisBlock { pub timestamp: u64 }
+        pub struct GenesisFile { pub genesis_block: GenesisBlock }
+        impl GenesisFile {
+            pub fn from_json_file(path: &str) -> Result<Self, ErrorDetection> {
+                // Narrow fixture grammar; never silently substitute a timestamp
+                // when input is malformed. This does not model genesis signatures.
+                let bad = || ErrorDetection::SerializationError {
+                    details: "invalid fuzz genesis timestamp fixture".into(),
+                };
+                let text = std::fs::read_to_string(path).map_err(|_| bad())?;
+                let digits = text.trim()
+                    .strip_prefix("{\"genesis_block\":{\"timestamp\":")
+                    .and_then(|s| s.strip_suffix("}}"))
+                    .ok_or_else(bad)?;
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(bad());
+                }
+                let timestamp = digits.parse::<u64>().map_err(|_| bad())?;
+                Ok(Self { genesis_block: GenesisBlock { timestamp } })
+            }
+        }
+    }
+
     pub mod transaction_002_tx_register {
         use crate::utility::alpha_002_error_detection_system::ErrorDetection;
         use crate::utility::helper::{canon_wallet_id_checked, REMZAR_WALLET_LEN};
@@ -533,6 +580,15 @@ mod blockchain {
         }
 
         impl TransactionBatch {
+            pub fn deserialize(bytes: &[u8]) -> Result<Self, ErrorDetection> {
+                let batch: Self = postcard::from_bytes(bytes).map_err(|e| ErrorDetection::SerializationError { details: e.to_string() })?;
+                for tx in &batch.transactions { tx.validate()?; }
+                if batch.serialize()? != bytes {
+                    return Err(ErrorDetection::SerializationError { details: "noncanonical batch".into() });
+                }
+                Ok(batch)
+            }
+
             pub fn new(
                 index: u64,
                 timestamp: u64,
@@ -690,11 +746,11 @@ mod blockchain {
         use crate::blockchain::transaction_002_tx_register::RegisterNodeTx;
         use crate::utility::alpha_002_error_detection_system::ErrorDetection;
         use crate::utility::helper::canon_wallet_id_checked;
-        use std::collections::BTreeSet;
+        use std::collections::BTreeMap;
 
         #[derive(Debug, Clone, Default)]
         pub struct ValidatorState {
-            known: BTreeSet<String>,
+            known: BTreeMap<String, u64>,
         }
 
         impl ValidatorState {
@@ -704,19 +760,26 @@ mod blockchain {
 
             pub fn seed(&mut self, wallet: &str) {
                 if let Ok(w) = canon_wallet_id_checked(wallet) {
-                    self.known.insert(w);
+                    self.known.insert(w, 0);
                 }
+            }
+
+            pub fn registration_due_at(&self, wallet: &str, height: u64) -> Result<bool, ErrorDetection> {
+                use crate::utility::alpha_001_global_configuration::GlobalConfiguration as G;
+                let wallet = canon_wallet_id_checked(wallet)?;
+                let interval = G::CANONICAL_RENEW_INTERVAL_BLOCKS.min((G::CANONICAL_LEASE_BLOCKS / 2).max(1));
+                Ok(self.known.get(&wallet).is_none_or(|last| height.saturating_sub(*last) >= interval))
             }
 
             pub fn is_canonically_known(&self, wallet: &str) -> Result<bool, ErrorDetection> {
                 let wallet = canon_wallet_id_checked(wallet)?;
-                Ok(self.known.contains(&wallet))
+                Ok(self.known.contains_key(&wallet))
             }
 
             pub fn apply_register_tx(&mut self, tx: &RegisterNodeTx) {
                 if let Ok(s) = std::str::from_utf8(&tx.wallet_address) {
                     if let Ok(w) = canon_wallet_id_checked(s) {
-                        self.known.insert(w);
+                        self.known.insert(w, 0);
                     }
                 }
             }
@@ -869,6 +932,33 @@ mod blockchain {
             pub fn on_puzzle_proof(&mut self, proof: &PorPuzzleProof) -> bool {
                 self.pending = Some(proof.clone());
                 true
+            }
+
+            pub fn authorize_build_timestamp(&mut self, height: u64, prev_hash: [u8; 64], bypass: bool) -> Result<u64, ErrorDetection> {
+                self.assert_can_build_block(height, prev_hash, bypass)?;
+                let now = crate::utility::time_policy::TimePolicy::now_unix_secs_runtime()?;
+                if self._tm.local_attempt_round(height, now, crate::real_time_management::LocalMintStage::PuzzleStaged)?.is_none() {
+                    return Err(ErrorDetection::ValidationError { message: "assembly window unavailable".into(), tx_id: None });
+                }
+                Ok(now)
+            }
+            pub fn validate_local_candidate_before_persistence(&self,
+                block: &crate::blockchain::block_002_blocks::Block,
+                parent: &crate::blockchain::block_002_blocks::Block) -> Result<(), ErrorDetection> {
+                let proof_matches = block.metadata.puzzle_proof.as_ref().is_some_and(|p|
+                    p.height == block.metadata.index && p.prev_block_hash == parent.block_hash
+                    && p.validator.eq_ignore_ascii_case(&self.local_wallet));
+                if parent.metadata.index.checked_add(1) != Some(block.metadata.index)
+                    || block.metadata.previous_hash != parent.block_hash
+                    || block.metadata.timestamp <= parent.metadata.timestamp
+                    || !proof_matches {
+                    return Err(ErrorDetection::ValidationError { message: "candidate context mismatch".into(), tx_id: None });
+                }
+                let now = crate::utility::time_policy::TimePolicy::now_unix_secs_runtime()?;
+                if self._tm.local_assembly_budget_secs(block.metadata.index, block.metadata.timestamp, now)?.is_none() {
+                    return Err(ErrorDetection::ValidationError { message: "candidate publication window expired".into(), tx_id: None });
+                }
+                Ok(())
             }
 
             pub fn assert_can_build_block(
@@ -1050,7 +1140,9 @@ fn exercise_builder(data: &[u8]) {
         change_hash_on_hash_check,
     ));
     let mempool = Arc::new(MemPool::new_for_fuzz(make_entries(data)));
-    let tm = Arc::new(TimeManager::default());
+    let now = utility::time_policy::TimePolicy::now_unix_secs_runtime().expect("runtime clock");
+    let genesis = now.checked_sub(tip * utility::alpha_001_global_configuration::GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS + 2).expect("fixture genesis");
+    let tm = Arc::new(TimeManager::new_checked(real_time_management::TimeConfig::from_genesis_ts(genesis)).expect("valid fixture clock"));
     let sk = Arc::new(make_signing_key(data));
 
     let mut builder =
@@ -1095,7 +1187,14 @@ fn exercise_builder(data: &[u8]) {
         let _ = builder.on_puzzle_proof(&proof);
     }
 
+    let reject_state = byte_at(data, 21) & 1 == 1;
+    db.fuzz_reject_state(reject_state);
     let result = builder.create_new_block_with_bypass(is_synced, bypass_leader);
+    if result.is_err() {
+        assert_eq!(db.fuzz_write_count(), 0, "rejected candidate must not be persisted");
+        assert_eq!(mempool.removed_len(), 0, "rejected candidate must retain mempool entries");
+    }
+    if reject_state { assert!(result.is_err(), "state rejection must abort persistence"); }
 
     if !is_synced {
         assert!(result.is_err(), "builder must reject minting before sync");
@@ -1132,7 +1231,7 @@ fn exercise_constructor_edges(data: &[u8]) {
         false,
     ));
     let mempool = Arc::new(MemPool::new_for_fuzz(Vec::new()));
-    let tm = Arc::new(TimeManager::default());
+    let tm = Arc::new(TimeManager::new_checked(real_time_management::TimeConfig::from_genesis_ts(946_684_800)).expect("valid fixture clock"));
     let sk = Arc::new(make_signing_key(data));
 
     let maybe_bad = bad_or_good_wallet(data, 950);
@@ -1147,3 +1246,5 @@ fuzz_target!(|data: &[u8]| {
     exercise_constructor_edges(data);
     exercise_builder(data);
 });
+#[path = "../../src/consensus/por_005_time_management.rs"]
+mod real_time_management;

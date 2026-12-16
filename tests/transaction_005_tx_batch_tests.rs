@@ -15,6 +15,81 @@ type TestResult = Result<(), String>;
 
 const UNIX_2000: u64 = 946_684_800;
 
+thread_local! {
+    static FIXTURE_SEEDS: std::cell::RefCell<std::collections::HashMap<String, [u8; 32]>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn fixture_wallet(label: &str) -> String {
+    use fips204::traits::{KeyGen, SerDes};
+    let seed = *blake3::hash(label.as_bytes()).as_bytes();
+    let (public, _) = fips204::ml_dsa_65::KG::keygen_from_seed(&seed);
+    let address = remzar::utility::helper::derive_wallet_id_from_pubkey_bytes(&public.into_bytes());
+    FIXTURE_SEEDS.with(|seeds| {
+        seeds.borrow_mut().insert(address.clone(), seed);
+    });
+    address
+}
+
+fn fixture_key(sender: &str) -> fips204::ml_dsa_65::PrivateKey {
+    use fips204::traits::KeyGen;
+    let address = sender.trim().to_ascii_lowercase();
+    // Malformed sender cases still need a key to exercise the constructor.
+    let seed = FIXTURE_SEEDS
+        .with(|seeds| seeds.borrow().get(&address).copied())
+        .unwrap_or([0; 32]);
+    fips204::ml_dsa_65::KG::keygen_from_seed(&seed).1
+}
+
+fn fixture_transaction(
+    sender: [u8; REMZAR_WALLET_LEN],
+    receiver: [u8; REMZAR_WALLET_LEN],
+    amount: u64,
+    timestamp: u64,
+) -> Transaction {
+    use remzar::blockchain::transaction_007_authorization::{
+        TRANSFER_AUTH_VERSION, TransferAuthorization, TransferSigningPayload, sign_transfer,
+    };
+    use remzar::utility::alpha_001_global_configuration::GlobalConfiguration;
+    use remzar::utility::helper::{decode_hex_to_64, parse_wallet_address_bytes};
+    let genesis_hash =
+        decode_hex_to_64(GlobalConfiguration::GENESIS_HASH_HEX).expect("genesis hash");
+    let authorization = match (
+        parse_wallet_address_bytes(&sender),
+        parse_wallet_address_bytes(&receiver),
+    ) {
+        (Ok(from), Ok(to))
+            if from != to && (1..=GlobalConfiguration::MAX_TX_AMOUNT).contains(&amount) =>
+        {
+            let payload = TransferSigningPayload {
+                version: TRANSFER_AUTH_VERSION,
+                genesis_hash: &genesis_hash,
+                sender: from,
+                receiver: to,
+                amount_atomic: amount,
+                sequence: 0,
+                timestamp,
+            };
+            sign_transfer(&payload, &genesis_hash, &fixture_key(from)).expect("sign fixture")
+        }
+        // Deliberately malformed fields cannot produce a valid proof.
+        _ => TransferAuthorization {
+            public_key: [0; fips204::ml_dsa_65::PK_LEN],
+            signature: [0; fips204::ml_dsa_65::SIG_LEN],
+        },
+    };
+    Transaction {
+        sender,
+        receiver,
+        amount,
+        timestamp,
+        genesis_hash,
+        sequence: 0,
+        version: TRANSFER_AUTH_VERSION,
+        authorization: Box::new(authorization),
+    }
+}
+
 fn require(condition: bool, context: &str) -> TestResult {
     if condition {
         Ok(())
@@ -50,8 +125,7 @@ fn map_err_debug<T>(result: Result<T, ErrorDetection>, context: &str) -> Result<
 }
 
 fn wallet_with_repeated_hex(ch: char) -> String {
-    let body = ch.to_string().repeat(128);
-    format!("r{body}")
+    fixture_wallet(&ch.to_string().repeat(128))
 }
 
 fn wallet_body_from_seed(seed: u64) -> String {
@@ -63,8 +137,7 @@ fn wallet_body_from_seed(seed: u64) -> String {
 }
 
 fn wallet_from_seed(seed: u64) -> String {
-    let body = wallet_body_from_seed(seed);
-    format!("r{body}")
+    fixture_wallet(&wallet_body_from_seed(seed))
 }
 
 fn wallet_array(address: &str) -> Result<[u8; REMZAR_WALLET_LEN], String> {
@@ -114,14 +187,13 @@ fn bytes_from_seed(seed: u64, len: usize) -> Vec<u8> {
 }
 
 fn transfer_kind(seed: u64) -> Result<TxKind, String> {
-    Ok(TxKind::Transfer(Transaction {
-        sender: wallet_array(&wallet_from_seed(seed))?,
-        receiver: wallet_array(&wallet_from_seed(seed.saturating_add(10_000)))?,
-        amount: seed
-            .checked_add(1)
+    Ok(TxKind::Transfer(fixture_transaction(
+        wallet_array(&wallet_from_seed(seed))?,
+        wallet_array(&wallet_from_seed(seed.saturating_add(10_000)))?,
+        seed.checked_add(1)
             .ok_or_else(|| "transfer amount overflowed".to_owned())?,
-        timestamp: UNIX_2000,
-    }))
+        UNIX_2000,
+    )))
 }
 
 fn register_kind(seed: u64) -> Result<TxKind, String> {
@@ -1018,30 +1090,71 @@ fn tx_batch_43_load_many_small_batches_serialize_deserialize() -> TestResult {
 
 #[test]
 fn tx_batch_44_load_large_batch_under_cap_serializes_for_storage() -> TestResult {
-    let mut txs = Vec::new();
-
-    for seed in 0_u64..512_u64 {
-        txs.push(transfer_kind(seed)?);
-    }
-
-    let batch = map_err_debug(
-        TransactionBatch::new(44, UNIX_2000, txs),
-        "large under-cap batch should create",
-    )?;
-
-    let bytes = map_err_debug(
-        batch.serialize_for_storage(),
-        "large under-cap batch should serialize for storage",
-    )?;
-
     let max_size = usize::try_from(GlobalConfiguration::MAX_BLOCK_SIZE)
         .map_err(|error| format!("MAX_BLOCK_SIZE conversion failed: {error}"))?;
-
-    require(
-        bytes.len() <= max_size,
-        "large under-cap batch storage bytes should be <= MAX_BLOCK_SIZE",
+    // Sign one valid fixture, then clone it: this measures the wire-size limit,
+    // not transaction uniqueness or repeated key generation performance.
+    let tx = transfer_kind(44)?;
+    let mut batch = map_err_debug(
+        TransactionBatch::new(44, UNIX_2000, vec![tx.clone()]),
+        "large batch fixture should create",
     )?;
 
+    let mut low = 0usize;
+    let mut high = 1usize;
+    loop {
+        batch.transactions.resize(high, tx.clone());
+        let wire = map_err_debug(batch.serialize(), "measure candidate batch")?;
+        if wire.len() > max_size {
+            break;
+        }
+        low = high;
+        high = high
+            .checked_mul(2)
+            .ok_or_else(|| "fixture count overflow".to_owned())?;
+    }
+    while low + 1 < high {
+        let mid = low + (high - low) / 2;
+        batch.transactions.resize(mid, tx.clone());
+        let wire = map_err_debug(batch.serialize(), "measure boundary candidate")?;
+        if wire.len() <= max_size {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    require(low > 1, "fixture must contain multiple signed transfers")?;
+    batch.transactions.resize(low, tx.clone());
+    let bytes = map_err_debug(
+        batch.serialize_for_storage(),
+        "largest fitting fixture must serialize",
+    )?;
+    require(
+        bytes.len() <= max_size,
+        "storage payload must fit MAX_BLOCK_SIZE",
+    )?;
+
+    // The next count crosses the cap; rejection must specifically be the size guard.
+    batch.transactions.push(tx);
+    let oversized = map_err_debug(batch.serialize(), "measure first oversized fixture")?;
+    require(
+        oversized.len() > max_size,
+        "one more transfer must cross the limit",
+    )?;
+    match batch.serialize_for_storage() {
+        Err(
+            remzar::utility::alpha_002_error_detection_system::ErrorDetection::ValidationError {
+                message,
+                ..
+            },
+        ) => {
+            require(
+                message.contains("TransactionBatch exceeds MAX_BLOCK_SIZE"),
+                "expected batch size rejection",
+            )?;
+        }
+        other => return Err(format!("expected oversized batch rejection, got {other:?}")),
+    }
     Ok(())
 }
 
@@ -1287,7 +1400,7 @@ fn tx_batch_51_merkle_root_does_not_change_when_index_changes() -> TestResult {
         "first batch should create",
     )?;
     let second = map_err_debug(
-        TransactionBatch::new(2, UNIX_2000, all_variant_kinds(51)?),
+        TransactionBatch::new(2, UNIX_2000, first.transactions.clone()),
         "second batch should create",
     )?;
 
@@ -1308,7 +1421,7 @@ fn tx_batch_52_merkle_root_does_not_change_when_timestamp_changes() -> TestResul
         "first batch should create",
     )?;
     let second = map_err_debug(
-        TransactionBatch::new(1, UNIX_2000.saturating_add(1), all_variant_kinds(52)?),
+        TransactionBatch::new(1, UNIX_2000.saturating_add(1), first.transactions.clone()),
         "second batch should create",
     )?;
 
@@ -1345,7 +1458,7 @@ fn tx_batch_54_serialized_bytes_change_when_index_changes() -> TestResult {
         "first batch should create",
     )?;
     let second = map_err_debug(
-        TransactionBatch::new(2, UNIX_2000, all_variant_kinds(54)?),
+        TransactionBatch::new(2, UNIX_2000, first.transactions.clone()),
         "second batch should create",
     )?;
 
@@ -1366,7 +1479,7 @@ fn tx_batch_55_serialized_bytes_change_when_timestamp_changes() -> TestResult {
         "first batch should create",
     )?;
     let second = map_err_debug(
-        TransactionBatch::new(1, UNIX_2000.saturating_add(1), all_variant_kinds(55)?),
+        TransactionBatch::new(1, UNIX_2000.saturating_add(1), first.transactions.clone()),
         "second batch should create",
     )?;
 
@@ -1403,7 +1516,11 @@ fn tx_batch_57_total_size_same_when_batch_index_and_timestamp_change() -> TestRe
         "first batch should create",
     )?;
     let second = map_err_debug(
-        TransactionBatch::new(999, UNIX_2000.saturating_add(999), all_variant_kinds(57)?),
+        TransactionBatch::new(
+            999,
+            UNIX_2000.saturating_add(999),
+            first.transactions.clone(),
+        ),
         "second batch should create",
     )?;
 
@@ -1678,28 +1795,20 @@ fn tx_batch_69_from_reward_only_wraps_invalid_reward_without_batch_validation() 
         batch.serialize(),
         "batch with invalid inner reward should serialize",
     )?;
-    let decoded = map_err_debug(
+    require_any_error(
         TransactionBatch::deserialize(&bytes),
-        "batch with invalid inner reward should deserialize",
-    )?;
-
-    require_equal(
-        &decoded,
-        &batch,
-        "batch with invalid inner reward should roundtrip",
-    )?;
-
-    Ok(())
+        "batch decoder must reject invalid inner transactions",
+    )
 }
 
 #[test]
 fn tx_batch_70_batch_can_contain_invalid_inner_transfer_and_still_serialize() -> TestResult {
-    let invalid = TxKind::Transfer(Transaction {
-        sender: wallet_array(&wallet_with_repeated_hex('a'))?,
-        receiver: wallet_array(&wallet_with_repeated_hex('b'))?,
-        amount: 0,
-        timestamp: UNIX_2000,
-    });
+    let invalid = TxKind::Transfer(fixture_transaction(
+        wallet_array(&wallet_with_repeated_hex('a'))?,
+        wallet_array(&wallet_with_repeated_hex('b'))?,
+        0,
+        UNIX_2000,
+    ));
 
     let batch = map_err_debug(
         TransactionBatch::new(70, UNIX_2000, vec![invalid]),
@@ -1710,18 +1819,10 @@ fn tx_batch_70_batch_can_contain_invalid_inner_transfer_and_still_serialize() ->
         batch.serialize(),
         "batch with invalid inner transfer should serialize",
     )?;
-    let decoded = map_err_debug(
+    require_any_error(
         TransactionBatch::deserialize(&bytes),
-        "batch with invalid inner transfer should deserialize",
-    )?;
-
-    require_equal(
-        &decoded,
-        &batch,
-        "invalid-inner transfer batch should roundtrip",
-    )?;
-
-    Ok(())
+        "batch decoder must reject invalid inner transactions",
+    )
 }
 
 #[test]
@@ -1740,18 +1841,10 @@ fn tx_batch_71_batch_can_contain_invalid_inner_register_and_still_serialize() ->
         batch.serialize(),
         "batch with invalid inner register should serialize",
     )?;
-    let decoded = map_err_debug(
+    require_any_error(
         TransactionBatch::deserialize(&bytes),
-        "batch with invalid inner register should deserialize",
-    )?;
-
-    require_equal(
-        &decoded,
-        &batch,
-        "invalid-inner register batch should roundtrip",
-    )?;
-
-    Ok(())
+        "batch decoder must reject invalid inner transactions",
+    )
 }
 
 #[test]
@@ -1772,18 +1865,10 @@ fn tx_batch_72_batch_can_contain_invalid_inner_reward_and_still_serialize() -> T
         batch.serialize(),
         "batch with invalid inner reward should serialize",
     )?;
-    let decoded = map_err_debug(
+    require_any_error(
         TransactionBatch::deserialize(&bytes),
-        "batch with invalid inner reward should deserialize",
-    )?;
-
-    require_equal(
-        &decoded,
-        &batch,
-        "invalid-inner reward batch should roundtrip",
-    )?;
-
-    Ok(())
+        "batch decoder must reject invalid inner transactions",
+    )
 }
 
 #[test]
@@ -1802,30 +1887,21 @@ fn tx_batch_73_batch_can_contain_invalid_inner_nft_transfer_and_still_serialize(
         batch.serialize(),
         "batch with invalid inner NFT transfer should serialize",
     )?;
-    let decoded = map_err_debug(
+    require_any_error(
         TransactionBatch::deserialize(&bytes),
-        "batch with invalid inner NFT transfer should deserialize",
-    )?;
-
-    require_equal(
-        &decoded,
-        &batch,
-        "invalid-inner NFT transfer batch should roundtrip",
-    )?;
-
-    Ok(())
+        "batch decoder must reject invalid inner transactions",
+    )
 }
 
 #[test]
-fn tx_batch_74_deserialized_invalid_inner_transactions_can_be_detected_by_txkind_validate()
--> TestResult {
+fn tx_batch_74_decoder_and_txkind_validation_reject_invalid_inner_transactions() -> TestResult {
     let invalids = vec![
-        TxKind::Transfer(Transaction {
-            sender: wallet_array(&wallet_with_repeated_hex('a'))?,
-            receiver: wallet_array(&wallet_with_repeated_hex('b'))?,
-            amount: 0,
-            timestamp: UNIX_2000,
-        }),
+        TxKind::Transfer(fixture_transaction(
+            wallet_array(&wallet_with_repeated_hex('a'))?,
+            wallet_array(&wallet_with_repeated_hex('b'))?,
+            0,
+            UNIX_2000,
+        )),
         TxKind::RegisterNode(RegisterNodeTx {
             wallet_address: wallet_array(&wallet_with_repeated_hex('a'))?,
             timestamp: UNIX_2000.saturating_sub(1),
@@ -1847,12 +1923,12 @@ fn tx_batch_74_deserialized_invalid_inner_transactions_can_be_detected_by_txkind
         "invalid-inner batch should create",
     )?;
     let bytes = map_err_debug(batch.serialize(), "invalid-inner batch should serialize")?;
-    let decoded = map_err_debug(
+    require_any_error(
         TransactionBatch::deserialize(&bytes),
-        "invalid-inner batch should deserialize",
+        "batch decoder must reject invalid inner transactions",
     )?;
 
-    let rejected = decoded
+    let rejected = batch
         .transactions
         .iter()
         .filter(|tx| tx.validate().is_err())
@@ -1906,12 +1982,7 @@ fn tx_batch_76_touched_addresses_union_for_transfer_and_reward_batch() -> TestRe
 #[test]
 fn tx_batch_77_touched_addresses_union_deduplicates_repeated_wallets() -> TestResult {
     let wallet = wallet_array(&wallet_with_repeated_hex('a'))?;
-    let transfer = TxKind::Transfer(Transaction {
-        sender: wallet,
-        receiver: wallet,
-        amount: 1,
-        timestamp: UNIX_2000,
-    });
+    let transfer = TxKind::Transfer(fixture_transaction(wallet, wallet, 1, UNIX_2000));
     let reward = TxKind::Reward(RewardTx {
         receiver: wallet,
         amount: 1,
@@ -2417,17 +2488,17 @@ fn tx_batch_95_adversarial_large_signature_increases_storage_bytes_without_chang
 }
 
 #[test]
-fn tx_batch_96_adversarial_many_invalid_inner_transactions_roundtrip_and_reject_by_inner_validation()
+fn tx_batch_96_adversarial_many_invalid_inner_transactions_rejected_by_decoder_and_inner_validation()
 -> TestResult {
     let mut txs = Vec::new();
 
     for seed in 0_u64..64_u64 {
-        txs.push(TxKind::Transfer(Transaction {
-            sender: wallet_array(&wallet_from_seed(seed))?,
-            receiver: wallet_array(&wallet_from_seed(seed.saturating_add(1_000)))?,
-            amount: 0,
-            timestamp: UNIX_2000,
-        }));
+        txs.push(TxKind::Transfer(fixture_transaction(
+            wallet_array(&wallet_from_seed(seed))?,
+            wallet_array(&wallet_from_seed(seed.saturating_add(1_000)))?,
+            0,
+            UNIX_2000,
+        )));
     }
 
     let batch = map_err_debug(
@@ -2438,12 +2509,12 @@ fn tx_batch_96_adversarial_many_invalid_inner_transactions_roundtrip_and_reject_
         batch.serialize(),
         "many invalid inner transfers should serialize",
     )?;
-    let decoded = map_err_debug(
+    require_any_error(
         TransactionBatch::deserialize(&bytes),
-        "many invalid inner transfers should deserialize",
+        "batch decoder must reject invalid inner transactions",
     )?;
 
-    let rejected = decoded
+    let rejected = batch
         .transactions
         .iter()
         .filter(|tx| tx.validate().is_err())
@@ -2481,12 +2552,12 @@ fn tx_batch_97_adversarial_mixed_valid_invalid_duplicate_wires_counts_expected()
             TransactionBatch::new(
                 seed.saturating_add(10_000),
                 UNIX_2000,
-                vec![TxKind::Transfer(Transaction {
-                    sender: wallet_array(&wallet_from_seed(seed.saturating_add(20_000)))?,
-                    receiver: wallet_array(&wallet_from_seed(seed.saturating_add(30_000)))?,
-                    amount: 0,
-                    timestamp: UNIX_2000,
-                })],
+                vec![TxKind::Transfer(fixture_transaction(
+                    wallet_array(&wallet_from_seed(seed.saturating_add(20_000)))?,
+                    wallet_array(&wallet_from_seed(seed.saturating_add(30_000)))?,
+                    0,
+                    UNIX_2000,
+                ))],
             ),
             "invalid-inner adversarial batch should create",
         )?;
@@ -2552,13 +2623,13 @@ fn tx_batch_97_adversarial_mixed_valid_invalid_duplicate_wires_counts_expected()
     )?;
     require_equal(
         &invalid_inner,
-        &32_usize,
-        "should decode 32 batches with invalid inner txs",
+        &0_usize,
+        "decoder must reject every batch with invalid inner txs",
     )?;
     require_equal(
         &rejected_wire,
-        &32_usize,
-        "should reject 32 truncated wires",
+        &64_usize,
+        "should reject 32 truncated and 32 invalid-inner wires",
     )?;
 
     Ok(())

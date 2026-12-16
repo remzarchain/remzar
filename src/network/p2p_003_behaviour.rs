@@ -35,11 +35,8 @@ use crate::network::p2p_009_events::kad_ready_addrs;
 /// Hard cap for a single gossipsub payload (bytes).
 const GOSSIPSUB_MAX_TRANSMIT_SIZE: usize = 2 * 1024 * 1024;
 
-/// Cap the number of messages that can be bundled into a single RPC.
-const GOSSIPSUB_MAX_MESSAGES_PER_RPC: usize = 16;
-
 /// Cap internal queueing in gossipsub connection handlers to reduce memory pressure under load.
-const GOSSIPSUB_CONN_HANDLER_QUEUE_LEN: usize = 32;
+const GOSSIPSUB_CONN_HANDLER_QUEUE_LEN: usize = 128;
 
 /// Defensive bound on how many identify-learned listen addrs we ingest at once.
 const MAX_IDENTIFY_ADDRS_INGEST: usize = 64;
@@ -58,17 +55,29 @@ const IDENTIFY_INTERVAL_SECS: u64 = 45;
 
 /* ───────────── composite behaviour ───────────── */
 
-#[derive(NetworkBehaviour)]
-#[behaviour(out_event = "OutEvent")]
-pub struct RemzarBehaviour {
-    pub ping: Ping,
-    pub gossipsub: Gossipsub,
-    pub kademlia: Kademlia<MemoryStore>,
-    pub identify: Identify,
-    pub blocktx: BlockTxExchange,
-    pub version: VersionExchange,
-    pub pq: PqExchange,
+// Keep the allowance local to the external derive expansion. Handwritten
+// behaviour methods and the rest of the crate retain unreachable-code checks.
+#[allow(unreachable_code)]
+mod derived_behaviour {
+    use super::{
+        BlockTxExchange, Gossipsub, Identify, Kademlia, MemoryStore, NetworkBehaviour, OutEvent,
+        Ping, PqExchange, VersionExchange,
+    };
+
+    #[derive(NetworkBehaviour)]
+    #[behaviour(out_event = "OutEvent")]
+    pub struct RemzarBehaviour {
+        pub ping: Ping,
+        pub gossipsub: Gossipsub,
+        pub kademlia: Kademlia<MemoryStore>,
+        pub identify: Identify,
+        pub blocktx: BlockTxExchange,
+        pub version: VersionExchange,
+        pub pq: PqExchange,
+    }
 }
+
+pub use derived_behaviour::RemzarBehaviour;
 
 /* ───────────── unified event enum ───────────── */
 
@@ -139,7 +148,6 @@ impl RemzarBehaviour {
             .validation_mode(ValidationMode::Strict)
             .heartbeat_interval(Duration::from_millis(700))
             .max_transmit_size(GOSSIPSUB_MAX_TRANSMIT_SIZE)
-            .max_messages_per_rpc(Some(GOSSIPSUB_MAX_MESSAGES_PER_RPC))
             .connection_handler_queue_len(GOSSIPSUB_CONN_HANDLER_QUEUE_LEN)
             .build()
             .map_err(|e| anyhow!("gossipsub config build error: {e}"))?;

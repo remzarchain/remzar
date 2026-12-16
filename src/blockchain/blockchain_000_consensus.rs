@@ -1,6 +1,8 @@
 //! blockchain_000_consensus.rs
 
+use crate::blockchain::block_002_blocks::Block;
 use crate::blockchain::transaction_002_tx_register::RegisterNodeTx;
+use crate::blockchain::validation::BlockchainValidation;
 use crate::blockchain::validatorstate::ValidatorState;
 use crate::consensus::por_000_ephemeral_registration::RegistryData;
 use crate::consensus::por_001_consensus_config::PorConsensusConfig;
@@ -8,7 +10,7 @@ use crate::consensus::por_002_puzzle_engine::PorPuzzleEngine;
 use crate::consensus::por_002_puzzle_engine::PorPuzzleSolution;
 use crate::consensus::por_003_puzzle_pool::PorPuzzlePool;
 use crate::consensus::por_004_puzzle_proof::PorPuzzleProof;
-use crate::consensus::por_005_time_management::TimeManager;
+use crate::consensus::por_005_time_management::{LocalMintStage, TimeManager};
 use crate::consensus::por_006_committee_eligibility::CommitteeEligibility;
 use crate::consensus::por_006_committee_eligibility::CommitteeEligibilityConfig;
 use crate::consensus::por_007_leader_schedule::LeaderSchedule;
@@ -20,6 +22,7 @@ use crate::utility::time_policy::TimePolicy;
 use chrono::DateTime;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Maximum number of unknown-parent puzzle proofs retained globally.
 const MAX_BUFFERED_UNKNOWN_PARENT_PROOFS: usize = 256;
@@ -57,8 +60,8 @@ pub struct BlockchainConsensus {
     /// cryptographically valid.
     pending_proofs_by_prev_hash: HashMap<[u8; 64], Vec<PorPuzzleProof>>,
 
-    /// Stash the most recent POR puzzle proof so the caller can gossip it.
-    pending_puzzle_proof: Option<PorPuzzleProof>,
+    /// Verified local proof and independently consumable gossip copy.
+    local_puzzle_cache: LocalPuzzleCache,
 
     /// Runtime/orchestration catch-up gate.
     runtime_rejoin_catchup_gate_active: bool,
@@ -78,6 +81,25 @@ pub struct BlockchainConsensus {
     leader_schedule: LeaderSchedule,
 }
 
+/// Gossip delivery must never consume the proof used for local assembly.
+#[derive(Default)]
+struct LocalPuzzleCache {
+    staged: Option<PorPuzzleProof>,
+    outbound: Option<PorPuzzleProof>,
+}
+
+impl LocalPuzzleCache {
+    fn store(&mut self, proof: PorPuzzleProof) {
+        self.outbound = Some(proof.clone());
+        self.staged = Some(proof);
+    }
+
+    fn clear(&mut self) -> Option<PorPuzzleProof> {
+        self.outbound = None;
+        self.staged.take()
+    }
+}
+
 impl BlockchainConsensus {
     #[must_use = "BlockchainConsensus::new returns a consensus engine that should be retained by the block builder"]
     pub fn new(
@@ -85,6 +107,7 @@ impl BlockchainConsensus {
         local_wallet: String,
         tm: Arc<TimeManager>,
     ) -> Result<Self, ErrorDetection> {
+        tm.cfg().validate()?;
         let tip = db_manager.get_tip_height()?;
 
         // Canonicalize local wallet once so all comparisons are CANONICAL ONLY.
@@ -122,7 +145,7 @@ impl BlockchainConsensus {
             por_engine,
             puzzle_pool: PorPuzzlePool::new(),
             pending_proofs_by_prev_hash: HashMap::new(),
-            pending_puzzle_proof: None,
+            local_puzzle_cache: LocalPuzzleCache::default(),
             runtime_rejoin_catchup_gate_active: false,
             runtime_rejoin_catchup_reason: None,
             runtime_branch_hydration_active: false,
@@ -183,17 +206,36 @@ impl BlockchainConsensus {
 
     /// Peek at the most recent POR puzzle proof, if any.
     pub fn pending_puzzle_proof(&self) -> Option<&PorPuzzleProof> {
-        self.pending_puzzle_proof.as_ref()
+        self.local_puzzle_cache.staged.as_ref()
     }
 
-    /// Take and clear the most recent POR puzzle proof (for gossip).
+    /// Consume only the outbound copy; the verified assembly proof is retained.
     pub fn take_pending_puzzle_proof(&mut self) -> Option<PorPuzzleProof> {
-        self.pending_puzzle_proof.take()
+        self.local_puzzle_cache.outbound.take()
+    }
+
+    /// Retry failed gossip only if this is still the verified local proof.
+    pub(crate) fn retry_puzzle_proof_gossip(&mut self, proof: PorPuzzleProof) {
+        if self
+            .local_puzzle_cache
+            .staged
+            .as_ref()
+            .is_some_and(|staged| {
+                Self::staged_proof_matches_context(
+                    Some(staged),
+                    proof.height,
+                    proof.prev_block_hash,
+                    &proof.validator,
+                ) && staged.output == proof.output
+            })
+        {
+            self.local_puzzle_cache.outbound = Some(proof);
+        }
     }
 
     /// Clear any staged local puzzle proof without using it for block assembly.
     pub fn clear_pending_puzzle_proof(&mut self) -> Option<PorPuzzleProof> {
-        self.pending_puzzle_proof.take()
+        self.local_puzzle_cache.clear()
     }
 
     /// Mark whether orchestration is still holding this node in catch-up mode.
@@ -634,15 +676,6 @@ impl BlockchainConsensus {
             return false;
         }
 
-        tracing::debug!(
-            "{} [POR][PUZZLE][RECV][OK][{}] height={} validator_id={} prev_hash={} output_present=true",
-            Self::runtime_log_timestamp(),
-            path_label,
-            proof.height,
-            Self::wallet_short(&proof.validator),
-            Self::hash_short(&proof.prev_block_hash),
-        );
-
         true
     }
 
@@ -794,13 +827,6 @@ impl BlockchainConsensus {
                         parent_idx,
                         expected_h
                     );
-                } else {
-                    tracing::debug!(
-                        "{} [POR][PUZZLE][RECV][MAIN] proof for h={} builds on local-known parent_idx={}",
-                        Self::runtime_log_timestamp(),
-                        proof.height,
-                        parent_idx
-                    );
                 }
             }
             None => {
@@ -846,36 +872,9 @@ impl BlockchainConsensus {
         wallet_can: &str,
         height: u64,
     ) -> Result<bool, ErrorDetection> {
-        let is_canonically_known = self.validator_state.is_canonically_known(wallet_can)?;
-        let meta = self.validator_state.meta_for(wallet_can);
-
-        match meta.as_ref() {
-            Some(m) => {
-                tracing::debug!(
-                    "{} [MINT][REG][CHECK] wallet_present=true h={} meta_present=true join_height={} last_renew_height={} exit_height_present={} is_canonically_known={}",
-                    Self::runtime_log_timestamp(),
-                    height,
-                    m.join_height,
-                    m.last_renew_height,
-                    m.exit_height.is_some(),
-                    is_canonically_known
-                );
-            }
-            None => {
-                tracing::debug!(
-                    "{} [MINT][REG][CHECK] wallet_present=true h={} meta_present=false is_canonically_known={}",
-                    Self::runtime_log_timestamp(),
-                    height,
-                    is_canonically_known
-                );
-            }
-        }
-
-        if is_canonically_known {
-            return Ok(true);
-        }
-
-        Ok(false)
+        Ok(!self
+            .validator_state
+            .registration_due_at(wallet_can, height)?)
     }
 
     /// Collect deterministic RegisterNodeTx values for wallets that are present.
@@ -936,7 +935,7 @@ impl BlockchainConsensus {
                 continue;
             }
 
-            match RegisterNodeTx::new(wallet_can.clone()) {
+            match RegisterNodeTx::new(wallet_can) {
                 Ok(reg_tx) => {
                     tracing::debug!(
                         "{} [MINT][REG] including RegisterNodeTx wallet_id={} height={}",
@@ -1041,16 +1040,40 @@ impl BlockchainConsensus {
         self.gc_buffered_puzzle_proofs_below(height);
     }
 
+    /// Scheduling hint only. Existing runtime and consensus guards still apply.
+    /// Uses the same cache predicate as the builder's puzzle-reuse path.
+    pub(crate) fn local_mint_stage(&self, height: u64, prev_hash: [u8; 64]) -> LocalMintStage {
+        if self.has_staged_local_puzzle_for_current_context(height, prev_hash) {
+            LocalMintStage::PuzzleStaged
+        } else {
+            LocalMintStage::NeedsPuzzle
+        }
+    }
+
     fn has_staged_local_puzzle_for_current_context(
         &self,
         height: u64,
         prev_hash: [u8; 64],
     ) -> bool {
-        match self.pending_puzzle_proof.as_ref() {
+        Self::staged_proof_matches_context(
+            self.local_puzzle_cache.staged.as_ref(),
+            height,
+            prev_hash,
+            &self.local_wallet,
+        )
+    }
+
+    fn staged_proof_matches_context(
+        proof: Option<&PorPuzzleProof>,
+        height: u64,
+        prev_hash: [u8; 64],
+        local_wallet: &str,
+    ) -> bool {
+        match proof {
             Some(proof) => {
                 proof.height == height
                     && proof.prev_block_hash == prev_hash
-                    && proof.validator.eq_ignore_ascii_case(&self.local_wallet)
+                    && proof.validator.eq_ignore_ascii_case(local_wallet)
             }
             None => false,
         }
@@ -1058,7 +1081,7 @@ impl BlockchainConsensus {
 
     /// This prevents reusing a proof from an earlier height or parent.
     fn invalidate_stale_staged_local_puzzle(&mut self, height: u64, prev_hash: [u8; 64]) {
-        let should_clear = match self.pending_puzzle_proof.as_ref() {
+        let should_clear = match self.local_puzzle_cache.staged.as_ref() {
             Some(proof) => {
                 !(proof.height == height
                     && proof.prev_block_hash == prev_hash
@@ -1068,7 +1091,7 @@ impl BlockchainConsensus {
         };
 
         if should_clear {
-            if let Some(proof) = self.pending_puzzle_proof.as_ref() {
+            if let Some(proof) = self.local_puzzle_cache.staged.as_ref() {
                 tracing::debug!(
                     "{} [POR][PUZZLE][CACHE] clearing stale staged proof old_height={} old_prev_hash={} new_height={} new_prev_hash={}",
                     Self::runtime_log_timestamp(),
@@ -1078,12 +1101,12 @@ impl BlockchainConsensus {
                     hex::encode(prev_hash),
                 );
             }
-            self.pending_puzzle_proof = None;
+            self.local_puzzle_cache.clear();
         }
     }
 
     fn clear_staged_local_puzzle_proof_with_reason(&mut self, reason: &str) {
-        if let Some(proof) = self.pending_puzzle_proof.take() {
+        if let Some(proof) = self.local_puzzle_cache.clear() {
             tracing::debug!(
                 "{} [POR][PUZZLE][CACHE] dropped staged local proof reason={} height={} validator={} prev_hash={}",
                 Self::runtime_log_timestamp(),
@@ -1436,13 +1459,27 @@ impl BlockchainConsensus {
         self.run_local_puzzle_for_block(height, prev_hash)
     }
 
-    /// Main consensus gate invoked by the block builder before assembly.
+    /// Compatibility preparation gate for callers that do not consume a timestamp.
+    ///
+    /// Builders must migrate to authorize_build_timestamp and final candidate
+    /// validation; this wrapper alone cannot validate a completed block.
     pub fn assert_can_build_block(
         &mut self,
         height: u64,
         prev_hash: [u8; 64],
         bypass_leader: bool,
     ) -> Result<(), ErrorDetection> {
+        self.authorize_build_timestamp(height, prev_hash, bypass_leader)?;
+        Ok(())
+    }
+
+    /// Prepare local puzzle work and return the exact authorized UNIX timestamp.
+    pub fn authorize_build_timestamp(
+        &mut self,
+        height: u64,
+        prev_hash: [u8; 64],
+        bypass_leader: bool,
+    ) -> Result<u64, ErrorDetection> {
         if bypass_leader {
             return Err(ErrorDetection::ValidationError {
                 message: "bypass_leader is disabled (fork lever)".into(),
@@ -1520,7 +1557,140 @@ impl BlockchainConsensus {
 
         self.ensure_runtime_local_proposal_safety(height, prev_hash, "build_gate_final")?;
 
+        Ok(now)
+    }
+
+    /// Recheck the actual local candidate immediately before persistence.
+    pub fn validate_local_candidate_before_persistence(
+        &mut self,
+        block: &Block,
+        parent: &Block,
+    ) -> Result<(), ErrorDetection> {
+        block.validate_with_parent(parent)?;
+        let height = block.metadata.index;
+        let prev_hash = block.metadata.previous_hash;
+
+        if block.miner_wallet() != self.local_wallet.as_str() {
+            return Err(ErrorDetection::ValidationError {
+                message: "Local candidate miner does not match the local wallet".into(),
+                tx_id: None,
+            });
+        }
+
+        self.ensure_runtime_local_proposal_safety(height, prev_hash, "candidate_precheck")?;
+        if !self.has_staged_local_puzzle_for_current_context(height, prev_hash) {
+            return Err(ErrorDetection::ValidationError {
+                message: format!(
+                    "Local candidate has no staged puzzle for height {height} and parent"
+                ),
+                tx_id: None,
+            });
+        }
+
+        BlockchainValidation::validate_block_timestamp_deterministic(
+            &block.metadata,
+            Some(parent.metadata.timestamp),
+            &self.tm,
+        )?;
+        LeaderSchedule::validate_proposer_from_block_timestamp(
+            &self.validator_state,
+            &self.committee_eligibility,
+            &self.tm,
+            prev_hash,
+            height,
+            block.metadata.timestamp,
+            block.miner_wallet(),
+        )?;
+
+        let now = Self::now_unix()?;
+        Self::validate_local_candidate_round(&self.tm, height, block.metadata.timestamp, now)?;
+        self.leader_schedule.assert_local_can_mint_now(
+            &self.validator_state,
+            &self.committee_eligibility,
+            &self.tm,
+            prev_hash,
+            height,
+            now,
+        )?;
+
+        // Check persisted canonical context too; runtime markers may lag.
+        if self.db_manager.get_tip_height()? != parent.metadata.index
+            || self.db_manager.get_latest_block_hash()? != prev_hash
+        {
+            return Err(ErrorDetection::ValidationError {
+                message: "Canonical parent changed while assembling the local candidate".into(),
+                tx_id: None,
+            });
+        }
+
+        self.ensure_runtime_local_proposal_safety(height, prev_hash, "candidate_final")
+    }
+
+    /// Local-only publication check. Never use wall-clock round matching to
+    /// reject downloaded or historical blocks.
+    fn validate_local_candidate_round(
+        tm: &TimeManager,
+        height: u64,
+        candidate_ts: u64,
+        now: u64,
+    ) -> Result<(), ErrorDetection> {
+        let (candidate_round, _, _, _) =
+            LeaderSchedule::round_for_height_from_timestamp(tm, height, candidate_ts)?;
+        let (current_round, _, _, _) = LeaderSchedule::round_for_height_now(tm, height, now)?;
+
+        if candidate_ts > now {
+            return Err(ErrorDetection::ValidationError {
+                message: format!(
+                    "Local candidate timestamp is in the future: candidate_ts={candidate_ts} now={now}"
+                ),
+                tx_id: None,
+            });
+        }
+        if candidate_round != current_round {
+            return Err(ErrorDetection::ValidationError {
+                message: format!(
+                    "Local candidate crossed a proposer round boundary: height={height} candidate_round={candidate_round} current_round={current_round}; rebuild candidate"
+                ),
+                tx_id: None,
+            });
+        }
         Ok(())
+    }
+
+    fn ensure_puzzle_parent_current(
+        &self,
+        height: u64,
+        prev_hash: [u8; 64],
+    ) -> Result<(), ErrorDetection> {
+        let expected_parent =
+            height
+                .checked_sub(1)
+                .ok_or_else(|| ErrorDetection::ValidationError {
+                    message: "Genesis has no puzzle parent".into(),
+                    tx_id: None,
+                })?;
+        if self.db_manager.get_tip_height()? != expected_parent
+            || self.db_manager.get_latest_block_hash()? != prev_hash
+        {
+            return Err(ErrorDetection::ValidationError {
+                message: "Canonical parent changed during local puzzle preparation".into(),
+                tx_id: None,
+            });
+        }
+        Ok(())
+    }
+
+    fn local_puzzle_budget_secs(
+        tm: &TimeManager,
+        height: u64,
+        now: u64,
+    ) -> Result<u64, ErrorDetection> {
+        tm.local_proposal_budget(height, now)?
+            .map(|budget| budget.puzzle_budget_secs)
+            .ok_or_else(|| ErrorDetection::ValidationError {
+                message: "Insufficient puzzle time before proposal or round boundary after assembly reserve".into(),
+                tx_id: None,
+            })
     }
 
     fn run_local_puzzle_for_block(
@@ -1547,16 +1717,60 @@ impl BlockchainConsensus {
 
         self.ensure_runtime_local_proposal_safety(height, prev_hash, "local_puzzle_solve")?;
 
-        let cfg = self.por_engine.config();
-
+        self.ensure_local_can_stage_puzzle_for_context(height, prev_hash)?;
+        self.ensure_puzzle_parent_current(height, prev_hash)?;
+        let clock_anchor = Instant::now();
+        let before_now = Self::now_unix()?;
+        let before = LeaderSchedule::trace_for_now(
+            &self.validator_state,
+            &self.committee_eligibility,
+            &self.tm,
+            prev_hash,
+            height,
+            before_now,
+        )?;
+        LeaderSchedule::ensure_enough_time_in_round_for_local_puzzle(
+            &self.tm,
+            before.in_round_secs,
+        )?;
+        let budget = Self::local_puzzle_budget_secs(&self.tm, height, before_now)?;
+        let deadline = clock_anchor
+            .checked_add(Duration::from_secs(budget))
+            .ok_or_else(|| ErrorDetection::ValidationError {
+                message: "Local puzzle deadline overflow".into(),
+                tx_id: None,
+            })?;
+        let cfg = self.por_engine.config().clone();
         let header = self
             .por_engine
             .derive_puzzle(height, &self.local_wallet, prev_hash);
-
-        let solution: PorPuzzleSolution = self.por_engine.solve_locally_checked(&header)?;
-
-        self.puzzle_pool
-            .record_success_checked(height, &self.local_wallet, solution.output)?;
+        let solution: PorPuzzleSolution = self
+            .por_engine
+            .solve_locally_before_deadline(&header, deadline)?;
+        self.por_engine
+            .verify_checked(&solution, height, &self.local_wallet, prev_hash)?;
+        self.ensure_runtime_local_proposal_safety(height, prev_hash, "local_puzzle_completed")?;
+        self.ensure_local_can_stage_puzzle_for_context(height, prev_hash)?;
+        let after_now = Self::now_unix()?;
+        let after = LeaderSchedule::trace_for_now(
+            &self.validator_state,
+            &self.committee_eligibility,
+            &self.tm,
+            prev_hash,
+            height,
+            after_now,
+        )?;
+        if after_now < before_now
+            || after.decision.round != before.decision.round
+            || after.snapshot.committee_hash != before.snapshot.committee_hash
+            || after.decision.leader != before.decision.leader
+        {
+            return Err(ErrorDetection::ValidationError {
+                message: "Local puzzle context changed while solving; retry in the current round"
+                    .into(),
+                tx_id: None,
+            });
+        }
 
         let proof = PorPuzzleProof::from_solution(&solution);
 
@@ -1588,7 +1802,17 @@ impl BlockchainConsensus {
             });
         }
 
-        self.pending_puzzle_proof = Some(proof.clone());
+        self.ensure_puzzle_parent_current(height, prev_hash)?;
+        if Instant::now() >= deadline {
+            return Err(ErrorDetection::ValidationError {
+                message: "Local puzzle validation exhausted the assembly reserve".into(),
+                tx_id: None,
+            });
+        }
+        self.puzzle_pool
+            .record_success_checked(height, &self.local_wallet, solution.output)?;
+
+        self.local_puzzle_cache.store(proof.clone());
 
         tracing::debug!(
             "{} [POR][PUZZLE] h={} solved=true solved_in_ms={} target_delay_s={} local_proof=true",

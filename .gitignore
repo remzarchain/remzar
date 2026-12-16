@@ -1,22 +1,37 @@
+# Rust build artifacts
 target/
+
+# Environment variables
 .env
+.env.*
+!.env.example
+
+# Logs
 *.log
 
+# Blockchain runtime data
 node_data/
 data/
 
+# Wallets and secrets
 wallet/
 wallets/
-
 key/
 keys/
 secret/
 secrets/
+*.pem
+*.key
 
-Dockerfile
-docker-compose.yml
+# Fuzz generated artifacts
+fuzz/artifacts/
+fuzz/coverage/
 
+# IDE configuration
 .vscode/
+.idea/
 launch.json
 
-launch.json
+# Operating system files
+.DS_Store
+Thumbs.db

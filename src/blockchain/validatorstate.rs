@@ -17,6 +17,9 @@ use crate::utility::alpha_002_error_detection_system::ErrorDetection;
 use crate::utility::helper::canon_wallet_id_checked;
 use crate::utility::time_policy::TimePolicy;
 
+/// Validator replay output; an alias only, with no representation change.
+type ValidatorReplayOutput = (BTreeMap<String, ValidatorMeta>, Option<[u8; 64]>);
+
 /// Dedicated key under `STATE_COLUMN_NAME` for validator state snapshot.
 const VALIDATOR_STATE_KEY: &[u8] = b"validator_state_v1";
 
@@ -28,6 +31,20 @@ const MULTI_VALIDATOR_EVER_SEEN_KEY: &[u8] = b"validator_multi_validator_ever_se
 pub struct ValidatorState {
     inner: BTreeMap<String, ValidatorMeta>,
     db_manager: RockDBManager,
+    // Verified canonical checkpoint, advanced only after replay and persistence.
+    // Keep its map independent of speculative/direct mutations of `inner`.
+    replay_cache: Option<(u64, [u8; 64], BTreeMap<String, ValidatorMeta>)>,
+}
+
+/// Read-only worker output. Only the orchestration owner may install it.
+#[derive(Debug)]
+pub(crate) struct PreparedValidatorState {
+    tip: u64,
+    tip_hash: [u8; 64],
+    map: BTreeMap<String, ValidatorMeta>,
+    require_latest: bool,
+    replayed_blocks: u64,
+    incremental: bool,
 }
 
 impl ValidatorState {
@@ -39,6 +56,7 @@ impl ValidatorState {
         Self {
             inner: BTreeMap::new(),
             db_manager,
+            replay_cache: None,
         }
     }
 
@@ -61,6 +79,7 @@ impl ValidatorState {
         Ok(Self {
             inner: map,
             db_manager,
+            replay_cache: None,
         })
     }
 
@@ -193,6 +212,18 @@ impl ValidatorState {
         self.commit()?;
         self.persist_multi_validator_latch_if_needed()?;
         Ok(())
+    }
+
+    /// Producer policy: renew from canonical inclusion height, with half a
+    /// lease available for retries. This does not change consensus lease rules.
+    pub fn registration_due_at(&self, wallet: &str, height: u64) -> Result<bool, ErrorDetection> {
+        let wallet = canon_wallet_id_checked(wallet)?;
+        let cfg = ValidatorLifecycle::config();
+        cfg.validate()?;
+        Ok(self
+            .inner
+            .get(&wallet)
+            .is_none_or(|meta| canonical_renewal_due(meta, height, cfg.lease_blocks)))
     }
 
     pub fn is_canonically_known(&self, wallet: &str) -> Result<bool, ErrorDetection> {
@@ -435,87 +466,206 @@ impl ValidatorState {
     // Chain replay / reorg support
     // ─────────────────────────────────────────────────────────────
 
-    fn build_replay_map_from_chain(
-        &self,
+    /// Replay only canonical evidence. The loader is injectable so regression
+    /// tests exercise the same replay logic without needing a running node.
+    fn replay_range<F>(
+        mut map: BTreeMap<String, ValidatorMeta>,
+        from: u64,
         tip: u64,
-    ) -> Result<BTreeMap<String, ValidatorMeta>, ErrorDetection> {
-        let mut map: BTreeMap<String, ValidatorMeta> = BTreeMap::new();
-
-        // Canonical founder comes from block 0 only.
-        // This is the only special-case bootstrap rule and it is replay-derived,
-        // not local-state-derived.
-        Self::seed_founder_from_canonical_genesis(&mut map, &self.db_manager)?;
-
-        for idx in 0..=tip {
-            let maybe_bytes = self.db_manager.get_tx_batch_bytes_by_index(idx)?;
-            let bytes = match maybe_bytes {
-                Some(b) => b,
+        mut parent_hash: Option<[u8; 64]>,
+        mut load: F,
+    ) -> Result<ValidatorReplayOutput, ErrorDetection>
+    where
+        F: FnMut(u64) -> Result<(Block, Option<TransactionBatch>), ErrorDetection>,
+    {
+        for idx in from..=tip {
+            let (block, batch) = load(idx)?;
+            let timestamp = Self::canonical_event_timestamp_for_block(&block, idx)?;
+            if parent_hash.is_some_and(|hash| block.metadata.previous_hash != hash) {
+                return Err(validation_err(format!(
+                    "ValidatorState canonical parent discontinuity at height {idx}"
+                )));
+            }
+            match batch {
+                Some(batch) => {
+                    if batch.index != idx {
+                        return Err(validation_err(format!(
+                            "ValidatorState batch height mismatch at height {idx}"
+                        )));
+                    }
+                    for kind in &batch.transactions {
+                        if let TxKind::RegisterNode(reg) = kind {
+                            Self::upsert_register_into_map(&mut map, idx, timestamp, reg)?;
+                        }
+                    }
+                }
+                None if idx == 0 => {} // Genesis may have no transaction batch.
                 None => {
-                    continue;
-                }
-            };
-
-            // Guardrail: if a batch exists for this height, the corresponding
-            // canonical block must also exist so lifecycle time is chain-derived.
-            let block = self
-                .db_manager
-                .get_block_by_index(idx)?
-                .ok_or_else(|| ErrorDetection::NotFound {
-                    resource: format!(
-                        "ValidatorState::build_replay_map_from_chain block at height {} for existing tx batch",
-                        idx
-                    ),
-                })?;
-
-            let canonical_event_timestamp = Self::canonical_event_timestamp_for_block(&block, idx)?;
-
-            let batch = TransactionBatch::deserialize(&bytes).map_err(|e| {
-                ErrorDetection::SerializationError {
-                    details: format!(
-                        "ValidatorState::build_replay_map_from_chain: failed to deserialize batch at height {}: {:?}",
-                        idx, e
-                    ),
-                }
-            })?;
-
-            for kind in &batch.transactions {
-                if let TxKind::RegisterNode(reg) = kind {
-                    let _ = Self::upsert_register_into_map(
-                        &mut map,
-                        idx,
-                        canonical_event_timestamp,
-                        reg,
-                    )?;
+                    return Err(ErrorDetection::NotFound {
+                        resource: format!("ValidatorState canonical batch at height {idx}"),
+                    });
                 }
             }
+            parent_hash = Some(block.block_hash);
         }
-
         ValidatorLifecycle::validate_map(&map)?;
-        Ok(map)
+        Ok((map, parent_hash))
     }
 
-    fn replace_with_rebuilt_map(
-        &mut self,
-        map: BTreeMap<String, ValidatorMeta>,
-    ) -> Result<(), ErrorDetection> {
-        ValidatorLifecycle::validate_map(&map)?;
-
-        self.inner = map;
-        self.commit()?;
-        self.persist_multi_validator_latch_if_needed()?;
-
-        Ok(())
+    /// True only for a verified checkpoint matching BOTH the canonical parent
+    /// and the live map. This performs no replay, writes, or recovery.
+    pub(crate) fn is_verified_at_current_tip(&self) -> Result<bool, ErrorDetection> {
+        let tip = self.db_manager.get_tip_height()?;
+        let Some(block) = self.db_manager.get_block_by_index(tip)? else {
+            return Ok(false);
+        };
+        Ok(block.metadata.index == tip
+            && replay_cache_matches(
+                self.replay_cache.as_ref(),
+                tip,
+                block.block_hash,
+                &self.inner,
+            ))
     }
 
-    pub fn rebuild_from_chain(&mut self, up_to_height: Option<u64>) -> Result<(), ErrorDetection> {
+    /// Prepare on a snapshot in spawn_blocking. This method NEVER writes the DB
+    /// or publishes state, so a stale worker cannot overwrite a reorg or new tip.
+    pub(crate) fn prepare_refresh(
+        &self,
+        up_to_height: Option<u64>,
+    ) -> Result<PreparedValidatorState, ErrorDetection> {
         let tip = match up_to_height {
             Some(h) => h,
             None => self.db_manager.get_tip_height()?,
         };
+        let tip_block =
+            self.db_manager
+                .get_block_by_index(tip)?
+                .ok_or_else(|| ErrorDetection::NotFound {
+                    resource: format!("ValidatorState replay tip block at height {tip}"),
+                })?;
+        Self::canonical_event_timestamp_for_block(&tip_block, tip)?;
+        let tip_hash = tip_block.block_hash;
 
-        let rebuilt = self.build_replay_map_from_chain(tip)?;
+        // Verify that the old checkpoint is still on the canonical branch.
+        // Never extend a checkpoint from an orphaned branch. Explicit rebuilds
+        // always replay from genesis, preserving the reorg recovery contract.
+        let base = match self.replay_cache.as_ref() {
+            Some((height, hash, map)) if up_to_height.is_none() && *height <= tip => {
+                let canonical = self.db_manager.get_block_by_index(*height)?;
+                canonical
+                    .filter(|block| block.metadata.index == *height && block.block_hash == *hash)
+                    .map(|_| (*height, *hash, map.clone()))
+            }
+            _ => None,
+        };
+        let incremental = base.is_some();
+        let (map, end_hash, replayed_blocks) = if let Some((height, hash, map)) = base {
+            if height == tip {
+                (map, Some(hash), 0)
+            } else {
+                let next_height = height
+                    .checked_add(1)
+                    .ok_or_else(|| validation_err("Validator replay next height overflow"))?;
+                let replay_count = tip
+                    .checked_sub(height)
+                    .ok_or_else(|| validation_err("Validator replay checkpoint exceeds tip"))?;
+                let (map, end) = Self::replay_range(map, next_height, tip, Some(hash), |idx| {
+                    self.load_replay_entry(idx)
+                })?;
+                (map, end, replay_count)
+            }
+        } else {
+            let mut map = BTreeMap::new();
+            Self::seed_founder_from_canonical_genesis(&mut map, &self.db_manager)?;
+            let (map, end) =
+                Self::replay_range(map, 0, tip, None, |idx| self.load_replay_entry(idx))?;
+            (map, end, tip.saturating_add(1))
+        };
+        if end_hash != Some(tip_hash) {
+            return Err(validation_err(
+                "ValidatorState canonical branch changed during preparation",
+            ));
+        }
+        Ok(PreparedValidatorState {
+            tip,
+            tip_hash,
+            map,
+            require_latest: up_to_height.is_none(),
+            replayed_blocks,
+            incremental,
+        })
+    }
 
-        self.replace_with_rebuilt_map(rebuilt)?;
+    fn load_replay_entry(
+        &self,
+        idx: u64,
+    ) -> Result<(Block, Option<TransactionBatch>), ErrorDetection> {
+        let block =
+            self.db_manager
+                .get_block_by_index(idx)?
+                .ok_or_else(|| ErrorDetection::NotFound {
+                    resource: format!("ValidatorState canonical block at height {idx}"),
+                })?;
+        let batch = self
+            .db_manager
+            .get_tx_batch_bytes_by_index(idx)?
+            .map(|bytes| TransactionBatch::deserialize(&bytes))
+            .transpose()?;
+        Ok((block, batch))
+    }
+
+    /// Called only by the canonical-state owner, after the worker has finished.
+    /// Reject stale output, including same-height forks, before any persistence.
+    pub(crate) fn install_prepared(
+        &mut self,
+        prepared: PreparedValidatorState,
+    ) -> Result<bool, ErrorDetection> {
+        let current_tip = self.db_manager.get_tip_height()?;
+        let current = self.db_manager.get_block_by_index(prepared.tip)?;
+        if !prepared_matches_canonical(
+            &prepared,
+            current_tip,
+            current.as_ref().map(|b| (b.metadata.index, b.block_hash)),
+        ) {
+            return Ok(false);
+        }
+        ValidatorLifecycle::validate_map(&prepared.map)?;
+        let previous = std::mem::replace(&mut self.inner, prepared.map);
+        // On failure, restore the in-memory map and invalidate the checkpoint.
+        // Startup always verifies persisted state against canonical history.
+        if let Err(error) = self
+            .commit()
+            .and_then(|()| self.persist_multi_validator_latch_if_needed())
+        {
+            self.inner = previous;
+            self.replay_cache = None;
+            return Err(error);
+        }
+        self.replay_cache = Some((prepared.tip, prepared.tip_hash, self.inner.clone()));
+        tracing::debug!(
+            "[VALIDATORS][REFRESH] tip={} mode={} replayed_blocks={}",
+            prepared.tip,
+            if prepared.incremental {
+                "incremental"
+            } else {
+                "full"
+            },
+            prepared.replayed_blocks,
+        );
+        Ok(true)
+    }
+
+    pub fn rebuild_from_chain(&mut self, up_to_height: Option<u64>) -> Result<(), ErrorDetection> {
+        if up_to_height.is_none() && self.is_verified_at_current_tip()? {
+            return Ok(());
+        }
+        let prepared = self.prepare_refresh(up_to_height)?;
+        if !self.install_prepared(prepared)? {
+            return Err(validation_err(
+                "ValidatorState canonical tip changed before installation",
+            ));
+        }
         Ok(())
     }
 
@@ -590,4 +740,30 @@ fn validation_err(msg: impl Into<String>) -> ErrorDetection {
         message: msg.into(),
         tx_id: None,
     }
+}
+
+fn prepared_matches_canonical(
+    prepared: &PreparedValidatorState,
+    current_tip: u64,
+    canonical: Option<(u64, [u8; 64])>,
+) -> bool {
+    current_tip >= prepared.tip
+        && (!prepared.require_latest || current_tip == prepared.tip)
+        && canonical == Some((prepared.tip, prepared.tip_hash))
+}
+
+fn replay_cache_matches(
+    cached: Option<&(u64, [u8; 64], BTreeMap<String, ValidatorMeta>)>,
+    tip: u64,
+    hash: [u8; 64],
+    current: &BTreeMap<String, ValidatorMeta>,
+) -> bool {
+    cached.is_some_and(|(height, parent, map)| *height == tip && *parent == hash && map == current)
+}
+
+fn canonical_renewal_due(meta: &ValidatorMeta, height: u64, lease_blocks: u64) -> bool {
+    let interval =
+        GlobalConfiguration::CANONICAL_RENEW_INTERVAL_BLOCKS.min(lease_blocks.div_euclid(2).max(1));
+    height.saturating_sub(meta.last_renew_height) >= interval
+        || meta.exit_height.is_some_and(|exit| height >= exit)
 }

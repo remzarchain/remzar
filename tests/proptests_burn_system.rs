@@ -84,7 +84,7 @@ fn wrap_with_ascii_whitespace(value: &str, left_count: usize, right_count: usize
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]

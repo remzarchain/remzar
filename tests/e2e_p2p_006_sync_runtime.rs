@@ -796,15 +796,44 @@ fn e2e_42_time_manager_secs_into_slot_clamps_to_block_interval() -> TestResult {
 }
 
 #[test]
-fn e2e_43_time_manager_round_for_height_at_time_uses_failover_window() -> TestResult {
+fn e2e_43_time_manager_round_for_height_at_time_counts_usable_rounds_and_skips_slot_tail()
+-> TestResult {
     let genesis = 1_700_000_000;
     let tm = TimeManager::new(TimeConfig::from_genesis_ts(genesis));
     let tau = tm.failover_window_secs();
 
-    assert_eq!(
-        tm.round_for_height_at_time(0, genesis.saturating_add(tau.saturating_mul(2))),
-        2
-    );
+    let interval = tm.block_interval_secs();
+    let rounds = tm.failover_max_rounds();
+    assert!(rounds >= 2, "fixture must exercise multiple usable rounds");
+    assert!(tau * rounds < interval, "fixture must include a slot tail");
+
+    for slot in 0..4_u64 {
+        let start = genesis + slot * interval;
+        let base_round = slot * rounds;
+        for within in 0..rounds {
+            let timestamp = start + within * tau;
+            assert_eq!(
+                tm.round_for_height_at_time(1, timestamp),
+                base_round + within
+            );
+            assert_eq!(
+                tm.round_for_height_from_block_timestamp(1, timestamp)
+                    .map_err(fmt_err)?,
+                (base_round + within, timestamp - genesis)
+            );
+        }
+        // The tail belongs to the last usable round, never a new proposer round.
+        for into in [tau * rounds, interval - 1] {
+            assert_eq!(
+                tm.round_for_height_at_time(1, start + into),
+                base_round + rounds - 1
+            );
+        }
+        assert_eq!(
+            tm.round_for_height_at_time(1, start + interval),
+            base_round + rounds
+        );
+    }
 
     Ok(())
 }

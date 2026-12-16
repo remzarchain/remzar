@@ -150,7 +150,7 @@ fn v3_rotate_malformed_seed_to_array<const N: usize>(seed: &[u8], shift: usize) 
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]

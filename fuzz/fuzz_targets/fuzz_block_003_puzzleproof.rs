@@ -1,118 +1,194 @@
-// fuzz/fuzz_targets/fuzz_block_003_puzzleproof.rs
-
 #![no_main]
-
 use libfuzzer_sys::fuzz_target;
-use serde::{Deserialize, Serialize};
-use std::fmt;
-
 use postcard::{from_bytes, to_allocvec};
-
+use std::time::Duration;
 type Hash64 = [u8; 64];
-
 const MAX_VALIDATOR_LEN: usize = 256;
 const MAX_REASONABLE_HEIGHT: u64 = 10_000_000;
-const REMZAR_WALLET_LEN: usize = 129;
-const REMZAR_WALLET_BODY_LEN: usize = 128;
-const REMZAR_WALLET_PREFIX: u8 = b'r';
-const ZERO_HASH_64: Hash64 = [0u8; 64];
-const FF_HASH_64: Hash64 = [0xFFu8; 64];
+const ZERO_HASH_64: Hash64 = [0; 64];
+const FF_HASH_64: Hash64 = [0xff; 64];
+#[path = "../../src/utility/alpha_001_global_configuration.rs"]
+mod real_global_configuration;
+#[path = "../../src/utility/time_policy.rs"]
+mod real_time_policy;
+#[path = "../../src/utility/hash_system_remzarhash.rs"]
+mod real_remzarhash;
+#[path = "../../src/consensus/por_001_consensus_config.rs"]
+mod real_por_config;
+#[path = "../../src/consensus/por_002_puzzle_engine.rs"]
+mod real_por_engine;
+#[path = "../../src/consensus/por_003_puzzle_pool.rs"]
+mod real_por_pool;
+#[path = "../../src/consensus/por_004_puzzle_proof.rs"]
+mod real_por_proof;
 
-const MAX_FIB_N: u32 = 44;
-const MIN_FACT_DIFFICULTY: u32 = 1;
-const MAX_FACT_DIFFICULTY: u32 = 4;
-const MAX_FACT_TRIAL_STEPS: u64 = 2_000_000;
-const MAX_FACT_N: u64 = 1u64 << 48;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Local error type
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum FuzzError {
-    Validation(String),
-    Serialization(String),
-}
-
-impl fmt::Display for FuzzError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Validation(msg) => write!(f, "validation error: {msg}"),
-            Self::Serialization(msg) => write!(f, "serialization error: {msg}"),
-        }
-    }
-}
-
-fn validation_err(msg: impl Into<String>) -> FuzzError {
-    FuzzError::Validation(msg.into())
-}
-
-mod serde_u8_array_64 {
-    use core::fmt;
-    use serde::de::{Error as DeError, SeqAccess, Visitor};
-    use serde::ser::SerializeTuple;
-    use serde::{Deserializer, Serializer};
-
-    pub fn serialize<S>(arr: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut tup = serializer.serialize_tuple(64)?;
-        for b in arr.iter() {
-            tup.serialize_element(b)?;
-        }
-        tup.end()
+mod utility {
+    pub mod alpha_001_global_configuration {
+        pub use crate::real_global_configuration::*;
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct Arr64Visitor;
+    pub mod alpha_002_error_detection_system {
+        use core::fmt;
 
-        impl<'de> Visitor<'de> for Arr64Visitor {
-            type Value = [u8; 64];
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum ErrorDetection {
+            ValidationError {
+                message: String,
+                tx_id: Option<String>,
+            },
+            SerializationError {
+                details: String,
+            },
+            TimestampError {
+                message: String,
+                details: String,
+                source: Option<String>,
+            },
+        }
 
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "a strict 64-byte array")
+        impl fmt::Display for ErrorDetection {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match self {
+                    Self::ValidationError { message, .. } => write!(f, "{message}"),
+                    Self::SerializationError { details } => write!(f, "{details}"),
+                    Self::TimestampError { message, details, .. } => {
+                        write!(f, "{message}: {details}")
+                    }
+                }
             }
+        }
 
-            fn visit_seq<A>(self, mut seq: A) -> Result<[u8; 64], A::Error>
+        impl std::error::Error for ErrorDetection {}
+    }
+
+    pub mod helper {
+        pub const UNIT_DIVISOR: u64 = 100_000_000;
+        use crate::utility::alpha_002_error_detection_system::ErrorDetection;
+        use serde::de::{Error as DeError, SeqAccess, Visitor};
+        use serde::ser::SerializeTuple;
+        use serde::{Deserializer, Serializer};
+        use std::fmt;
+
+        pub const REMZAR_WALLET_LEN: usize = 129;
+        pub const REMZAR_WALLET_PREFIX: u8 = b'r';
+
+        pub mod serde_u8_array_64 {
+            use super::*;
+
+            pub fn serialize<S>(arr: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
             where
-                A: SeqAccess<'de>,
+                S: Serializer,
             {
-                let mut out = [0u8; 64];
-                for (i, slot) in out.iter_mut().enumerate() {
-                    *slot = seq
-                        .next_element::<u8>()?
-                        .ok_or_else(|| DeError::invalid_length(i, &self))?;
+                let mut tup = serializer.serialize_tuple(64)?;
+                for b in arr.iter() {
+                    tup.serialize_element(b)?;
+                }
+                tup.end()
+            }
+
+            pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                struct Arr64Visitor;
+
+                impl<'de> Visitor<'de> for Arr64Visitor {
+                    type Value = [u8; 64];
+
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        write!(f, "a 64-byte array")
+                    }
+
+                    fn visit_seq<A>(self, mut seq: A) -> Result<[u8; 64], A::Error>
+                    where
+                        A: SeqAccess<'de>,
+                    {
+                        let mut out = [0u8; 64];
+
+                        for (i, slot) in out.iter_mut().enumerate() {
+                            *slot = seq
+                                .next_element::<u8>()?
+                                .ok_or_else(|| DeError::invalid_length(i, &self))?;
+                        }
+
+                        if let Some(_extra) = seq.next_element::<u8>()? {
+                            return Err(DeError::invalid_length(65, &self));
+                        }
+
+                        Ok(out)
+                    }
                 }
 
-                if seq.next_element::<u8>()?.is_some() {
-                    return Err(DeError::invalid_length(65, &self));
-                }
-
-                Ok(out)
+                deserializer.deserialize_tuple(64, Arr64Visitor)
             }
         }
 
-        deserializer.deserialize_tuple(64, Arr64Visitor)
+        #[inline]
+        pub fn canon_wallet_id_checked(id: &str) -> Result<String, ErrorDetection> {
+            let s = id.trim();
+
+            if s.len() != REMZAR_WALLET_LEN {
+                return Err(ErrorDetection::ValidationError {
+                    message: "Wallet address is invalid or incomplete".into(),
+                    tx_id: None,
+                });
+            }
+
+            let lower = s.to_ascii_lowercase();
+            let b = lower.as_bytes();
+
+            if b.first() != Some(&REMZAR_WALLET_PREFIX) {
+                return Err(ErrorDetection::ValidationError {
+                    message: "Wallet address is invalid or incomplete".into(),
+                    tx_id: None,
+                });
+            }
+
+            if !b
+                .get(1..)
+                .is_some_and(|body| body.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
+            {
+                return Err(ErrorDetection::ValidationError {
+                    message: "Wallet address is invalid or incomplete".into(),
+                    tx_id: None,
+                });
+            }
+
+            Ok(lower)
+        }
+    }
+
+    pub mod time_policy {
+        pub use crate::real_time_policy::*;
+    }
+
+    pub mod hash_system_remzarhash {
+        pub use crate::real_remzarhash::*;
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// BlockPuzzleProof Helper
-// ─────────────────────────────────────────────────────────────────────────────
-
-fn hash64(bytes: &[u8]) -> Hash64 {
-    let mut h = blake3::Hasher::new();
-    h.update(bytes);
-
-    let mut out = [0u8; 64];
-    h.finalize_xof().fill(&mut out);
-    out
+mod consensus {
+    pub mod por_001_consensus_config { pub use crate::real_por_config::*; }
+    pub mod por_002_puzzle_engine { pub use crate::real_por_engine::*; }
+    pub mod por_003_puzzle_pool { pub use crate::real_por_pool::*; }
+    pub mod por_004_puzzle_proof { pub use crate::real_por_proof::*; }
 }
+#[path = "../../src/blockchain/block_003_puzzleproof.rs"]
+mod real_block_proof;
+use real_block_proof::BlockPuzzleProof;
+use real_por_config::{PorConsensusConfig, PorPuzzleKind};
+use real_por_engine::PorPuzzleEngine;
+use real_por_proof::PorPuzzleProof;
+use utility::helper::canon_wallet_id_checked;
 
+// Independent, bounded Fibonacci oracle. Do not invoke the timed local solver.
+fn expected_output(engine: &PorPuzzleEngine, height: u64, wallet: &str, prev: Hash64) -> u128 {
+    let header = engine.derive_puzzle(height, wallet, prev);
+    assert_eq!(header.kind, PorPuzzleKind::FibonacciDelayDev);
+    assert!(header.param <= 44);
+    let (mut a, mut b) = (0u128, 1u128);
+    for _ in 0..header.param { (a, b) = (b, a + b); }
+    a
+}
 fn hash64_with_domain(domain: &[u8], bytes: &[u8]) -> Hash64 {
     let mut h = blake3::Hasher::new();
     h.update(domain);
@@ -136,427 +212,6 @@ fn non_sentinel_hash64(domain: &[u8], bytes: &[u8]) -> Hash64 {
 fn derive_wallet_id_from_bytes(bytes: &[u8]) -> String {
     format!("r{}", hex::encode(hash64_with_domain(b"wallet", bytes)))
 }
-
-fn canon_wallet_id_checked(id: &str) -> Result<String, FuzzError> {
-    let s = id.trim();
-
-    if s.len() != REMZAR_WALLET_LEN {
-        return Err(validation_err("Wallet address is invalid or incomplete"));
-    }
-
-    let lower = s.to_ascii_lowercase();
-    let b = lower.as_bytes();
-
-    if b.first() != Some(&REMZAR_WALLET_PREFIX) {
-        return Err(validation_err("Wallet address is invalid or incomplete"));
-    }
-
-    if !b.get(1..).is_some_and(|body| {
-        body.len() == REMZAR_WALLET_BODY_LEN
-            && body
-                .iter()
-                .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
-    }) {
-        return Err(validation_err("Wallet address is invalid or incomplete"));
-    }
-
-    Ok(lower)
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Memory model of the gossip proof referenced by BlockPuzzleProof
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct MemoryPorPuzzleProof {
-    height: u64,
-    validator: String,
-
-    #[serde(with = "serde_u8_array_64")]
-    prev_block_hash: Hash64,
-
-    output: u128,
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Memory model of src/blockchain/block_003_puzzleproof.rs
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct BlockPuzzleProof {
-    height: u64,
-    validator: String,
-
-    #[serde(with = "serde_u8_array_64")]
-    prev_block_hash: Hash64,
-
-    output: u128,
-}
-
-impl BlockPuzzleProof {
-    fn canonical_validator_checked(validator: &str) -> Result<String, FuzzError> {
-        if validator.len() > MAX_VALIDATOR_LEN {
-            return Err(validation_err(format!(
-                "BlockPuzzleProof.validator too long (len={}, max={})",
-                validator.len(),
-                MAX_VALIDATOR_LEN
-            )));
-        }
-
-        canon_wallet_id_checked(validator)
-    }
-
-    fn new(
-        height: u64,
-        validator: String,
-        prev_block_hash: Hash64,
-        output: u128,
-    ) -> Result<Self, FuzzError> {
-        let validator = Self::canonical_validator_checked(&validator)?;
-
-        let proof = Self {
-            height,
-            validator,
-            prev_block_hash,
-            output,
-        };
-
-        proof.validate_structural()?;
-        Ok(proof)
-    }
-
-    fn from_gossip(proof: &MemoryPorPuzzleProof) -> Result<Self, FuzzError> {
-        Self::new(
-            proof.height,
-            proof.validator.clone(),
-            proof.prev_block_hash,
-            proof.output,
-        )
-    }
-
-    fn to_gossip(&self) -> MemoryPorPuzzleProof {
-        MemoryPorPuzzleProof {
-            height: self.height,
-            validator: self.validator.clone(),
-            prev_block_hash: self.prev_block_hash,
-            output: self.output,
-        }
-    }
-
-    fn validate_structural(&self) -> Result<(), FuzzError> {
-        if self.height > MAX_REASONABLE_HEIGHT {
-            return Err(validation_err(format!(
-                "BlockPuzzleProof.height out of bounds: {}",
-                self.height
-            )));
-        }
-
-        if self.validator.trim().is_empty() {
-            return Err(validation_err("BlockPuzzleProof.validator is empty"));
-        }
-
-        if self.validator.len() > MAX_VALIDATOR_LEN {
-            return Err(validation_err(format!(
-                "BlockPuzzleProof.validator too long (len={}, max={})",
-                self.validator.len(),
-                MAX_VALIDATOR_LEN
-            )));
-        }
-
-        let canon = canon_wallet_id_checked(&self.validator)?;
-        if canon != self.validator {
-            return Err(validation_err(
-                "BlockPuzzleProof.validator is not canonical",
-            ));
-        }
-
-        if self.prev_block_hash == ZERO_HASH_64 || self.prev_block_hash == FF_HASH_64 {
-            return Err(validation_err(
-                "BlockPuzzleProof.prev_block_hash is an invalid sentinel",
-            ));
-        }
-
-        if self.output == 0 {
-            return Err(validation_err("BlockPuzzleProof.output cannot be 0"));
-        }
-
-        Ok(())
-    }
-
-    fn verify_with_engine_checked(
-        &self,
-        engine: &MemoryPorPuzzleEngine,
-    ) -> Result<bool, FuzzError> {
-        self.validate_structural()?;
-        Ok(engine.verify_proof(self))
-    }
-
-    fn verify_with_engine(&self, engine: &MemoryPorPuzzleEngine) -> bool {
-        self.verify_with_engine_checked(engine).unwrap_or(false)
-    }
-
-    fn commitment_bytes(&self) -> Result<Hash64, FuzzError> {
-        let bytes = to_allocvec(self)
-            .map_err(|e| FuzzError::Serialization(format!("Serialize failed: {e}")))?;
-        Ok(hash64(&bytes))
-    }
-
-    fn commitment_hex(&self) -> Result<String, FuzzError> {
-        Ok(hex::encode(self.commitment_bytes()?))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PuzzleKind {
-    FibonacciDelayDev,
-    FactorizationDelayDev,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MemoryPorPuzzleHeader {
-    height: u64,
-    validator: String,
-    prev_block_hash: Hash64,
-    kind: PuzzleKind,
-    param: u32,
-}
-
-#[derive(Debug, Clone)]
-struct MemoryPorPuzzleEngine {
-    kind: PuzzleKind,
-    target_secs: u64,
-}
-
-impl MemoryPorPuzzleEngine {
-    fn new(kind: PuzzleKind, target_secs: u64) -> Self {
-        Self {
-            kind,
-            target_secs: target_secs.max(1),
-        }
-    }
-
-    fn derive_puzzle(
-        &self,
-        height: u64,
-        validator_wallet: &str,
-        prev_block_hash: Hash64,
-    ) -> MemoryPorPuzzleHeader {
-        let validator = canon_wallet_id_checked(validator_wallet)
-            .unwrap_or_else(|_| "por:<invalid-wallet>".to_string());
-
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&prev_block_hash);
-        hasher.update(&height.to_be_bytes());
-        hasher.update(validator.as_bytes());
-        let seed = hasher.finalize();
-        let sb = seed.as_bytes();
-
-        let param = match self.kind {
-            PuzzleKind::FibonacciDelayDev => {
-                let base_n: u32 = if self.target_secs <= 10 {
-                    26
-                } else if self.target_secs <= 20 {
-                    30
-                } else if self.target_secs <= 40 {
-                    32
-                } else if self.target_secs <= 60 {
-                    34
-                } else {
-                    36
-                };
-
-                let jitter: u32 = u32::from(sb[0]) & 0x07;
-                base_n.saturating_add(jitter).min(MAX_FIB_N)
-            }
-            PuzzleKind::FactorizationDelayDev => (u32::from(sb[0]) & 0x03).saturating_add(1),
-        };
-
-        MemoryPorPuzzleHeader {
-            height,
-            validator,
-            prev_block_hash,
-            kind: self.kind,
-            param,
-        }
-    }
-
-    fn solve_output(&self, height: u64, validator: &str, prev_block_hash: Hash64) -> u128 {
-        let header = self.derive_puzzle(height, validator, prev_block_hash);
-        solve_output_for_header(&header)
-    }
-
-    fn verify_proof(&self, proof: &BlockPuzzleProof) -> bool {
-        let expected_header = self.derive_puzzle(
-            proof.height,
-            &proof.validator,
-            proof.prev_block_hash,
-        );
-
-        match expected_header.kind {
-            PuzzleKind::FibonacciDelayDev => {
-                let expected_output = fib_iter_u128(expected_header.param);
-                expected_output == proof.output
-            }
-            PuzzleKind::FactorizationDelayDev => {
-                verify_factorization_dev(&expected_header, proof.output)
-            }
-        }
-    }
-}
-
-fn clamp_fib_n(n: u32) -> u32 {
-    n.min(MAX_FIB_N)
-}
-
-fn clamp_fact_param(p: u32) -> u32 {
-    p.clamp(MIN_FACT_DIFFICULTY, MAX_FACT_DIFFICULTY)
-}
-
-fn normalize_header(header: &MemoryPorPuzzleHeader) -> MemoryPorPuzzleHeader {
-    let mut h = header.clone();
-    h.validator = canon_wallet_id_checked(&h.validator)
-        .unwrap_or_else(|_| "por:<invalid-wallet>".to_string());
-
-    match h.kind {
-        PuzzleKind::FibonacciDelayDev => {
-            h.param = clamp_fib_n(h.param);
-            h
-        }
-        PuzzleKind::FactorizationDelayDev => {
-            h.param = clamp_fact_param(h.param);
-            h
-        }
-    }
-}
-
-fn solve_output_for_header(header: &MemoryPorPuzzleHeader) -> u128 {
-    let header = normalize_header(header);
-
-    match header.kind {
-        PuzzleKind::FibonacciDelayDev => fib_iter_u128(header.param),
-        PuzzleKind::FactorizationDelayDev => solve_factorization_dev(&header),
-    }
-}
-
-fn fib_iter_u128(n: u32) -> u128 {
-    if n == 0 {
-        return 0;
-    }
-    if n == 1 {
-        return 1;
-    }
-
-    let mut a: u128 = 0;
-    let mut b: u128 = 1;
-
-    for _ in 0..n {
-        let next = a.saturating_add(b);
-        a = b;
-        b = next;
-    }
-
-    a
-}
-
-fn derive_n_from_header(header: &MemoryPorPuzzleHeader) -> u64 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&header.prev_block_hash);
-    hasher.update(&header.height.to_be_bytes());
-    hasher.update(header.validator.as_bytes());
-    let seed = hasher.finalize();
-    let sb = seed.as_bytes();
-
-    let mut n: u64 = u64::from_be_bytes([
-        sb[0], sb[1], sb[2], sb[3], sb[4], sb[5], sb[6], sb[7],
-    ]);
-    n |= 1;
-    n = n.max(3);
-
-    let shift = header.param & 0x03;
-    n >>= shift;
-
-    n
-}
-
-fn solve_factorization_dev_checked(header: &MemoryPorPuzzleHeader) -> Result<u128, FuzzError> {
-    let n = derive_n_from_header(header);
-
-    if n > MAX_FACT_N {
-        return Err(validation_err(format!(
-            "Factorization puzzle n too large for safety (n={}, max={})",
-            n, MAX_FACT_N
-        )));
-    }
-
-    let mut candidate_p: u64 = 3;
-    let mut found_p: Option<u64> = None;
-    let mut steps: u64 = 0;
-
-    while candidate_p.saturating_mul(candidate_p) <= n {
-        if steps >= MAX_FACT_TRIAL_STEPS {
-            return Err(validation_err(format!(
-                "Factorization puzzle exceeded trial division step cap (cap={})",
-                MAX_FACT_TRIAL_STEPS
-            )));
-        }
-
-        if n.is_multiple_of(candidate_p) {
-            found_p = Some(candidate_p);
-            break;
-        }
-        candidate_p = candidate_p.saturating_add(2);
-        steps = steps.saturating_add(1);
-    }
-
-    let p = found_p.unwrap_or(n);
-    Ok((u128::from(n) << 64) | u128::from(p))
-}
-
-fn solve_factorization_dev(header: &MemoryPorPuzzleHeader) -> u128 {
-    match solve_factorization_dev_checked(header) {
-        Ok(v) => v,
-        Err(_) => u128::from(derive_n_from_header(header)) << 64,
-    }
-}
-
-fn verify_factorization_dev_checked(
-    header: &MemoryPorPuzzleHeader,
-    packed: u128,
-) -> Result<bool, FuzzError> {
-    let n_expected = derive_n_from_header(header);
-
-    if n_expected > MAX_FACT_N {
-        return Err(validation_err(format!(
-            "Factorization verify refused: n too large for safety (n={}, max={})",
-            n_expected, MAX_FACT_N
-        )));
-    }
-
-    let n_part = (packed >> 64) as u64;
-    let p_part = (packed & 0xFFFF_FFFF_FFFF_FFFFu128) as u64;
-
-    if n_part != n_expected {
-        return Ok(false);
-    }
-    if p_part < 3 {
-        return Ok(false);
-    }
-    if !n_expected.is_multiple_of(p_part) {
-        return Ok(false);
-    }
-
-    Ok(true)
-}
-
-fn verify_factorization_dev(header: &MemoryPorPuzzleHeader, packed: u128) -> bool {
-    verify_factorization_dev_checked(header, packed).unwrap_or(false)
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Fuzz input shaping
-// ─────────────────────────────────────────────────────────────────────────────
 
 fn read_u64(data: &[u8], offset: usize) -> u64 {
     let mut out = [0u8; 8];
@@ -618,17 +273,6 @@ fn make_prev_hash(data: &[u8]) -> Hash64 {
     }
 }
 
-fn make_engine(data: &[u8]) -> MemoryPorPuzzleEngine {
-    let kind = if selector(data, 26) & 1 == 0 {
-        PuzzleKind::FibonacciDelayDev
-    } else {
-        PuzzleKind::FactorizationDelayDev
-    };
-
-    let target_secs = 1 + u64::from(selector(data, 27) % 90);
-    MemoryPorPuzzleEngine::new(kind, target_secs)
-}
-
 fn mutate_output(output: u128) -> u128 {
     let mutated = output.wrapping_add(1);
     if mutated == 0 { 1 } else { mutated }
@@ -654,7 +298,7 @@ fn fuzz_untrusted_postcard_decode(data: &[u8]) {
         }
     }
 
-    if let Ok(gossip) = from_bytes::<MemoryPorPuzzleProof>(data) {
+    if let Ok(gossip) = from_bytes::<PorPuzzleProof>(data) {
         let _ = BlockPuzzleProof::from_gossip(&gossip);
     }
 }
@@ -746,70 +390,49 @@ fn fuzz_constructor_and_structural_rules(data: &[u8]) {
     assert_valid_proof_invariants(&from_uppercase);
 }
 
-fn fuzz_engine_verification_model(data: &[u8]) {
+fn fuzz_engine_verification(data: &[u8]) {
     let height = read_u64(data, 0) % (MAX_REASONABLE_HEIGHT + 1);
     let validator = derive_wallet_id_from_bytes(data);
-    let prev_hash = non_sentinel_hash64(b"engine-prev", data);
-
-    let fib_engine = MemoryPorPuzzleEngine::new(
-        PuzzleKind::FibonacciDelayDev,
-        1 + u64::from(selector(data, 28) % 90),
-    );
-
-    let fib_output = fib_engine.solve_output(height, &validator, prev_hash);
-    let fib_proof = BlockPuzzleProof::new(height, validator.clone(), prev_hash, fib_output)
-        .expect("fresh Fibonacci proof must be structurally valid");
-
-    assert!(fib_proof.verify_with_engine_checked(&fib_engine).unwrap());
-    assert!(fib_proof.verify_with_engine(&fib_engine));
-
-    // Mutating the output for the SAME proof parameters must fail.
-    let wrong_fib = BlockPuzzleProof {
-        output: mutate_output(fib_output),
-        ..fib_proof.clone()
-    };
-    assert!(!wrong_fib.verify_with_engine(&fib_engine));
-
-    // IMPORTANT:
-    // Do NOT blindly assert that changing height must fail.
-    //
-    // In the Fibonacci puzzle, the derived header includes height, but the final
-    // consensus output is only fib(param). The param has limited range, so two
-    // different heights may derive the same param and therefore the same output.
-    //
-    // Only assert failure when the new height derives a DIFFERENT expected output.
-    let wrong_height_value = height.saturating_add(1).min(MAX_REASONABLE_HEIGHT);
-    if wrong_height_value != height {
-        let expected_output_for_wrong_height =
-            fib_engine.solve_output(wrong_height_value, &validator, prev_hash);
-
-        let wrong_height = BlockPuzzleProof {
-            height: wrong_height_value,
-            ..fib_proof.clone()
-        };
-
-        if expected_output_for_wrong_height != fib_output {
-            assert!(!wrong_height.verify_with_engine(&fib_engine));
-        } else {
-            assert!(wrong_height.verify_with_engine(&fib_engine));
-        }
+    let prev = non_sentinel_hash64(b"engine-prev", data);
+    let cfg = PorConsensusConfig::from_globals();
+    cfg.validate().expect("valid network puzzle configuration");
+    let engine = PorPuzzleEngine::new(cfg.clone());
+    let output = expected_output(&engine, height, &validator, prev);
+    let proof = BlockPuzzleProof::new(height, validator.clone(), prev, output)
+        .expect("valid network proof");
+    assert!(proof.verify_with_engine_checked(&engine).expect("proof verification"));
+    assert!(proof.verify_with_engine(&engine));
+    let wrong = BlockPuzzleProof { output: mutate_output(output), ..proof.clone() };
+    assert!(!wrong.verify_with_engine(&engine));
+    // Fibonacci parameters can collide across contexts. Compare expected outputs
+    // rather than claiming every change of height/wallet/hash must fail.
+    let changed = [
+        BlockPuzzleProof { height: (height + 1) % (MAX_REASONABLE_HEIGHT + 1), ..proof.clone() },
+        BlockPuzzleProof { validator: derive_wallet_id_from_bytes(&[data, b"other"].concat()), ..proof.clone() },
+        BlockPuzzleProof { prev_block_hash: non_sentinel_hash64(b"other-prev", data), ..proof.clone() },
+    ];
+    for candidate in changed {
+        let expected = expected_output(&engine, candidate.height, &candidate.validator, candidate.prev_block_hash);
+        assert_eq!(candidate.verify_with_engine(&engine), output == expected);
     }
-
-    // Factorization may deliberately
-    // refuse unsafe derived n values, so this path asserts only consistency
-    // between checked and boolean wrappers.
-    let engine = make_engine(data);
-    let output = engine.solve_output(height, &validator, prev_hash);
-
-    if let Ok(proof) = BlockPuzzleProof::new(height, validator, prev_hash, output.max(1)) {
-        let checked = proof.verify_with_engine_checked(&engine).unwrap_or(false);
-        let boolean = proof.verify_with_engine(&engine);
-        assert_eq!(checked, boolean);
+    let mut invalid_duration = cfg.clone();
+    invalid_duration.target_block_time += Duration::from_secs(1);
+    let mut invalid_kind = cfg.clone();
+    invalid_kind.puzzle_kind = PorPuzzleKind::FactorizationDelayDev;
+    let mut invalid_cap = cfg;
+    invalid_cap.max_local_puzzle_ms = 0;
+    for invalid in [invalid_duration, invalid_kind, invalid_cap] {
+        assert!(invalid.validate().is_err());
+        let bad_engine = PorPuzzleEngine::new(invalid);
+        assert!(!proof.verify_with_engine(&bad_engine));
+        assert!(!proof.verify_with_engine_checked(&bad_engine).unwrap_or(false));
     }
+    let arbitrary = BlockPuzzleProof { output: read_u128(data, 8), ..proof };
+    assert_eq!(arbitrary.verify_with_engine(&engine),
+        arbitrary.verify_with_engine_checked(&engine).unwrap_or(false));
 }
-
 fuzz_target!(|data: &[u8]| {
     fuzz_untrusted_postcard_decode(data);
     fuzz_constructor_and_structural_rules(data);
-    fuzz_engine_verification_model(data);
+    fuzz_engine_verification(data);
 });

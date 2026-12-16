@@ -1,7 +1,7 @@
 // Proof of Registry
 
 use blake3::Hasher;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::consensus::por_001_consensus_config::{PorConsensusConfig, PorPuzzleKind};
 use crate::utility::alpha_002_error_detection_system::ErrorDetection;
@@ -28,43 +28,12 @@ fn canon_wallet_deterministic(addr: &str) -> String {
 
 /// Hard safety caps to guarantee bounded work even if a peer sends a malicious header/solution.
 const MAX_FIB_N: u32 = 44;
-const MIN_FACT_DIFFICULTY: u32 = 1;
-const MAX_FACT_DIFFICULTY: u32 = 4;
 
 /// Bound worst-case trial division iterations (each loop checks one odd p).
 const MAX_FACT_TRIAL_STEPS: u64 = 2_000_000;
 
 /// Bound factor candidate value: if n grows too large, cap the work by failing gracefully.
 const MAX_FACT_N: u64 = 1u64 << 48;
-
-#[inline]
-fn clamp_fib_n(n: u32) -> u32 {
-    n.min(MAX_FIB_N)
-}
-
-#[inline]
-fn clamp_fact_param(p: u32) -> u32 {
-    p.clamp(MIN_FACT_DIFFICULTY, MAX_FACT_DIFFICULTY)
-}
-
-/// Validate/normalize a header so solving/verifying cannot be abused for unbounded work.
-fn normalize_header(header: &PorPuzzleHeader) -> PorPuzzleHeader {
-    let validator = canon_wallet_deterministic(&header.validator);
-
-    let mut h = header.clone();
-    h.validator = validator;
-
-    match h.kind {
-        PorPuzzleKind::FibonacciDelayDev => {
-            h.param = clamp_fib_n(h.param);
-            h
-        }
-        PorPuzzleKind::FactorizationDelayDev => {
-            h.param = clamp_fact_param(h.param);
-            h
-        }
-    }
-}
 
 /* ============================ types ============================ */
 
@@ -160,37 +129,80 @@ impl PorPuzzleEngine {
         }
     }
 
-    /// Solve the puzzle locally for this node (graceful Result).
+    /// Solve locally with the configured minimum delay; callers must recheck their round.
     pub fn solve_locally_checked(
         &self,
         header: &PorPuzzleHeader,
     ) -> Result<PorPuzzleSolution, ErrorDetection> {
+        self.solve_with_deadline(header, None)
+    }
+
+    /// Solve only while a caller-supplied monotonic puzzle deadline remains valid.
+    pub fn solve_locally_before_deadline(
+        &self,
+        header: &PorPuzzleHeader,
+        deadline: Instant,
+    ) -> Result<PorPuzzleSolution, ErrorDetection> {
+        self.solve_with_deadline(header, Some(deadline))
+    }
+
+    fn solve_with_deadline(
+        &self,
+        header: &PorPuzzleHeader,
+        deadline: Option<Instant>,
+    ) -> Result<PorPuzzleSolution, ErrorDetection> {
+        self.cfg.validate()?;
+        canon_wallet_id_checked(&header.validator)?;
+        let expected = self.derive_puzzle(header.height, &header.validator, header.prev_block_hash);
+        if header.validator != expected.validator
+            || header.kind != expected.kind
+            || header.param != expected.param
+        {
+            return Err(validation_err(
+                "Noncanonical local puzzle header".to_string(),
+            ));
+        }
         let start = Instant::now();
-
-        let header = normalize_header(header);
-
+        let finish_not_before = start
+            .checked_add(self.cfg.target_block_time)
+            .ok_or_else(|| {
+                validation_err("Puzzle duration overflows monotonic clock".to_string())
+            })?;
+        if deadline.is_some_and(|limit| finish_not_before >= limit) {
+            return Err(validation_err(
+                "Insufficient time before puzzle deadline".to_string(),
+            ));
+        }
         let output = match header.kind {
             PorPuzzleKind::FibonacciDelayDev => fib_iter_u128(header.param),
-            PorPuzzleKind::FactorizationDelayDev => solve_factorization_dev(&header),
+            PorPuzzleKind::FactorizationDelayDev => solve_factorization_dev_checked(header)?,
         };
-
-        let min_duration: Duration = self.cfg.target_block_time;
-        let elapsed = start.elapsed();
-        if elapsed < min_duration {
-            let remaining = min_duration.saturating_sub(elapsed);
-            if !remaining.is_zero() {
-                std::thread::sleep(remaining);
+        loop {
+            let now = Instant::now();
+            if deadline.is_some_and(|limit| now >= limit) {
+                return Err(validation_err(
+                    "Puzzle completed after its deadline".to_string(),
+                ));
             }
+            let Some(remaining) = finish_not_before.checked_duration_since(now) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining);
         }
-
         let total = start.elapsed();
-        let ms = total
-            .as_secs()
-            .saturating_mul(1000)
-            .saturating_add(u64::from(total.subsec_millis()));
-
+        let ms = u64::try_from(total.as_millis()).unwrap_or(u64::MAX);
+        if ms > self.cfg.max_local_puzzle_ms {
+            tracing::debug!(
+                solved_in_ms = ms,
+                soft_cap_ms = self.cfg.max_local_puzzle_ms,
+                "Local puzzle exceeded its telemetry threshold"
+            );
+        }
         Ok(PorPuzzleSolution {
-            header,
+            header: header.clone(),
             output,
             solved_in_ms: ms,
         })
@@ -204,13 +216,16 @@ impl PorPuzzleEngine {
         expected_validator: &str,
         expected_prev_block_hash: [u8; 64],
     ) -> Result<(), ErrorDetection> {
+        self.cfg.validate()?;
+        canon_wallet_id_checked(expected_validator)?;
+        canon_wallet_id_checked(&solution.header.validator)?;
         let expected_header = self.derive_puzzle(
             expected_height,
             expected_validator,
             expected_prev_block_hash,
         );
 
-        let normalized_solution_header = normalize_header(&solution.header);
+        let normalized_solution_header = &solution.header;
 
         if normalized_solution_header.height != expected_header.height
             || normalized_solution_header.validator != expected_header.validator
@@ -236,7 +251,7 @@ impl PorPuzzleEngine {
             }
 
             PorPuzzleKind::FactorizationDelayDev => {
-                if verify_factorization_dev(&normalized_solution_header, solution.output) {
+                if verify_factorization_dev(normalized_solution_header, solution.output) {
                     Ok(())
                 } else {
                     Err(validation_err(
@@ -341,16 +356,6 @@ fn solve_factorization_dev_checked(header: &PorPuzzleHeader) -> Result<u128, Err
     Ok(((n as u128) << 64) | (p as u128))
 }
 
-fn solve_factorization_dev(header: &PorPuzzleHeader) -> u128 {
-    match solve_factorization_dev_checked(header) {
-        Ok(v) => v,
-        Err(_e) => {
-            let n = derive_n_from_header(header);
-            (n as u128) << 64
-        }
-    }
-}
-
 fn verify_factorization_dev_checked(
     header: &PorPuzzleHeader,
     packed: u128,
@@ -382,4 +387,45 @@ fn verify_factorization_dev_checked(
 
 fn verify_factorization_dev(header: &PorPuzzleHeader, packed: u128) -> bool {
     verify_factorization_dev_checked(header, packed).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proof_binding_and_expired_deadline() -> Result<(), ErrorDetection> {
+        let engine = PorPuzzleEngine::from_globals();
+        let wallet = format!("r{}", "1".repeat(128));
+        let header = engine.derive_puzzle(42, &wallet, [9; 64]);
+        let mut proof = PorPuzzleSolution {
+            output: fib_iter_u128(header.param),
+            header,
+            solved_in_ms: 0,
+        };
+        engine.verify_checked(&proof, 42, &wallet, [9; 64])?;
+        assert!(engine.verify_checked(&proof, 43, &wallet, [9; 64]).is_err());
+        assert!(engine.verify_checked(&proof, 42, &wallet, [8; 64]).is_err());
+        assert!(
+            engine
+                .solve_locally_before_deadline(&proof.header, Instant::now())
+                .is_err()
+        );
+        proof.header.param = u32::MAX;
+        assert!(engine.verify_checked(&proof, 42, &wallet, [9; 64]).is_err());
+        assert!(engine.solve_locally_checked(&proof.header).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn local_solve_observes_minimum_duration() -> Result<(), ErrorDetection> {
+        let engine = PorPuzzleEngine::from_globals();
+        let wallet = format!("r{}", "1".repeat(128));
+        let header = engine.derive_puzzle(1, &wallet, [7; 64]);
+        let start = Instant::now();
+        let proof = engine.solve_locally_checked(&header)?;
+        assert!(start.elapsed() >= engine.config().target_block_time);
+        engine.verify_checked(&proof, 1, &wallet, [7; 64])?;
+        Ok(())
+    }
 }

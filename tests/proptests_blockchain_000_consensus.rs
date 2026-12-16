@@ -115,7 +115,7 @@ proptest! {
     }
 
     #[test]
-    fn leader_schedule_round_advances_every_failover_window(
+    fn leader_schedule_round_advances_at_each_usable_window(
         genesis_offset in 0u64..1_000_000u64,
         height in 1u64..1_000_000u64,
         round in 0u64..64u64,
@@ -126,7 +126,10 @@ proptest! {
         prop_assume!(tau > 0);
 
         let start = LeaderSchedule::height_start_unix(&tm, height);
-        let observed = start.saturating_add(round.saturating_mul(tau));
+        let rounds_per_slot = tm.failover_max_rounds();
+        let elapsed_to_start = (round / rounds_per_slot) * tm.block_interval_secs()
+            + (round % rounds_per_slot) * tau;
+        let observed = start + elapsed_to_start;
 
         let (actual_round, elapsed, in_round, round_start) =
             LeaderSchedule::round_for_height_from_timestamp(&tm, height, observed)
@@ -135,13 +138,13 @@ proptest! {
         prop_assert_eq!(
             actual_round,
             round,
-            "round must advance by one every failover window"
+            "round must advance by one at each usable window"
         );
 
         prop_assert_eq!(
             elapsed,
-            round.saturating_mul(tau),
-            "elapsed must equal round * failover window on boundary"
+            elapsed_to_start,
+            "round start must include elapsed slot tails"
         );
 
         prop_assert_eq!(
@@ -180,7 +183,7 @@ proptest! {
     }
 
     #[test]
-    fn leader_schedule_round_for_now_allows_drift_window_but_rejects_before_it(
+    fn leader_schedule_round_for_now_accepts_nominal_start_and_rejects_early_drift(
         genesis_offset in 0u64..1_000_000u64,
         height in 1u64..1_000_000u64,
     ) {
@@ -191,10 +194,14 @@ proptest! {
         let earliest_allowed = start.saturating_sub(drift);
 
         prop_assert!(
-            LeaderSchedule::round_for_height_now(&tm, height, earliest_allowed).is_ok(),
-            "round_for_height_now must accept the start of the allowed drift window"
+            LeaderSchedule::round_for_height_now(&tm, height, start).is_ok(),
+            "round_for_height_now must accept the nominal height start"
         );
 
+        prop_assert!(LeaderSchedule::round_for_height_now(&tm, height, start - 1).is_err());
+        if drift > 0 {
+            prop_assert!(LeaderSchedule::round_for_height_now(&tm, height, earliest_allowed).is_err());
+        }
         if earliest_allowed > 0 {
             prop_assert!(
                 LeaderSchedule::round_for_height_now(&tm, height, earliest_allowed - 1).is_err(),

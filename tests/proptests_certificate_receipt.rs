@@ -153,7 +153,7 @@ fn assert_receipts_equal(left: &CertificateReceipt, right: &CertificateReceipt) 
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]

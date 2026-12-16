@@ -6,20 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 mod utility {
     pub mod alpha_001_global_configuration {
-        pub struct GlobalConfiguration;
-
-        impl GlobalConfiguration {
-            pub const MAX_BLOCK_SIZE: u64 = 2 * 1024 * 1024;
-            pub const BLOCK_OVERHEAD_RESERVE: usize = 16 * 1024;
-            pub const TRANSACTION_BUFFER_LIMIT: u64 = 2 * 1024 * 1024;
-            pub const MAX_TXS_PER_BLOCK: u64 = 7_500;
-            pub const MAX_BATCH_ITEMS: usize = 256;
-            pub const MAX_ITEM_BYTES: usize = 4096;
-            pub const MAX_TX_AMOUNT: u64 = 10_000_000_000_000_000;
-            pub const BLOCK_CREATION_INTERVAL_SECS: u64 = 30;
-            pub const SLOT_GATE_DRIFT_SECS: u64 = 2;
-            pub const MAX_FUTURE_SKEW_SECS: u64 = 2 * 60 * 60;
-        }
+        include!("../../src/utility/alpha_001_global_configuration.rs");
     }
 
     pub mod alpha_002_error_detection_system {
@@ -27,6 +14,8 @@ mod utility {
 
         #[derive(Debug)]
         pub enum ErrorDetection {
+            CryptographicError { message: String },
+            SignatureVerificationFailed { message: String },
             ValidationError {
                 message: String,
                 tx_id: Option<String>,
@@ -47,6 +36,7 @@ mod utility {
         impl fmt::Display for ErrorDetection {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 match self {
+                    Self::CryptographicError { message } | Self::SignatureVerificationFailed { message } => write!(f, "{message}"),
                     Self::ValidationError { message, tx_id } => {
                         write!(f, "validation error: {message}; tx_id={tx_id:?}")
                     }
@@ -78,6 +68,44 @@ mod utility {
     }
 
     pub mod helper {
+        pub fn decode_hex_to_64(hex_str: &str) -> Result<[u8; 64], ErrorDetection> {
+            let bytes = hex::decode(hex_str).map_err(|e| ErrorDetection::ValidationError {
+                message: format!("Invalid hex in configuration: {:?}", e),
+                tx_id: None,
+            })?;
+        
+            if bytes.len() != 64 {
+                return Err(ErrorDetection::ValidationError {
+                    message: format!(
+                        "Expected a 64-byte value in configuration (128 hex chars), got {} bytes",
+                        bytes.len()
+                    ),
+                    tx_id: None,
+                });
+            }
+        
+            let array: [u8; 64] =
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| ErrorDetection::ValidationError {
+                        message: "Expected a 64-byte value in configuration".to_string(),
+                        tx_id: None,
+                    })?;
+        
+            Ok(array)
+        }
+        pub fn derive_wallet_id_from_pubkey_bytes(pk_bytes: &[u8]) -> String {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(pk_bytes);
+        
+            let mut out = [0u8; 64];
+            hasher.finalize_xof().fill(&mut out);
+        
+            // hex::encode outputs lowercase
+            format!("r{}", hex::encode(out))
+        }
+
         use crate::utility::alpha_002_error_detection_system::ErrorDetection;
 
         pub const REMZAR_WALLET_LEN: usize = 129;
@@ -109,7 +137,7 @@ mod utility {
             Ok(lower)
         }
 
-        pub fn parse_wallet_address_bytes(bytes: &[u8]) -> Result<String, ErrorDetection> {
+        pub fn parse_wallet_address_bytes(bytes: &[u8]) -> Result<&str, ErrorDetection> {
             if bytes.iter().any(|&b| b == 0) {
                 return Err(ErrorDetection::ValidationError {
                     message: "Wallet address contains NUL byte".into(),
@@ -148,7 +176,7 @@ mod utility {
                 });
             }
 
-            Ok(s.to_string())
+            Ok(s)
         }
 
         pub fn to_micro_units_str(s: &str) -> u64 {
@@ -278,6 +306,7 @@ mod real_transaction_001_tx;
 mod real_transaction_004_tx_kind;
 
 mod blockchain {
+    pub mod transaction_007_authorization { pub use crate::real_transaction_authorization::*; }
     pub mod transaction_001_tx {
         pub use crate::real_transaction_001_tx::*;
     }
@@ -643,18 +672,20 @@ fn valid_amount(data: &[u8], salt: usize) -> u64 {
 }
 
 fn make_valid_transfer(data: &[u8], salt: usize) -> Option<Transaction> {
-    let sender = canonical_wallet(data, salt);
+    let sender = signing_wallet();
     let mut receiver = canonical_wallet(data, salt.wrapping_add(97));
 
     if sender == receiver {
         receiver = canonical_wallet(data, salt.wrapping_add(193));
     }
 
-    touch_result(Transaction::new(
+    Some(Transaction::new(
         sender,
         receiver,
         valid_amount(data, salt.wrapping_add(211)),
-    ))
+        read_u64(data, salt.wrapping_add(219)) % u64::MAX,
+        signing_key(),
+    ).expect("valid signed transfer fixture must construct"))
 }
 
 fn make_direct_transfer_shape(data: &[u8], salt: usize) -> Transaction {
@@ -679,6 +710,14 @@ fn make_direct_transfer_shape(data: &[u8], salt: usize) -> Transaction {
         receiver,
         amount,
         timestamp: read_u64(data, salt.wrapping_add(43)),
+        version: real_transaction_authorization::TRANSFER_AUTH_VERSION,
+        genesis_hash: utility::helper::decode_hex_to_64(GlobalConfiguration::GENESIS_HASH_HEX).expect("configured genesis"),
+        sequence: read_u64(data, salt.wrapping_add(51)),
+        // This branch deliberately builds an invalid authorization shape.
+        authorization: Box::new(real_transaction_authorization::TransferAuthorization {
+            public_key: [0; real_transaction_authorization::TRANSFER_PUBLIC_KEY_LEN],
+            signature: [0; real_transaction_authorization::TRANSFER_SIGNATURE_LEN],
+        }),
     }
 }
 
@@ -893,3 +932,17 @@ fn exercise_mempool(data: &[u8]) {
 fuzz_target!(|data: &[u8]| {
     exercise_mempool(data);
 });
+#[path = "../../src/blockchain/transaction_007_authorization.rs"]
+mod real_transaction_authorization;
+
+// Reproducible test identity only. Production authorization and transaction
+// verification remain real; no authorization-success stub is used.
+fn signing_key() -> &'static fips204::ml_dsa_65::PrivateKey {
+    use fips204::traits::KeyGen;
+    static KEY: std::sync::OnceLock<fips204::ml_dsa_65::PrivateKey> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| fips204::ml_dsa_65::KG::keygen_from_seed(&[0x51; 32]).1)
+}
+fn signing_wallet() -> String {
+    use fips204::traits::{Signer, SerDes};
+    utility::helper::derive_wallet_id_from_pubkey_bytes(&signing_key().get_public_key().into_bytes())
+}

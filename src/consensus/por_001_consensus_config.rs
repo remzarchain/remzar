@@ -8,7 +8,7 @@ use crate::utility::alpha_002_error_detection_system::ErrorDetection;
 /// Mandatory puzzle type for POR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PorPuzzleKind {
-    /// Naive Fibonacci delay puzzle.
+    /// Iterative Fibonacci puzzle with a local minimum delay.
     ///
     /// Each leader must compute F(n) for some n derived from
     /// (prev_hash, height, validator). This is a tunable CPU delay,
@@ -66,17 +66,9 @@ impl PorConsensusConfig {
     /// The mandatory network puzzle family.
     const MANDATORY_PUZZLE_KIND: PorPuzzleKind = PorPuzzleKind::FibonacciDelayDev;
 
-    /// Compute a robust, network-wide puzzle duration in seconds.
-    ///
-    /// Guarantees:
-    /// - Never less than 1 second.
-    /// - Never greater than BLOCK_CREATION_INTERVAL_SECS.
+    /// Read the network puzzle duration without silently changing invalid settings.
     fn effective_puzzle_secs() -> u64 {
-        let slot_secs = GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS.max(1);
-        let raw_puzzle_secs = GlobalConfiguration::PUZZLE_CREATION_INTERVAL_SECS.max(1);
-
-        // Liveness guard: never let puzzle delay exceed the block slot.
-        raw_puzzle_secs.min(slot_secs)
+        GlobalConfiguration::PUZZLE_CREATION_INTERVAL_SECS
     }
 
     /// Validate invariants that matter for liveness and consistency.
@@ -95,13 +87,39 @@ impl PorConsensusConfig {
             ));
         }
 
-        let slot_secs = GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS.max(1);
-        if self.target_block_time.as_secs() > slot_secs {
+        let slot_secs = GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS;
+        if self.target_block_time > Duration::from_secs(slot_secs) {
             return Err(validation_err(format!(
                 "PorConsensusConfig invalid: target_block_time={}s exceeds block slot={}s",
                 self.target_block_time.as_secs(),
                 slot_secs
             )));
+        }
+
+        if self.target_block_time != Duration::from_secs(Self::effective_puzzle_secs()) {
+            return Err(validation_err(
+                "Puzzle duration differs from network configuration",
+            ));
+        }
+        let required_round = Self::effective_puzzle_secs()
+            .checked_add(GlobalConfiguration::FAILOVER_BUILD_SLACK_SECS)
+            .and_then(|v| v.checked_add(GlobalConfiguration::FAILOVER_LEADER_GRACE_SECS))
+            .ok_or_else(|| validation_err("Puzzle round budget overflow"))?;
+        let proposal_window = slot_secs
+            .checked_sub(GlobalConfiguration::SLOT_GOSSIP_BUFFER_SECS)
+            .filter(|v| *v > 0)
+            .ok_or_else(|| validation_err("Gossip buffer consumes the block slot"))?;
+        if GlobalConfiguration::FAILOVER_WINDOW_SECS < required_round
+            || GlobalConfiguration::FAILOVER_WINDOW_SECS > proposal_window
+        {
+            return Err(validation_err(
+                "Puzzle, build and grace do not fit the configured round",
+            ));
+        }
+        if self.max_local_puzzle_ms > Self::MAX_SOFT_PUZZLE_MS {
+            return Err(validation_err(
+                "Puzzle telemetry threshold exceeds its safety cap",
+            ));
         }
 
         if self.puzzle_kind != Self::MANDATORY_PUZZLE_KIND {
@@ -118,7 +136,7 @@ impl PorConsensusConfig {
     /// Build config from global constants using the mandatory puzzle family.
     ///
     /// Defaults to:
-    /// - target_block_time   = clamped PUZZLE_CREATION_INTERVAL_SECS
+    /// - target_block_time   = PUZZLE_CREATION_INTERVAL_SECS
     /// - puzzle_kind         = mandatory production puzzle family
     /// - max_local_puzzle_ms = target_block_time in milliseconds (bounded)
     pub fn from_globals() -> Self {
@@ -139,5 +157,22 @@ impl PorConsensusConfig {
 impl Default for PorConsensusConfig {
     fn default() -> Self {
         Self::from_globals()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_duration_and_fractional_mismatch() -> Result<(), ErrorDetection> {
+        let mut cfg = PorConsensusConfig::from_globals();
+        cfg.validate()?;
+        assert_eq!(cfg.target_block_time, Duration::from_secs(2));
+        cfg.target_block_time += Duration::from_millis(1);
+        assert!(cfg.validate().is_err());
+        cfg.target_block_time = Duration::ZERO;
+        assert!(cfg.validate().is_err());
+        Ok(())
     }
 }

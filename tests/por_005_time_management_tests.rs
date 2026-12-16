@@ -38,6 +38,20 @@ fn test_config() -> TimeConfig {
     }
 }
 
+// Arithmetic convenience methods retain the original synthetic fixture.
+// Checked schedule APIs require a complete, valid round budget.
+fn checked_config() -> TimeConfig {
+    let mut cfg = test_config();
+    cfg.puzzle_interval_secs = 1;
+    cfg.failover_window_secs = 8;
+    cfg.failover_max_rounds = 1;
+    cfg
+}
+
+fn checked_manager() -> TimeManager {
+    TimeManager::new(checked_config())
+}
+
 fn test_manager() -> TimeManager {
     TimeManager::new(test_config())
 }
@@ -56,10 +70,11 @@ fn validation_message<T>(result: Result<T, ErrorDetection>) -> TestResult<String
 }
 
 #[test]
-fn test_01_from_genesis_ts_clamps_zero_genesis_to_one() {
+fn test_01_from_genesis_ts_preserves_zero_genesis_and_validation_rejects_it() {
     let cfg = TimeConfig::from_genesis_ts(0);
 
-    assert_eq!(cfg.genesis_time_unix, 1);
+    assert_eq!(cfg.genesis_time_unix, 0);
+    assert!(cfg.validate().is_err());
 }
 
 #[test]
@@ -80,7 +95,7 @@ fn test_03_from_genesis_ts_uses_global_block_interval() {
 }
 
 #[test]
-fn test_04_from_genesis_ts_clamps_puzzle_interval_to_block_interval() {
+fn test_04_from_genesis_ts_preserves_network_puzzle_interval() {
     let cfg = TimeConfig::from_genesis_ts(100);
 
     assert!(cfg.puzzle_interval_secs >= 1);
@@ -88,8 +103,6 @@ fn test_04_from_genesis_ts_clamps_puzzle_interval_to_block_interval() {
     assert_eq!(
         cfg.puzzle_interval_secs,
         GlobalConfiguration::PUZZLE_CREATION_INTERVAL_SECS
-            .max(1)
-            .min(GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS.max(1))
     );
 }
 
@@ -235,13 +248,13 @@ fn test_18_slot_start_unix_vectors() {
 }
 
 #[test]
-fn test_19_height_start_unix_is_alias_for_slot_start_unix() {
+fn test_19_height_start_unix_maps_height_to_previous_slot_index() {
     let manager = test_manager();
 
     for height in [0_u64, 1, 2, 10, 999] {
         assert_eq!(
             manager.height_start_unix(height),
-            manager.slot_start_unix(height)
+            manager.slot_start_unix(height.saturating_sub(1))
         );
     }
 }
@@ -250,9 +263,9 @@ fn test_19_height_start_unix_is_alias_for_slot_start_unix() {
 fn test_20_secs_since_height_start_saturates_before_start() {
     let manager = test_manager();
 
-    assert_eq!(manager.secs_since_height_start(2, ts(19)), 0);
-    assert_eq!(manager.secs_since_height_start(2, ts(20)), 0);
-    assert_eq!(manager.secs_since_height_start(2, ts(25)), 5);
+    assert_eq!(manager.secs_since_height_start(2, ts(9)), 0);
+    assert_eq!(manager.secs_since_height_start(2, ts(10)), 0);
+    assert_eq!(manager.secs_since_height_start(2, ts(15)), 5);
 }
 
 #[test]
@@ -269,10 +282,10 @@ fn test_21_secs_into_slot_clamps_to_block_interval() {
 fn test_22_round_for_height_at_time_is_unbounded() {
     let manager = test_manager();
 
-    assert_eq!(manager.round_for_height_at_time(5, ts(50)), 0);
-    assert_eq!(manager.round_for_height_at_time(5, ts(52)), 0);
-    assert_eq!(manager.round_for_height_at_time(5, ts(53)), 1);
-    assert_eq!(manager.round_for_height_at_time(5, ts(62)), 4);
+    assert_eq!(manager.round_for_height_at_time(5, ts(40)), 0);
+    assert_eq!(manager.round_for_height_at_time(5, ts(42)), 0);
+    assert_eq!(manager.round_for_height_at_time(5, ts(43)), 1);
+    assert_eq!(manager.round_for_height_at_time(5, ts(52)), 3);
 }
 
 #[test]
@@ -303,12 +316,12 @@ fn test_24_start_after_next_slot_vectors() {
 }
 
 #[test]
-fn test_25_start_after_next_slot_before_genesis_targets_slot_one() {
+fn test_25_start_after_next_slot_before_genesis_targets_genesis() {
     let manager = test_manager();
 
     assert_eq!(
         manager.start_after_next_slot(ts_before(10)),
-        Duration::from_secs(20)
+        Duration::from_secs(10)
     );
 }
 
@@ -327,72 +340,68 @@ fn test_26_consensus_timeouts_split_block_interval() {
 }
 
 #[test]
-fn test_27_round_for_height_from_block_timestamp_rejects_before_genesis_past_drift() -> TestResult {
-    let manager = test_manager();
+fn test_27_height_zero_has_no_proposer_round() -> TestResult {
+    let manager = checked_manager();
+    let message = validation_message(manager.round_for_height_from_block_timestamp(0, ts(0)))?;
+    assert!(message.contains("genesis height 0"));
+    Ok(())
+}
 
+#[test]
+fn test_28_height_round_rejects_genesis_minus_drift() -> TestResult {
+    let manager = checked_manager();
     let message =
-        validation_message(manager.round_for_height_from_block_timestamp(0, ts_before(3)))?;
-
-    assert!(message.contains("before genesis"));
+        validation_message(manager.round_for_height_from_block_timestamp(1, ts_before(2)))?;
+    assert!(message.contains("earlier than nominal start"));
     Ok(())
 }
 
 #[test]
-fn test_28_round_for_height_from_block_timestamp_accepts_genesis_minus_drift() -> TestResult {
-    let manager = test_manager();
-
-    let (round, since) = manager.round_for_height_from_block_timestamp(0, ts_before(2))?;
-
-    assert_eq!(round, 0);
-    assert_eq!(since, 0);
+fn test_29_height_round_rejects_before_nominal_start() -> TestResult {
+    let manager = checked_manager();
+    let message = validation_message(manager.round_for_height_from_block_timestamp(2, ts(7)))?;
+    assert!(message.contains("earlier than nominal start"));
     Ok(())
 }
 
 #[test]
-fn test_29_round_for_height_from_block_timestamp_rejects_too_far_before_height_start() -> TestResult
-{
-    let manager = test_manager();
-
-    let message = validation_message(manager.round_for_height_from_block_timestamp(1, ts(7)))?;
-
-    assert!(message.contains("too far before height start"));
+fn test_30_height_round_drift_does_not_authorize_early_timestamp() -> TestResult {
+    let manager = checked_manager();
+    let message = validation_message(manager.round_for_height_from_block_timestamp(2, ts(8)))?;
+    assert!(message.contains("earlier than nominal start"));
     Ok(())
 }
 
 #[test]
-fn test_30_round_for_height_from_block_timestamp_accepts_within_drift_before_height_start()
--> TestResult {
-    let manager = test_manager();
-
-    let (round, since) = manager.round_for_height_from_block_timestamp(1, ts(8))?;
-
-    assert_eq!(round, 0);
-    assert_eq!(since, 0);
-    Ok(())
-}
-
-#[test]
-fn test_31_round_for_height_from_block_timestamp_vectors_at_and_after_start() -> TestResult {
-    let manager = test_manager();
-
+fn test_31_height_round_vectors_at_and_after_start() -> TestResult {
+    let manager = checked_manager();
     assert_eq!(
-        manager.round_for_height_from_block_timestamp(1, ts(10))?,
+        manager.round_for_height_from_block_timestamp(2, ts(10))?,
         (0, 0)
     );
     assert_eq!(
-        manager.round_for_height_from_block_timestamp(1, ts(13))?,
-        (1, 3)
+        manager.round_for_height_from_block_timestamp(2, ts(17))?,
+        (0, 7)
     );
     assert_eq!(
-        manager.round_for_height_from_block_timestamp(1, ts(17))?,
-        (2, 7)
+        manager.round_for_height_from_block_timestamp(2, ts(18))?,
+        (0, 8)
+    );
+    // The gossip tail stays in round zero; the next slot opens round one.
+    assert_eq!(
+        manager.round_for_height_from_block_timestamp(2, ts(19))?,
+        (0, 9)
+    );
+    assert_eq!(
+        manager.round_for_height_from_block_timestamp(2, ts(20))?,
+        (1, 10)
     );
     Ok(())
 }
 
 #[test]
 fn test_32_slot_and_round_from_block_timestamp_rejects_before_genesis_past_drift() -> TestResult {
-    let manager = test_manager();
+    let manager = checked_manager();
 
     let message = validation_message(manager.slot_and_round_from_block_timestamp(ts_before(3)))?;
 
@@ -402,7 +411,7 @@ fn test_32_slot_and_round_from_block_timestamp_rejects_before_genesis_past_drift
 
 #[test]
 fn test_33_slot_and_round_from_block_timestamp_accepts_genesis_minus_drift() -> TestResult {
-    let manager = test_manager();
+    let manager = checked_manager();
 
     assert_eq!(
         manager.slot_and_round_from_block_timestamp(ts_before(2))?,
@@ -413,7 +422,7 @@ fn test_33_slot_and_round_from_block_timestamp_accepts_genesis_minus_drift() -> 
 
 #[test]
 fn test_34_slot_and_round_from_block_timestamp_vectors() -> TestResult {
-    let manager = test_manager();
+    let manager = checked_manager();
 
     assert_eq!(
         manager.slot_and_round_from_block_timestamp(ts(0))?,
@@ -421,7 +430,7 @@ fn test_34_slot_and_round_from_block_timestamp_vectors() -> TestResult {
     );
     assert_eq!(
         manager.slot_and_round_from_block_timestamp(ts(9))?,
-        (0, 3, 9)
+        (0, 0, 9)
     );
     assert_eq!(
         manager.slot_and_round_from_block_timestamp(ts(10))?,
@@ -429,7 +438,7 @@ fn test_34_slot_and_round_from_block_timestamp_vectors() -> TestResult {
     );
     assert_eq!(
         manager.slot_and_round_from_block_timestamp(ts(35))?,
-        (3, 1, 5)
+        (3, 0, 5)
     );
     Ok(())
 }
@@ -511,41 +520,38 @@ fn test_40_new_from_missing_genesis_file_returns_error() {
 }
 
 #[test]
-fn test_41_from_genesis_ts_failover_values_match_global_formula() {
-    let cfg = TimeConfig::from_genesis_ts(100);
-    let block_interval = GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS.max(1);
-    let puzzle_interval = GlobalConfiguration::PUZZLE_CREATION_INTERVAL_SECS
-        .max(1)
-        .min(block_interval);
-    let min_tau = puzzle_interval
-        .saturating_add(GlobalConfiguration::FAILOVER_SLACK_SECS)
-        .max(1);
-    let expected_tau = GlobalConfiguration::FAILOVER_WINDOW_SECS
-        .max(1)
-        .max(min_tau);
-    let expected_buffer = if GlobalConfiguration::SLOT_GOSSIP_BUFFER_SECS >= block_interval {
-        1
-    } else {
+fn test_41_from_genesis_ts_preserves_global_failover_policy() -> TestResult {
+    let cfg = TimeConfig::from_genesis_ts(TEST_GENESIS_UNIX);
+    cfg.validate()?;
+    assert_eq!(
+        cfg.failover_window_secs,
+        GlobalConfiguration::FAILOVER_WINDOW_SECS
+    );
+    assert_eq!(
+        cfg.slot_gossip_buffer_secs,
         GlobalConfiguration::SLOT_GOSSIP_BUFFER_SECS
-    };
-    let expected_deadline = block_interval.saturating_sub(expected_buffer).max(1);
-    let expected_rounds = expected_deadline.div_euclid(expected_tau).max(1);
-
-    assert_eq!(cfg.failover_window_secs, expected_tau);
-    assert_eq!(cfg.slot_gossip_buffer_secs, expected_buffer);
-    assert_eq!(cfg.failover_proposal_deadline_secs, expected_deadline);
-    assert_eq!(cfg.failover_max_rounds, expected_rounds);
+    );
+    assert_eq!(
+        cfg.failover_proposal_deadline_secs,
+        GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS
+            - GlobalConfiguration::SLOT_GOSSIP_BUFFER_SECS
+    );
+    assert_eq!(
+        cfg.failover_max_rounds,
+        cfg.failover_proposal_deadline_secs / cfg.failover_window_secs
+    );
+    Ok(())
 }
 
 #[test]
 fn test_42_from_genesis_ts_current_global_failover_vectors() {
     let cfg = TimeConfig::from_genesis_ts(100);
 
-    assert_eq!(cfg.block_interval_secs, 30);
+    assert_eq!(cfg.block_interval_secs, 20);
     assert_eq!(cfg.puzzle_interval_secs, 2);
-    assert_eq!(cfg.failover_window_secs, 12);
-    assert_eq!(cfg.slot_gossip_buffer_secs, 6);
-    assert_eq!(cfg.failover_proposal_deadline_secs, 24);
+    assert_eq!(cfg.failover_window_secs, 9);
+    assert_eq!(cfg.slot_gossip_buffer_secs, 2);
+    assert_eq!(cfg.failover_proposal_deadline_secs, 18);
     assert_eq!(cfg.failover_max_rounds, 2);
     assert_eq!(cfg.slot_gate_drift_secs, 2);
 }
@@ -738,11 +744,8 @@ fn test_59_round_for_height_at_time_before_height_start_is_zero() {
 fn test_60_round_for_height_at_time_large_time_is_unbounded() {
     let manager = test_manager();
 
-    let expected_since = ts(200).saturating_sub(manager.height_start_unix(1));
-    assert_eq!(
-        manager.round_for_height_at_time(1, ts(200)),
-        expected_since.div_euclid(manager.failover_window_secs())
-    );
+    // Twenty complete ten-second slots, with three usable rounds per slot.
+    assert_eq!(manager.round_for_height_at_time(1, ts(200)), 60);
 }
 
 #[test]
@@ -796,7 +799,7 @@ fn test_65_round_in_slot_with_zero_failover_window_accessor_clamps_to_one() {
 #[test]
 fn test_66_slot_and_round_from_block_timestamp_with_zero_drift_rejects_before_genesis() -> TestResult
 {
-    let mut cfg = test_config();
+    let mut cfg = checked_config();
     cfg.slot_gate_drift_secs = 0;
     let manager = TimeManager::new(cfg);
 
@@ -807,51 +810,48 @@ fn test_66_slot_and_round_from_block_timestamp_with_zero_drift_rejects_before_ge
 }
 
 #[test]
-fn test_67_round_for_height_from_block_timestamp_with_zero_drift_rejects_before_height_start()
--> TestResult {
-    let mut cfg = test_config();
+fn test_67_zero_drift_rejects_before_height_start() -> TestResult {
+    let mut cfg = checked_config();
     cfg.slot_gate_drift_secs = 0;
     let manager = TimeManager::new(cfg);
-
-    let message = validation_message(manager.round_for_height_from_block_timestamp(1, ts(9)))?;
-
-    assert!(message.contains("too far before height start"));
+    let message = validation_message(manager.round_for_height_from_block_timestamp(2, ts(9)))?;
+    assert!(message.contains("earlier than nominal start"));
     Ok(())
 }
 
 #[test]
 fn test_68_round_for_height_from_block_timestamp_with_zero_drift_accepts_exact_start() -> TestResult
 {
-    let mut cfg = test_config();
+    let mut cfg = checked_config();
     cfg.slot_gate_drift_secs = 0;
     let manager = TimeManager::new(cfg);
 
     assert_eq!(
-        manager.round_for_height_from_block_timestamp(1, ts(10))?,
+        manager.round_for_height_from_block_timestamp(2, ts(10))?,
         (0, 0)
     );
     Ok(())
 }
 
 #[test]
-fn test_69_slot_and_round_from_block_timestamp_far_future_is_unbounded() -> TestResult {
-    let manager = test_manager();
+fn test_69_slot_and_round_from_block_timestamp_far_future_keeps_slot_round_bounded() -> TestResult {
+    let manager = checked_manager();
 
     let timestamp = ts(0).saturating_add(123_u64 * 10_u64).saturating_add(9_u64);
     assert_eq!(
         manager.slot_and_round_from_block_timestamp(timestamp)?,
-        (123, 3, 9)
+        (123, 0, 9)
     );
     Ok(())
 }
 
 #[test]
 fn test_70_round_for_height_from_block_timestamp_far_after_start_is_unbounded() -> TestResult {
-    let manager = test_manager();
+    let manager = checked_manager();
 
     assert_eq!(
         manager.round_for_height_from_block_timestamp(2, ts(100))?,
-        (26, 80)
+        (9, 90)
     );
     Ok(())
 }
@@ -950,12 +950,12 @@ fn test_79_is_eligible_for_proposal_true_when_activation_delay_zero_and_synced()
 
 #[test]
 fn test_80_load_slot_round_and_epoch_vectors_are_stable() -> TestResult {
-    let manager = test_manager();
+    let manager = checked_manager();
 
-    for height in 0_u64..128_u64 {
+    for height in 1_u64..128_u64 {
         let start = manager.height_start_unix(height);
-        assert_eq!(manager.current_slot(start), height);
-        assert_eq!(manager.slot_start_unix(height), start);
+        assert_eq!(manager.current_slot(start), height - 1);
+        assert_eq!(manager.slot_start_unix(height - 1), start);
         assert_eq!(manager.secs_since_height_start(height, start), 0);
         assert_eq!(
             manager.round_for_height_from_block_timestamp(height, start)?,
@@ -963,7 +963,7 @@ fn test_80_load_slot_round_and_epoch_vectors_are_stable() -> TestResult {
         );
         assert_eq!(
             manager.slot_and_round_from_block_timestamp(start)?,
-            (height, 0, 0)
+            (height - 1, 0, 0)
         );
         assert_eq!(manager.epoch_of_height(height), height.div_euclid(6));
         assert_eq!(manager.slot_in_epoch(height), height.rem_euclid(6));
@@ -1077,76 +1077,64 @@ fn test_87_vector_secs_into_slot_each_second_inside_and_after_slot() {
 }
 
 #[test]
-fn test_88_vector_slot_and_round_each_second_across_slot_boundary() -> TestResult {
-    let manager = test_manager();
-    let expected = [
-        (ts(0), (0_u64, 0_u64, 0_u64)),
-        (ts(1), (0, 0, 1)),
-        (ts(2), (0, 0, 2)),
-        (ts(3), (0, 1, 3)),
-        (ts(4), (0, 1, 4)),
-        (ts(5), (0, 1, 5)),
-        (ts(6), (0, 2, 6)),
-        (ts(7), (0, 2, 7)),
-        (ts(8), (0, 2, 8)),
-        (ts(9), (0, 3, 9)),
-        (ts(10), (1, 0, 0)),
-    ];
-
-    for (timestamp, expected_tuple) in expected {
+fn test_88_slot_and_round_each_second_across_slot_boundary() -> TestResult {
+    let manager = checked_manager();
+    for offset in 0..=20_u64 {
         assert_eq!(
-            manager.slot_and_round_from_block_timestamp(timestamp)?,
-            expected_tuple
+            manager.slot_and_round_from_block_timestamp(ts(offset))?,
+            (offset / 10, 0, offset % 10)
         );
     }
-
     Ok(())
 }
 
 #[test]
-fn test_89_vector_round_for_height_from_block_timestamp_each_second() -> TestResult {
-    let manager = test_manager();
-    let expected = [
-        (ts(0), (0_u64, 0_u64)),
-        (ts(1), (0, 1)),
-        (ts(2), (0, 2)),
-        (ts(3), (1, 3)),
-        (ts(4), (1, 4)),
-        (ts(5), (1, 5)),
-        (ts(6), (2, 6)),
-        (ts(7), (2, 7)),
-        (ts(8), (2, 8)),
-        (ts(9), (3, 9)),
-    ];
-
-    for (timestamp, expected_tuple) in expected {
+fn test_89_height_round_each_second_is_unbounded() -> TestResult {
+    let manager = checked_manager();
+    for offset in 0..=32_u64 {
         assert_eq!(
-            manager.round_for_height_from_block_timestamp(0, timestamp)?,
-            expected_tuple
+            manager.round_for_height_from_block_timestamp(1, ts(offset))?,
+            (offset / 10, offset)
         );
     }
-
+    // Two complete eight-second windows followed by a four-second tail.
+    // Height-based IDs advance by two each slot, including after missed slots.
+    let mut cfg = checked_config();
+    cfg.block_interval_secs = 20;
+    cfg.failover_proposal_deadline_secs = 18;
+    cfg.failover_max_rounds = 2;
+    let two_rounds = TimeManager::new(cfg);
+    for slot in 0..4_u64 {
+        for (into, within) in [(0, 0), (7, 0), (8, 1), (15, 1), (16, 1), (19, 1)] {
+            let elapsed = slot * 20 + into;
+            assert_eq!(
+                two_rounds.round_for_height_from_block_timestamp(1, ts(elapsed))?,
+                (slot * 2 + within, elapsed)
+            );
+            assert_eq!(
+                two_rounds.slot_and_round_from_block_timestamp(ts(elapsed))?,
+                (slot, within, into)
+            );
+        }
+    }
     Ok(())
 }
 
 #[test]
-fn test_90_edge_round_for_height_from_block_timestamp_before_genesis_with_large_drift() -> TestResult
-{
-    let mut cfg = test_config();
+fn test_90_large_drift_does_not_authorize_early_height_round() -> TestResult {
+    let mut cfg = checked_config();
     cfg.slot_gate_drift_secs = 100;
     let manager = TimeManager::new(cfg);
-
-    assert_eq!(
-        manager.round_for_height_from_block_timestamp(0, ts_before(50))?,
-        (0, 0)
-    );
+    let message =
+        validation_message(manager.round_for_height_from_block_timestamp(1, ts_before(50)))?;
+    assert!(message.contains("earlier than nominal start"));
     Ok(())
 }
 
 #[test]
 fn test_91_edge_slot_and_round_from_block_timestamp_before_genesis_with_large_drift() -> TestResult
 {
-    let mut cfg = test_config();
+    let mut cfg = checked_config();
     cfg.slot_gate_drift_secs = 100;
     let manager = TimeManager::new(cfg);
 
@@ -1158,26 +1146,18 @@ fn test_91_edge_slot_and_round_from_block_timestamp_before_genesis_with_large_dr
 }
 
 #[test]
-fn test_92_edge_round_for_height_from_block_timestamp_before_height_start_exact_drift() -> TestResult
-{
-    let manager = test_manager();
-
-    assert_eq!(
-        manager.round_for_height_from_block_timestamp(2, ts(18))?,
-        (0, 0)
-    );
+fn test_92_height_round_rejects_exact_drift_before_start() -> TestResult {
+    let manager = checked_manager();
+    let message = validation_message(manager.round_for_height_from_block_timestamp(2, ts(8)))?;
+    assert!(message.contains("earlier than nominal start"));
     Ok(())
 }
 
 #[test]
-fn test_93_edge_round_for_height_from_block_timestamp_before_height_start_drift_plus_one_rejects()
--> TestResult {
-    let manager = test_manager();
-
-    let message = validation_message(manager.round_for_height_from_block_timestamp(2, ts(17)))?;
-
-    assert!(message.contains("too far before height start"));
-    assert!(message.contains("drift=2s"));
+fn test_93_height_round_rejects_drift_plus_one_before_start() -> TestResult {
+    let manager = checked_manager();
+    let message = validation_message(manager.round_for_height_from_block_timestamp(2, ts(7)))?;
+    assert!(message.contains("earlier than nominal start"));
     Ok(())
 }
 
@@ -1274,7 +1254,7 @@ fn test_99_vector_epoch_boundaries_for_epoch_size_six() {
 
 #[test]
 fn test_100_load_vector_timestamp_gating_around_many_slot_boundaries() -> TestResult {
-    let manager = test_manager();
+    let manager = checked_manager();
 
     for slot in 0_u64..64_u64 {
         let start = manager.slot_start_unix(slot);
@@ -1284,7 +1264,7 @@ fn test_100_load_vector_timestamp_gating_around_many_slot_boundaries() -> TestRe
             (slot, 0, 0)
         );
         assert_eq!(
-            manager.round_for_height_from_block_timestamp(slot, start)?,
+            manager.round_for_height_from_block_timestamp(slot + 1, start)?,
             (0, 0)
         );
 
@@ -1293,10 +1273,7 @@ fn test_100_load_vector_timestamp_gating_around_many_slot_boundaries() -> TestRe
             manager.slot_and_round_from_block_timestamp(last_second)?,
             (
                 slot,
-                manager
-                    .block_interval_secs()
-                    .saturating_sub(1)
-                    .div_euclid(manager.failover_window_secs()),
+                0, // One usable round per slot; the gossip tail adds no round.
                 manager.block_interval_secs().saturating_sub(1)
             )
         );

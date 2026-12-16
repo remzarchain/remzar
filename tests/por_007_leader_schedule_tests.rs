@@ -46,6 +46,20 @@ fn test_config() -> TimeConfig {
     }
 }
 
+const TEST_GENESIS_UNIX: u64 = 1_700_000_000;
+
+fn checked_config() -> TimeConfig {
+    let mut cfg = test_config();
+    cfg.genesis_time_unix = TEST_GENESIS_UNIX;
+    cfg.failover_window_secs = 8;
+    cfg.failover_max_rounds = 1;
+    cfg
+}
+
+fn checked_manager() -> TimeManager {
+    TimeManager::new(checked_config())
+}
+
 fn test_manager() -> TimeManager {
     TimeManager::new(test_config())
 }
@@ -411,97 +425,109 @@ fn test_23_height_start_unix_saturates_for_large_height() {
 }
 
 #[test]
-fn test_24_round_for_height_from_timestamp_rejects_height_zero() -> TestResult {
-    let tm = test_manager();
-
+fn test_24_height_zero_rejected_by_round_for_height_from_timestamp() -> TestResult {
+    let tm = checked_manager();
     let message = validation_message(LeaderSchedule::round_for_height_from_timestamp(
-        &tm, 0, 1_000,
+        &tm,
+        0,
+        TEST_GENESIS_UNIX,
     ))?;
-
-    assert!(message.contains("height=0"));
+    assert!(message.contains("genesis height 0"));
     Ok(())
 }
 
 #[test]
-fn test_25_round_for_height_from_timestamp_rejects_before_nominal_start() -> TestResult {
-    let tm = test_manager();
-
+fn test_25_stored_timestamp_before_nominal_start_is_rejected() -> TestResult {
+    let tm = checked_manager();
     let message = validation_message(LeaderSchedule::round_for_height_from_timestamp(
-        &tm, 2, 1_009,
+        &tm,
+        2,
+        TEST_GENESIS_UNIX + 9,
     ))?;
-
     assert!(message.contains("earlier than nominal start"));
     Ok(())
 }
 
 #[test]
-fn test_26_round_for_height_from_timestamp_exact_start_is_round_zero() -> TestResult {
-    let tm = test_manager();
-
+fn test_26_stored_timestamp_exact_start_is_round_zero() -> TestResult {
+    let tm = checked_manager();
+    let start = TEST_GENESIS_UNIX + 10;
     assert_eq!(
-        LeaderSchedule::round_for_height_from_timestamp(&tm, 2, 1_010)?,
-        (0, 0, 0, 1_010)
+        LeaderSchedule::round_for_height_from_timestamp(&tm, 2, start)?,
+        (0, 0, 0, start)
     );
     Ok(())
 }
 
 #[test]
-fn test_27_round_for_height_from_timestamp_vectors() -> TestResult {
-    let tm = test_manager();
-
-    assert_eq!(
-        LeaderSchedule::round_for_height_from_timestamp(&tm, 2, 1_012)?,
-        (0, 2, 2, 1_010)
-    );
-    assert_eq!(
-        LeaderSchedule::round_for_height_from_timestamp(&tm, 2, 1_013)?,
-        (1, 3, 0, 1_013)
-    );
-    assert_eq!(
-        LeaderSchedule::round_for_height_from_timestamp(&tm, 2, 1_019)?,
-        (3, 9, 0, 1_019)
-    );
+fn test_27_stored_timestamp_round_vectors() -> TestResult {
+    let tm = checked_manager();
+    let start = TEST_GENESIS_UNIX + 10;
+    for (offset, expected_round, expected_remainder) in [
+        (2, 0, 2),
+        (7, 0, 7),
+        (8, 0, 8),
+        (9, 0, 9),
+        (10, 1, 0),
+        (17, 1, 7),
+        (20, 2, 0),
+    ] {
+        assert_eq!(
+            LeaderSchedule::round_for_height_from_timestamp(&tm, 2, start + offset)?,
+            (
+                expected_round,
+                offset,
+                expected_remainder,
+                start + expected_round * 10
+            )
+        );
+    }
     Ok(())
 }
 
 #[test]
-fn test_28_round_for_height_now_rejects_height_zero() -> TestResult {
-    let tm = test_manager();
-
-    let message = validation_message(LeaderSchedule::round_for_height_now(&tm, 0, 1_000))?;
-
-    assert!(message.contains("height=0"));
+fn test_28_height_zero_rejected_by_round_for_height_now() -> TestResult {
+    let tm = checked_manager();
+    let message = validation_message(LeaderSchedule::round_for_height_now(
+        &tm,
+        0,
+        TEST_GENESIS_UNIX,
+    ))?;
+    assert!(message.contains("genesis height 0"));
     Ok(())
 }
 
 #[test]
-fn test_29_round_for_height_now_rejects_too_early_past_drift() -> TestResult {
-    let tm = test_manager();
-
-    let message = validation_message(LeaderSchedule::round_for_height_now(&tm, 2, 1_007))?;
-
-    assert!(message.contains("too early to propose height 2"));
+fn test_29_runtime_round_rejects_early_timestamp_7() -> TestResult {
+    let tm = checked_manager();
+    let message = validation_message(LeaderSchedule::round_for_height_now(
+        &tm,
+        2,
+        TEST_GENESIS_UNIX + 7,
+    ))?;
+    assert!(message.contains("earlier than nominal start"));
     Ok(())
 }
 
 #[test]
-fn test_30_round_for_height_now_accepts_within_drift_and_clamps_to_start() -> TestResult {
-    let tm = test_manager();
+fn test_30_runtime_round_rejects_early_timestamp_8() -> TestResult {
+    let tm = checked_manager();
+    let message = validation_message(LeaderSchedule::round_for_height_now(
+        &tm,
+        2,
+        TEST_GENESIS_UNIX + 8,
+    ))?;
+    assert!(message.contains("earlier than nominal start"));
+    Ok(())
+}
 
+#[test]
+fn test_31_runtime_exact_start_matches_stored_timestamp() -> TestResult {
+    let tm = checked_manager();
+    let start = TEST_GENESIS_UNIX + 10;
     assert_eq!(
-        LeaderSchedule::round_for_height_now(&tm, 2, 1_008)?,
-        (0, 0, 0, 1_010)
-    );
-    Ok(())
-}
-
-#[test]
-fn test_31_round_for_height_now_exact_start_matches_timestamp_helper() -> TestResult {
-    let tm = test_manager();
-
-    assert_eq!(
-        LeaderSchedule::round_for_height_now(&tm, 2, 1_010)?,
-        LeaderSchedule::round_for_height_from_timestamp(&tm, 2, 1_010)?
+        LeaderSchedule::round_for_height_now(&tm, 2, start)?,
+        LeaderSchedule::round_for_height_from_timestamp(&tm, 2, start)?
     );
     Ok(())
 }
@@ -528,26 +554,18 @@ fn test_33_ensure_within_slot_proposal_window_rejects_at_deadline() -> TestResul
 }
 
 #[test]
-fn test_34_ensure_enough_time_in_round_for_local_puzzle_accepts_when_remaining_meets_need()
--> TestResult {
-    let tm = test_manager();
-
+fn test_34_puzzle_guard_accepts_complete_start_reserve() -> TestResult {
+    let tm = checked_manager();
     LeaderSchedule::ensure_enough_time_in_round_for_local_puzzle(&tm, 0)?;
-    LeaderSchedule::ensure_enough_time_in_round_for_local_puzzle(&tm, 1)?;
     Ok(())
 }
 
 #[test]
-fn test_35_ensure_enough_time_in_round_for_local_puzzle_rejects_when_remaining_too_small()
--> TestResult {
-    let tm = test_manager();
-
+fn test_35_puzzle_guard_rejects_insufficient_start_reserve() -> TestResult {
+    let tm = checked_manager();
     let message =
         validation_message(LeaderSchedule::ensure_enough_time_in_round_for_local_puzzle(&tm, 2))?;
-
     assert!(message.contains("too late in round"));
-    assert!(message.contains("in_round=2s"));
-    assert!(message.contains("need>=2s"));
     Ok(())
 }
 
@@ -919,78 +937,82 @@ fn test_58_snapshot_rejects_parent_hash_changed_without_rehash() -> TestResult {
 }
 
 #[test]
-fn test_59_round_for_height_from_timestamp_zero_failover_window_clamps_to_one() -> TestResult {
-    let mut cfg = test_config();
+fn test_59_checked_round_rejects_zero_failover_window() -> TestResult {
+    let mut cfg = checked_config();
     cfg.failover_window_secs = 0;
     let tm = TimeManager::new(cfg);
+    let message = validation_message(LeaderSchedule::round_for_height_from_timestamp(
+        &tm,
+        2,
+        TEST_GENESIS_UNIX + 10,
+    ))?;
+    assert!(message.contains("failover_window_secs must be >= 1"));
+    Ok(())
+}
 
+#[test]
+fn test_60_runtime_zero_drift_rejects_early_timestamp() -> TestResult {
+    let mut cfg = checked_config();
+    cfg.slot_gate_drift_secs = 0;
+    let tm = TimeManager::new(cfg);
+    let message = validation_message(LeaderSchedule::round_for_height_now(
+        &tm,
+        2,
+        TEST_GENESIS_UNIX + 9,
+    ))?;
+    assert!(message.contains("earlier than nominal start"));
+    Ok(())
+}
+
+#[test]
+fn test_61_runtime_zero_drift_accepts_exact_height_start() -> TestResult {
+    let mut cfg = checked_config();
+    cfg.slot_gate_drift_secs = 0;
+    let tm = TimeManager::new(cfg);
+    let start = TEST_GENESIS_UNIX + 10;
     assert_eq!(
-        LeaderSchedule::round_for_height_from_timestamp(&tm, 2, 1_015)?,
-        (5, 5, 0, 1_015)
+        LeaderSchedule::round_for_height_now(&tm, 2, start)?,
+        (0, 0, 0, start)
     );
     Ok(())
 }
 
 #[test]
-fn test_60_round_for_height_now_zero_drift_rejects_one_second_early() -> TestResult {
-    let mut cfg = test_config();
-    cfg.slot_gate_drift_secs = 0;
-    let tm = TimeManager::new(cfg);
-
-    let message = validation_message(LeaderSchedule::round_for_height_now(&tm, 2, 1_009))?;
-
-    assert!(message.contains("too early to propose height 2"));
-    Ok(())
-}
-
-#[test]
-fn test_61_round_for_height_now_zero_drift_accepts_exact_height_start() -> TestResult {
-    let mut cfg = test_config();
-    cfg.slot_gate_drift_secs = 0;
-    let tm = TimeManager::new(cfg);
-
-    assert_eq!(
-        LeaderSchedule::round_for_height_now(&tm, 2, 1_010)?,
-        (0, 0, 0, 1_010)
-    );
-    Ok(())
-}
-
-#[test]
-fn test_62_round_for_height_now_large_drift_accepts_early_and_clamps_to_start() -> TestResult {
-    let mut cfg = test_config();
+fn test_62_large_drift_does_not_authorize_early_proposer_round() -> TestResult {
+    let mut cfg = checked_config();
     cfg.slot_gate_drift_secs = 100;
     let tm = TimeManager::new(cfg);
+    let message = validation_message(LeaderSchedule::round_for_height_now(
+        &tm,
+        2,
+        TEST_GENESIS_UNIX + 5,
+    ))?;
+    assert!(message.contains("earlier than nominal start"));
+    Ok(())
+}
 
+#[test]
+fn test_63_stored_timestamp_far_future_round_is_unbounded() -> TestResult {
+    let tm = checked_manager();
+    let start = TEST_GENESIS_UNIX + 10;
     assert_eq!(
-        LeaderSchedule::round_for_height_now(&tm, 2, 950)?,
-        (0, 0, 0, 1_010)
+        LeaderSchedule::round_for_height_from_timestamp(&tm, 2, start + 90)?,
+        (9, 90, 0, start + 90)
     );
     Ok(())
 }
 
 #[test]
-fn test_63_round_for_height_from_timestamp_far_future_vector() -> TestResult {
-    let tm = test_manager();
-
+fn test_64_stored_timestamp_round_remainder_vectors() -> TestResult {
+    let tm = checked_manager();
+    let start = TEST_GENESIS_UNIX + 20;
     assert_eq!(
-        LeaderSchedule::round_for_height_from_timestamp(&tm, 2, 1_100)?,
-        (30, 90, 0, 1_100)
-    );
-    Ok(())
-}
-
-#[test]
-fn test_64_round_for_height_from_timestamp_in_round_remainder_vector() -> TestResult {
-    let tm = test_manager();
-
-    assert_eq!(
-        LeaderSchedule::round_for_height_from_timestamp(&tm, 3, 1_026)?,
-        (2, 6, 0, 1_026)
+        LeaderSchedule::round_for_height_from_timestamp(&tm, 3, start + 16)?,
+        (1, 16, 6, start + 10)
     );
     assert_eq!(
-        LeaderSchedule::round_for_height_from_timestamp(&tm, 3, 1_027)?,
-        (2, 7, 1, 1_026)
+        LeaderSchedule::round_for_height_from_timestamp(&tm, 3, start + 17)?,
+        (1, 17, 7, start + 10)
     );
     Ok(())
 }
@@ -1024,34 +1046,24 @@ fn test_66_ensure_within_slot_proposal_window_rejects_u64_max_elapsed() -> TestR
 }
 
 #[test]
-fn test_67_ensure_enough_time_in_round_zero_tau_clamps_to_one_and_rejects() -> TestResult {
-    let mut cfg = test_config();
+fn test_67_puzzle_guard_rejects_zero_failover_window_secs() -> TestResult {
+    let mut cfg = checked_config();
     cfg.failover_window_secs = 0;
-    cfg.puzzle_interval_secs = 1;
     let tm = TimeManager::new(cfg);
-
     let message =
         validation_message(LeaderSchedule::ensure_enough_time_in_round_for_local_puzzle(&tm, 0))?;
-
-    assert!(message.contains("too late in round"));
-    assert!(message.contains("remaining=1s"));
-    assert!(message.contains("need>=2s"));
+    assert!(message.contains("failover_window_secs must be >= 1"));
     Ok(())
 }
 
 #[test]
-fn test_68_ensure_enough_time_in_round_zero_puzzle_clamps_need_to_two() -> TestResult {
-    let mut cfg = test_config();
+fn test_68_puzzle_guard_rejects_zero_puzzle_interval_secs() -> TestResult {
+    let mut cfg = checked_config();
     cfg.puzzle_interval_secs = 0;
-    cfg.failover_window_secs = 3;
     let tm = TimeManager::new(cfg);
-
-    LeaderSchedule::ensure_enough_time_in_round_for_local_puzzle(&tm, 1)?;
-
     let message =
-        validation_message(LeaderSchedule::ensure_enough_time_in_round_for_local_puzzle(&tm, 2))?;
-
-    assert!(message.contains("need>=2s"));
+        validation_message(LeaderSchedule::ensure_enough_time_in_round_for_local_puzzle(&tm, 0))?;
+    assert!(message.contains("puzzle_interval_secs must be >= 1"));
     Ok(())
 }
 
@@ -1244,13 +1256,14 @@ fn test_75_ordered_validators_accepts_single_uppercase_validator_when_hash_match
 }
 
 #[test]
-fn test_76_height_start_unix_with_zero_genesis_config_clamps_to_one() {
+fn test_76_height_start_unix_with_zero_genesis_config_preserves_zero_for_display() {
     let mut cfg = test_config();
     cfg.genesis_time_unix = 0;
     let tm = TimeManager::new(cfg);
 
-    assert_eq!(LeaderSchedule::height_start_unix(&tm, 1), 1);
-    assert_eq!(LeaderSchedule::height_start_unix(&tm, 2), 11);
+    assert_eq!(LeaderSchedule::height_start_unix(&tm, 1), 0);
+    assert_eq!(LeaderSchedule::height_start_unix(&tm, 2), 10);
+    assert!(tm.cfg().validate().is_err());
 }
 
 #[test]
@@ -1445,90 +1458,53 @@ fn test_88_vector_parent_hash_all_ff_is_supported_by_hash_and_leader_primitives(
 }
 
 #[test]
-fn test_89_edge_round_for_height_from_timestamp_u64_max_timestamp_uses_saturating_round_start()
--> TestResult {
-    let tm = test_manager();
-
-    let (round, elapsed, in_round, round_start) =
-        LeaderSchedule::round_for_height_from_timestamp(&tm, 2, u64::MAX)?;
-
-    let height_start = LeaderSchedule::height_start_unix(&tm, 2);
-    let tau = tm.failover_window_secs().max(1);
-    let expected_elapsed = u64::MAX.saturating_sub(height_start);
-    let expected_round = expected_elapsed.div_euclid(tau);
-    let expected_round_start = height_start.saturating_add(expected_round.saturating_mul(tau));
-    let expected_in_round = u64::MAX.saturating_sub(expected_round_start);
-
-    assert_eq!(elapsed, expected_elapsed);
-    assert_eq!(round, expected_round);
-    assert_eq!(round_start, expected_round_start);
-    assert_eq!(in_round, expected_in_round);
+fn test_89_checked_round_for_height_from_timestamp_rejects_u64_max_timestamp() -> TestResult {
+    let tm = checked_manager();
+    let message = validation_message(LeaderSchedule::round_for_height_from_timestamp(
+        &tm,
+        2,
+        u64::MAX,
+    ))?;
+    assert!(message.contains("timestamp above UNIX_9999_SECS"));
     Ok(())
 }
 
 #[test]
-fn test_90_edge_round_for_height_now_u64_max_timestamp_is_accepted() -> TestResult {
-    let tm = test_manager();
-
-    let (round, elapsed, in_round, round_start) =
-        LeaderSchedule::round_for_height_now(&tm, 2, u64::MAX)?;
-
-    let height_start = LeaderSchedule::height_start_unix(&tm, 2);
-    let tau = tm.failover_window_secs().max(1);
-    let expected_elapsed = u64::MAX.saturating_sub(height_start);
-    let expected_round = expected_elapsed.div_euclid(tau);
-    let expected_round_start = height_start.saturating_add(expected_round.saturating_mul(tau));
-    let expected_in_round = u64::MAX.saturating_sub(expected_round_start);
-
-    assert_eq!(elapsed, expected_elapsed);
-    assert_eq!(round, expected_round);
-    assert_eq!(round_start, expected_round_start);
-    assert_eq!(in_round, expected_in_round);
+fn test_90_checked_round_for_height_now_rejects_u64_max_timestamp() -> TestResult {
+    let tm = checked_manager();
+    let message = validation_message(LeaderSchedule::round_for_height_now(&tm, 2, u64::MAX))?;
+    assert!(message.contains("timestamp above UNIX_9999_SECS"));
     Ok(())
 }
 
 #[test]
-fn test_91_vector_round_for_height_from_timestamp_each_second_first_rounds() -> TestResult {
-    let tm = test_manager();
-    let expected = [
-        (1_010_u64, (0_u64, 0_u64, 0_u64, 1_010_u64)),
-        (1_011, (0, 1, 1, 1_010)),
-        (1_012, (0, 2, 2, 1_010)),
-        (1_013, (1, 3, 0, 1_013)),
-        (1_014, (1, 4, 1, 1_013)),
-        (1_015, (1, 5, 2, 1_013)),
-        (1_016, (2, 6, 0, 1_016)),
-    ];
-
-    for (timestamp, expected_tuple) in expected {
+fn test_91_stored_round_each_second_across_multiple_rounds() -> TestResult {
+    let tm = checked_manager();
+    let start = TEST_GENESIS_UNIX + 10;
+    for offset in 0..32_u64 {
         assert_eq!(
-            LeaderSchedule::round_for_height_from_timestamp(&tm, 2, timestamp)?,
-            expected_tuple
+            LeaderSchedule::round_for_height_from_timestamp(&tm, 2, start + offset)?,
+            (offset / 10, offset, offset % 10, start + (offset / 10) * 10)
         );
     }
-
     Ok(())
 }
 
 #[test]
-fn test_92_vector_round_for_height_now_each_second_within_and_after_drift() -> TestResult {
-    let tm = test_manager();
-    let expected = [
-        (1_008_u64, (0_u64, 0_u64, 0_u64, 1_010_u64)),
-        (1_009, (0, 0, 0, 1_010)),
-        (1_010, (0, 0, 0, 1_010)),
-        (1_011, (0, 1, 1, 1_010)),
-        (1_012, (0, 2, 2, 1_010)),
-        (1_013, (1, 3, 0, 1_013)),
-    ];
-
-    for (timestamp, expected_tuple) in expected {
+fn test_92_runtime_round_requires_nominal_start_even_with_drift() -> TestResult {
+    let tm = checked_manager();
+    let start = TEST_GENESIS_UNIX + 10;
+    for early in 1..=3 {
+        let message =
+            validation_message(LeaderSchedule::round_for_height_now(&tm, 2, start - early))?;
+        assert!(message.contains("earlier than nominal start"));
+    }
+    for offset in 0..24_u64 {
         assert_eq!(
-            LeaderSchedule::round_for_height_now(&tm, 2, timestamp)?,
-            expected_tuple
+            LeaderSchedule::round_for_height_now(&tm, 2, start + offset)?,
+            (offset / 10, offset, offset % 10, start + (offset / 10) * 10)
         );
     }
-
     Ok(())
 }
 
@@ -1548,24 +1524,21 @@ fn test_93_edge_slot_window_accepts_deadline_minus_one_and_rejects_deadline() ->
 }
 
 #[test]
-fn test_94_edge_round_puzzle_guard_boundary_accepts_remaining_equal_need() -> TestResult {
-    let tm = test_manager();
-
+fn test_94_puzzle_guard_accepts_exact_reserve_boundary() -> TestResult {
+    let tm = checked_manager();
+    assert_eq!(tm.cfg().local_start_reserve_secs()?, 7);
     LeaderSchedule::ensure_enough_time_in_round_for_local_puzzle(&tm, 1)?;
-
     Ok(())
 }
 
 #[test]
-fn test_95_edge_round_puzzle_guard_boundary_rejects_remaining_below_need() -> TestResult {
-    let tm = test_manager();
-
+fn test_95_puzzle_guard_rejects_one_second_below_reserve() -> TestResult {
+    let tm = checked_manager();
     let message =
         validation_message(LeaderSchedule::ensure_enough_time_in_round_for_local_puzzle(&tm, 2))?;
-
     assert!(message.contains("too late in round"));
-    assert!(message.contains("remaining=1s"));
-    assert!(message.contains("need>=2s"));
+    assert!(message.contains("remaining=6s"));
+    assert!(message.contains("need>=7s"));
     Ok(())
 }
 

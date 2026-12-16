@@ -12,9 +12,7 @@ fn test_error(message: &'static str) -> Box<dyn Error> {
 }
 
 fn expected_puzzle_secs() -> u64 {
-    let slot_secs = GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS.max(1);
-    let raw_puzzle_secs = GlobalConfiguration::PUZZLE_CREATION_INTERVAL_SECS.max(1);
-    raw_puzzle_secs.min(slot_secs)
+    GlobalConfiguration::PUZZLE_CREATION_INTERVAL_SECS
 }
 
 fn expected_soft_ms() -> u64 {
@@ -24,7 +22,7 @@ fn expected_soft_ms() -> u64 {
 }
 
 fn slot_secs() -> u64 {
-    GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS.max(1)
+    GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS
 }
 
 fn slot_plus_one() -> TestResult<u64> {
@@ -33,7 +31,7 @@ fn slot_plus_one() -> TestResult<u64> {
         .ok_or_else(|| test_error("slot seconds overflowed in test"))
 }
 
-fn valid_config_with_secs(secs: u64) -> PorConsensusConfig {
+fn config_with_secs(secs: u64) -> PorConsensusConfig {
     PorConsensusConfig {
         target_block_time: Duration::from_secs(secs),
         puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
@@ -43,7 +41,7 @@ fn valid_config_with_secs(secs: u64) -> PorConsensusConfig {
 
 fn invalid_kind_config() -> PorConsensusConfig {
     PorConsensusConfig {
-        target_block_time: Duration::from_secs(1),
+        target_block_time: Duration::from_secs(expected_puzzle_secs()),
         puzzle_kind: PorPuzzleKind::FactorizationDelayDev,
         max_local_puzzle_ms: 1,
     }
@@ -252,34 +250,36 @@ fn test_18_validate_error_order_prefers_slot_exceeded_before_wrong_kind() -> Tes
 }
 
 #[test]
-fn test_19_validate_accepts_one_second_target_with_nonzero_soft_cap() {
-    let config = valid_config_with_secs(1);
+fn test_19_validate_rejects_one_second_target_with_nonzero_soft_cap() {
+    let config = config_with_secs(1);
 
-    assert!(config.validate().is_ok());
+    assert!(config.validate().is_err());
 }
 
 #[test]
-fn test_20_validate_accepts_target_equal_to_slot_boundary() {
-    let config = valid_config_with_secs(slot_secs());
+fn test_20_validate_rejects_target_equal_to_slot_boundary() {
+    let config = config_with_secs(slot_secs());
 
-    assert!(config.validate().is_ok());
+    assert!(config.validate().is_err());
 }
 
 #[test]
-fn test_21_validate_accepts_large_nonzero_soft_cap_when_other_invariants_hold() {
+fn test_21_validate_rejects_excessive_soft_cap_when_other_invariants_hold() {
     let config = PorConsensusConfig {
-        target_block_time: Duration::from_secs(1),
+        target_block_time: Duration::from_secs(expected_puzzle_secs()),
         puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
         max_local_puzzle_ms: u64::MAX,
     };
 
-    assert!(config.validate().is_ok());
+    assert!(
+        matches!(config.validate(), Err(ErrorDetection::ValidationError { message, .. }) if message.contains("telemetry threshold exceeds its safety cap"))
+    );
 }
 
 #[test]
 fn test_22_validate_accepts_soft_cap_one_ms_when_other_invariants_hold() {
     let config = PorConsensusConfig {
-        target_block_time: Duration::from_secs(1),
+        target_block_time: Duration::from_secs(expected_puzzle_secs()),
         puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
         max_local_puzzle_ms: 1,
     };
@@ -302,14 +302,14 @@ fn test_23_validate_uses_as_secs_so_subsecond_target_is_invalid() -> TestResult 
 }
 
 #[test]
-fn test_24_validate_accepts_one_second_plus_subsecond_target() {
+fn test_24_validate_rejects_one_second_plus_subsecond_target() {
     let config = PorConsensusConfig {
         target_block_time: Duration::from_millis(1_999),
         puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
         max_local_puzzle_ms: 1,
     };
 
-    assert!(config.validate().is_ok());
+    assert!(config.validate().is_err());
 }
 
 #[test]
@@ -394,12 +394,12 @@ fn test_32_puzzle_kind_variants_are_not_equal() {
 }
 
 #[test]
-fn test_33_vector_valid_targets_from_one_to_slot_all_validate() -> TestResult {
+fn test_33_vector_targets_from_one_to_slot_require_network_duration() -> TestResult {
     let cases = [1_u64, expected_puzzle_secs(), slot_secs()];
 
     for secs in cases {
-        let config = valid_config_with_secs(secs);
-        config.validate()?;
+        let config = config_with_secs(secs);
+        assert_eq!(config.validate().is_ok(), secs == expected_puzzle_secs());
     }
 
     Ok(())
@@ -410,7 +410,7 @@ fn test_34_vector_invalid_targets_zero_and_above_slot_fail() -> TestResult {
     let cases = [0_u64, slot_plus_one()?];
 
     for secs in cases {
-        let config = valid_config_with_secs(secs);
+        let config = config_with_secs(secs);
         assert!(config.validate().is_err());
     }
 
@@ -419,11 +419,11 @@ fn test_34_vector_invalid_targets_zero_and_above_slot_fail() -> TestResult {
 
 #[test]
 fn test_35_vector_valid_soft_caps_with_mandatory_kind_validate() -> TestResult {
-    let cases = [1_u64, 999_u64, 1_000_u64, expected_soft_ms(), u64::MAX];
+    let cases = [1_u64, 999_u64, 1_000_u64, expected_soft_ms(), 3_600_000_u64];
 
     for soft_cap in cases {
         let config = PorConsensusConfig {
-            target_block_time: Duration::from_secs(1),
+            target_block_time: Duration::from_secs(expected_puzzle_secs()),
             puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
             max_local_puzzle_ms: soft_cap,
         };
@@ -434,19 +434,13 @@ fn test_35_vector_valid_soft_caps_with_mandatory_kind_validate() -> TestResult {
 }
 
 #[test]
-fn test_36_vector_wrong_kind_rejected_for_multiple_valid_timing_values() -> TestResult {
-    let cases = [1_u64, expected_puzzle_secs(), slot_secs()];
-
-    for secs in cases {
-        let config = PorConsensusConfig {
-            target_block_time: Duration::from_secs(secs),
-            puzzle_kind: PorPuzzleKind::FactorizationDelayDev,
-            max_local_puzzle_ms: 1,
-        };
+fn test_36_wrong_kind_rejected_at_network_duration_for_valid_soft_caps() -> TestResult {
+    for soft_cap in [1, expected_soft_ms(), 3_600_000] {
+        let mut config = invalid_kind_config();
+        config.max_local_puzzle_ms = soft_cap;
         let message = validation_message(config.validate())?;
         assert!(message.contains("does not match mandatory network kind"));
     }
-
     Ok(())
 }
 
@@ -497,10 +491,12 @@ fn test_39_load_repeated_from_globals_validation_does_not_mutate_config() -> Tes
 }
 
 #[test]
-fn test_40_adversarial_config_matrix_only_mandatory_nonzero_within_slot_accepts() -> TestResult {
+fn test_40_adversarial_config_matrix_requires_network_duration_kind_and_bounded_telemetry()
+-> TestResult {
     let target_cases = [
         Duration::from_secs(0),
         Duration::from_secs(1),
+        Duration::from_secs(expected_puzzle_secs()),
         Duration::from_secs(slot_secs()),
         Duration::from_secs(slot_plus_one()?),
     ];
@@ -519,10 +515,9 @@ fn test_40_adversarial_config_matrix_only_mandatory_nonzero_within_slot_accepts(
                     max_local_puzzle_ms: soft_cap,
                 };
 
-                let should_accept = target.as_secs() > 0
-                    && target.as_secs() <= slot_secs()
+                let should_accept = target == Duration::from_secs(expected_puzzle_secs())
                     && kind == PorPuzzleKind::FibonacciDelayDev
-                    && soft_cap > 0;
+                    && (1..=3_600_000).contains(&soft_cap);
 
                 assert_eq!(config.validate().is_ok(), should_accept);
             }
@@ -541,25 +536,25 @@ fn test_41_cloned_from_globals_config_still_validates() {
 }
 
 #[test]
-fn test_42_manual_config_at_slot_with_expected_soft_cap_validates() {
+fn test_42_manual_config_at_slot_with_expected_soft_cap_is_rejected() {
     let config = PorConsensusConfig {
         target_block_time: Duration::from_secs(slot_secs()),
         puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
         max_local_puzzle_ms: expected_soft_ms(),
     };
 
-    assert!(config.validate().is_ok());
+    assert!(config.validate().is_err());
 }
 
 #[test]
-fn test_43_target_equal_to_slot_plus_subsecond_nanos_validates_because_as_secs_is_slot() {
+fn test_43_target_equal_to_slot_plus_subsecond_nanos_rejects_fractional_slot_overrun() {
     let config = PorConsensusConfig {
         target_block_time: Duration::new(slot_secs(), 999_999_999),
         puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
         max_local_puzzle_ms: 1,
     };
 
-    assert!(config.validate().is_ok());
+    assert!(config.validate().is_err());
 }
 
 #[test]
@@ -591,14 +586,14 @@ fn test_45_just_under_one_second_target_rejects_because_as_secs_is_zero() -> Tes
 }
 
 #[test]
-fn test_46_exactly_one_second_from_millis_validates() {
+fn test_46_exactly_one_second_from_millis_is_rejected() {
     let config = PorConsensusConfig {
         target_block_time: Duration::from_millis(1_000),
         puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
         max_local_puzzle_ms: 1,
     };
 
-    assert!(config.validate().is_ok());
+    assert!(config.validate().is_err());
 }
 
 #[test]
@@ -630,27 +625,29 @@ fn test_48_slot_plus_one_second_with_extra_nanos_still_rejects() -> TestResult {
 }
 
 #[test]
-fn test_49_u64_max_soft_cap_validates_when_consensus_fields_are_valid() {
+fn test_49_u64_max_soft_cap_is_rejected_at_network_duration() {
     let config = PorConsensusConfig {
-        target_block_time: Duration::from_secs(slot_secs()),
+        target_block_time: Duration::from_secs(expected_puzzle_secs()),
         puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
         max_local_puzzle_ms: u64::MAX,
     };
 
-    assert!(config.validate().is_ok());
+    assert!(
+        matches!(config.validate(), Err(ErrorDetection::ValidationError { message, .. }) if message.contains("telemetry threshold exceeds its safety cap"))
+    );
 }
 
 #[test]
-fn test_50_wrong_kind_rejects_even_with_u64_max_soft_cap() -> TestResult {
+fn test_50_excessive_soft_cap_is_reported_before_wrong_kind() -> TestResult {
     let config = PorConsensusConfig {
-        target_block_time: Duration::from_secs(1),
+        target_block_time: Duration::from_secs(expected_puzzle_secs()),
         puzzle_kind: PorPuzzleKind::FactorizationDelayDev,
         max_local_puzzle_ms: u64::MAX,
     };
 
     let message = validation_message(config.validate())?;
 
-    assert!(message.contains("does not match mandatory network kind"));
+    assert!(message.contains("telemetry threshold exceeds its safety cap"));
     Ok(())
 }
 
@@ -740,7 +737,7 @@ fn test_56_validation_error_debug_contains_validation_variant_name() -> TestResu
 #[test]
 fn test_57_soft_cap_below_target_milliseconds_is_allowed_because_it_is_monitoring_only() {
     let config = PorConsensusConfig {
-        target_block_time: Duration::from_secs(slot_secs()),
+        target_block_time: Duration::from_secs(expected_puzzle_secs()),
         puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
         max_local_puzzle_ms: 1,
     };
@@ -749,27 +746,32 @@ fn test_57_soft_cap_below_target_milliseconds_is_allowed_because_it_is_monitorin
 }
 
 #[test]
-fn test_58_soft_cap_above_one_hour_is_allowed_for_manual_config() {
+fn test_58_soft_cap_above_one_hour_is_rejected_for_manual_config() {
     let config = PorConsensusConfig {
-        target_block_time: Duration::from_secs(1),
+        target_block_time: Duration::from_secs(expected_puzzle_secs()),
         puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
         max_local_puzzle_ms: 3_600_001,
     };
 
-    assert!(config.validate().is_ok());
+    assert!(
+        matches!(config.validate(), Err(ErrorDetection::ValidationError { message, .. }) if message.contains("telemetry threshold exceeds its safety cap"))
+    );
 }
 
 #[test]
 fn test_59_validate_does_not_normalize_valid_config_fields() -> TestResult {
     let config = PorConsensusConfig {
-        target_block_time: Duration::from_secs(1),
+        target_block_time: Duration::from_secs(expected_puzzle_secs()),
         puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
         max_local_puzzle_ms: 777,
     };
 
     config.validate()?;
 
-    assert_eq!(config.target_block_time, Duration::from_secs(1));
+    assert_eq!(
+        config.target_block_time,
+        Duration::from_secs(expected_puzzle_secs())
+    );
     assert_eq!(config.puzzle_kind, PorPuzzleKind::FibonacciDelayDev);
     assert_eq!(config.max_local_puzzle_ms, 777);
     Ok(())
@@ -780,19 +782,22 @@ fn test_60_validate_does_not_mutate_invalid_config_fields() {
     let config = invalid_kind_config();
 
     assert!(config.validate().is_err());
-    assert_eq!(config.target_block_time, Duration::from_secs(1));
+    assert_eq!(
+        config.target_block_time,
+        Duration::from_secs(expected_puzzle_secs())
+    );
     assert_eq!(config.puzzle_kind, PorPuzzleKind::FactorizationDelayDev);
     assert_eq!(config.max_local_puzzle_ms, 1);
 }
 
 #[test]
-fn test_61_vector_sampled_valid_targets_inside_slot_validate() -> TestResult {
+fn test_61_vector_sampled_targets_inside_slot_require_network_duration() -> TestResult {
     let midpoint = slot_secs().div_euclid(2).max(1);
     let cases = [1_u64, midpoint, expected_puzzle_secs(), slot_secs()];
 
     for secs in cases {
-        let config = valid_config_with_secs(secs);
-        config.validate()?;
+        let config = config_with_secs(secs);
+        assert_eq!(config.validate().is_ok(), secs == expected_puzzle_secs());
     }
 
     Ok(())
@@ -806,7 +811,7 @@ fn test_62_vector_sampled_invalid_targets_above_slot_reject() -> TestResult {
     let cases = [slot_plus_one()?, slot_plus_two, u64::MAX];
 
     for secs in cases {
-        let config = valid_config_with_secs(secs);
+        let config = config_with_secs(secs);
         assert!(config.validate().is_err());
     }
 
@@ -881,14 +886,15 @@ fn test_68_from_globals_target_seconds_match_duration_object() {
 }
 
 #[test]
-fn test_69_manual_duration_with_nanos_keeps_nanos_after_successful_validate() -> TestResult {
+fn test_69_manual_duration_with_nanos_keeps_nanos_after_rejected_validate() -> TestResult {
     let config = PorConsensusConfig {
-        target_block_time: Duration::new(1, 123),
+        target_block_time: Duration::new(expected_puzzle_secs(), 123),
         puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
         max_local_puzzle_ms: 1,
     };
 
-    config.validate()?;
+    let message = validation_message(config.validate())?;
+    assert!(message.contains("Puzzle duration differs from network configuration"));
 
     assert_eq!(config.target_block_time.subsec_nanos(), 123);
     Ok(())
@@ -912,7 +918,7 @@ fn test_70_default_config_has_same_fields_after_validate() -> TestResult {
 #[test]
 fn test_71_manual_soft_cap_not_equal_to_expected_soft_ms_can_still_validate() {
     let config = PorConsensusConfig {
-        target_block_time: Duration::from_secs(1),
+        target_block_time: Duration::from_secs(expected_puzzle_secs()),
         puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
         max_local_puzzle_ms: expected_soft_ms().saturating_add(123),
     };
@@ -972,16 +978,7 @@ fn test_74_invalid_config_matrix_never_panics_and_always_returns_validation_erro
                     max_local_puzzle_ms: soft_cap,
                 };
 
-                if config.validate().is_err() {
-                    continue;
-                }
-
-                assert!(
-                    target.as_secs() > 0
-                        && target.as_secs() <= slot_secs()
-                        && kind == PorPuzzleKind::FibonacciDelayDev
-                        && soft_cap > 0
-                );
+                let _message = validation_message(config.validate())?;
             }
         }
     }
@@ -1005,12 +1002,12 @@ fn test_75_repeated_invalid_validation_is_stable() -> TestResult {
 #[test]
 fn test_76_vector_kind_validation_accepts_only_mandatory_kind_for_same_timing() {
     let valid = PorConsensusConfig {
-        target_block_time: Duration::from_secs(1),
+        target_block_time: Duration::from_secs(expected_puzzle_secs()),
         puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
         max_local_puzzle_ms: 1,
     };
     let invalid = PorConsensusConfig {
-        target_block_time: Duration::from_secs(1),
+        target_block_time: Duration::from_secs(expected_puzzle_secs()),
         puzzle_kind: PorPuzzleKind::FactorizationDelayDev,
         max_local_puzzle_ms: 1,
     };
@@ -1033,7 +1030,7 @@ fn test_77_fuzz_style_generated_targets_match_validation_predicate() {
             puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
             max_local_puzzle_ms: 1,
         };
-        let should_validate = bounded > 0 && bounded <= slot_secs();
+        let should_validate = bounded == expected_puzzle_secs();
 
         assert_eq!(config.validate().is_ok(), should_validate);
     }
@@ -1049,7 +1046,7 @@ fn test_78_fuzz_style_generated_soft_caps_match_nonzero_predicate() {
             .wrapping_add(3_037_000_493);
         let soft_cap = state.rem_euclid(5);
         let config = PorConsensusConfig {
-            target_block_time: Duration::from_secs(1),
+            target_block_time: Duration::from_secs(expected_puzzle_secs()),
             puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
             max_local_puzzle_ms: soft_cap,
         };
@@ -1074,6 +1071,7 @@ fn test_80_adversarial_large_matrix_validates_exactly_expected_cases() -> TestRe
         Duration::from_secs(0),
         Duration::from_nanos(1),
         Duration::from_secs(1),
+        Duration::from_secs(expected_puzzle_secs()),
         Duration::new(slot_secs(), 999_999_999),
         Duration::from_secs(slot_plus_one()?),
         Duration::from_secs(u64::MAX),
@@ -1092,10 +1090,9 @@ fn test_80_adversarial_large_matrix_validates_exactly_expected_cases() -> TestRe
                     puzzle_kind: kind,
                     max_local_puzzle_ms: soft_cap,
                 };
-                let should_accept = target.as_secs() > 0
-                    && target.as_secs() <= slot_secs()
+                let should_accept = target == Duration::from_secs(expected_puzzle_secs())
                     && kind == PorPuzzleKind::FibonacciDelayDev
-                    && soft_cap > 0;
+                    && (1..=3_600_000).contains(&soft_cap);
 
                 assert_eq!(config.validate().is_ok(), should_accept);
             }
@@ -1106,25 +1103,25 @@ fn test_80_adversarial_large_matrix_validates_exactly_expected_cases() -> TestRe
 }
 
 #[test]
-fn test_81_edge_duration_at_slot_with_max_nanos_still_validates() {
+fn test_81_edge_duration_at_slot_with_max_nanos_is_rejected() {
     let config = PorConsensusConfig {
         target_block_time: Duration::new(slot_secs(), 999_999_999),
         puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
         max_local_puzzle_ms: 1,
     };
 
-    assert!(config.validate().is_ok());
+    assert!(config.validate().is_err());
 }
 
 #[test]
-fn test_82_edge_duration_one_second_with_max_nanos_validates() {
+fn test_82_edge_duration_one_second_with_max_nanos_is_rejected() {
     let config = PorConsensusConfig {
         target_block_time: Duration::new(1, 999_999_999),
         puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
         max_local_puzzle_ms: 1,
     };
 
-    assert!(config.validate().is_ok());
+    assert!(config.validate().is_err());
 }
 
 #[test]
@@ -1158,13 +1155,15 @@ fn test_84_edge_duration_slot_plus_one_with_zero_nanos_rejects() -> TestResult {
 #[test]
 fn test_85_vector_target_duration_boundaries_match_expected_validity() -> TestResult {
     let cases = [
+        (Duration::from_secs(expected_puzzle_secs()), true),
+        (Duration::new(expected_puzzle_secs(), 1), false),
         (Duration::from_secs(0), false),
         (Duration::from_nanos(1), false),
         (Duration::from_millis(999), false),
-        (Duration::from_secs(1), true),
-        (Duration::new(1, 1), true),
-        (Duration::from_secs(slot_secs()), true),
-        (Duration::new(slot_secs(), 999_999_999), true),
+        (Duration::from_secs(1), false),
+        (Duration::new(1, 1), false),
+        (Duration::from_secs(slot_secs()), false),
+        (Duration::new(slot_secs(), 999_999_999), false),
         (Duration::from_secs(slot_plus_one()?), false),
     ];
 
@@ -1189,13 +1188,13 @@ fn test_86_vector_soft_cap_boundaries_match_expected_validity() {
         (999_u64, true),
         (1_000_u64, true),
         (3_600_000_u64, true),
-        (3_600_001_u64, true),
-        (u64::MAX, true),
+        (3_600_001_u64, false),
+        (u64::MAX, false),
     ];
 
     for (max_local_puzzle_ms, should_validate) in cases {
         let config = PorConsensusConfig {
-            target_block_time: Duration::from_secs(1),
+            target_block_time: Duration::from_secs(expected_puzzle_secs()),
             puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
             max_local_puzzle_ms,
         };
@@ -1213,7 +1212,7 @@ fn test_87_vector_puzzle_kind_validation_matrix() {
 
     for (puzzle_kind, should_validate) in cases {
         let config = PorConsensusConfig {
-            target_block_time: Duration::from_secs(1),
+            target_block_time: Duration::from_secs(expected_puzzle_secs()),
             puzzle_kind,
             max_local_puzzle_ms: 1,
         };
@@ -1241,7 +1240,7 @@ fn test_88_edge_error_message_for_above_slot_includes_actual_and_slot_seconds() 
 #[test]
 fn test_89_edge_error_message_for_wrong_kind_includes_both_debug_variants() -> TestResult {
     let config = PorConsensusConfig {
-        target_block_time: Duration::from_secs(1),
+        target_block_time: Duration::from_secs(expected_puzzle_secs()),
         puzzle_kind: PorPuzzleKind::FactorizationDelayDev,
         max_local_puzzle_ms: 1,
     };
@@ -1256,7 +1255,7 @@ fn test_89_edge_error_message_for_wrong_kind_includes_both_debug_variants() -> T
 #[test]
 fn test_90_edge_error_message_for_zero_soft_cap_mentions_mandatory_puzzle_mode() -> TestResult {
     let config = PorConsensusConfig {
-        target_block_time: Duration::from_secs(1),
+        target_block_time: Duration::from_secs(expected_puzzle_secs()),
         puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
         max_local_puzzle_ms: 0,
     };
@@ -1275,8 +1274,6 @@ fn test_91_vector_from_globals_matches_current_global_constants() {
     assert_eq!(
         config.target_block_time.as_secs(),
         GlobalConfiguration::PUZZLE_CREATION_INTERVAL_SECS
-            .max(1)
-            .min(GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS.max(1))
     );
     assert_eq!(config.max_local_puzzle_ms, expected_soft_ms());
     assert_eq!(config.puzzle_kind, PorPuzzleKind::FibonacciDelayDev);
@@ -1293,18 +1290,18 @@ fn test_92_edge_from_globals_target_ms_matches_duration_as_millis() {
 }
 
 #[test]
-fn test_93_edge_validate_accepts_target_slot_even_when_soft_cap_is_one() {
+fn test_93_edge_validate_rejects_target_slot_even_when_soft_cap_is_one() {
     let config = PorConsensusConfig {
         target_block_time: Duration::from_secs(slot_secs()),
         puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
         max_local_puzzle_ms: 1,
     };
 
-    assert!(config.validate().is_ok());
+    assert!(config.validate().is_err());
 }
 
 #[test]
-fn test_94_edge_validate_rejects_wrong_kind_at_slot_boundary() -> TestResult {
+fn test_94_edge_validate_duration_mismatch_precedes_wrong_kind_at_slot_boundary() -> TestResult {
     let config = PorConsensusConfig {
         target_block_time: Duration::from_secs(slot_secs()),
         puzzle_kind: PorPuzzleKind::FactorizationDelayDev,
@@ -1313,24 +1310,27 @@ fn test_94_edge_validate_rejects_wrong_kind_at_slot_boundary() -> TestResult {
 
     let message = validation_message(config.validate())?;
 
-    assert!(message.contains("does not match mandatory network kind"));
+    assert!(message.contains("Puzzle duration differs from network configuration"));
     Ok(())
 }
 
 #[test]
 fn test_95_vector_valid_configs_with_different_soft_caps_all_preserve_fields() -> TestResult {
-    let soft_caps = [1_u64, 500_u64, 1_000_u64, expected_soft_ms(), u64::MAX];
+    let soft_caps = [1_u64, 500_u64, 1_000_u64, expected_soft_ms(), 3_600_000_u64];
 
     for max_local_puzzle_ms in soft_caps {
         let config = PorConsensusConfig {
-            target_block_time: Duration::from_secs(1),
+            target_block_time: Duration::from_secs(expected_puzzle_secs()),
             puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
             max_local_puzzle_ms,
         };
 
         config.validate()?;
 
-        assert_eq!(config.target_block_time, Duration::from_secs(1));
+        assert_eq!(
+            config.target_block_time,
+            Duration::from_secs(expected_puzzle_secs())
+        );
         assert_eq!(config.puzzle_kind, PorPuzzleKind::FibonacciDelayDev);
         assert_eq!(config.max_local_puzzle_ms, max_local_puzzle_ms);
     }
@@ -1416,7 +1416,7 @@ fn test_99_adversarial_all_invalid_reasons_are_reachable() -> TestResult {
     )?;
     let zero_soft_cap_message = validation_message(
         PorConsensusConfig {
-            target_block_time: Duration::from_secs(1),
+            target_block_time: Duration::from_secs(expected_puzzle_secs()),
             puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
             max_local_puzzle_ms: 0,
         }
@@ -1432,7 +1432,7 @@ fn test_99_adversarial_all_invalid_reasons_are_reachable() -> TestResult {
     )?;
     let wrong_kind_message = validation_message(
         PorConsensusConfig {
-            target_block_time: Duration::from_secs(1),
+            target_block_time: Duration::from_secs(expected_puzzle_secs()),
             puzzle_kind: PorPuzzleKind::FactorizationDelayDev,
             max_local_puzzle_ms: 1,
         }
@@ -1456,7 +1456,7 @@ fn test_100_vector_full_consensus_config_acceptance_table() -> TestResult {
             false,
         ),
         (
-            Duration::from_secs(1),
+            Duration::from_secs(expected_puzzle_secs()),
             PorPuzzleKind::FibonacciDelayDev,
             0_u64,
             false,
@@ -1468,13 +1468,13 @@ fn test_100_vector_full_consensus_config_acceptance_table() -> TestResult {
             false,
         ),
         (
-            Duration::from_secs(1),
+            Duration::from_secs(expected_puzzle_secs()),
             PorPuzzleKind::FactorizationDelayDev,
             1_u64,
             false,
         ),
         (
-            Duration::from_secs(1),
+            Duration::from_secs(expected_puzzle_secs()),
             PorPuzzleKind::FibonacciDelayDev,
             1_u64,
             true,
@@ -1483,13 +1483,13 @@ fn test_100_vector_full_consensus_config_acceptance_table() -> TestResult {
             Duration::from_secs(slot_secs()),
             PorPuzzleKind::FibonacciDelayDev,
             expected_soft_ms(),
-            true,
+            false,
         ),
         (
             Duration::new(slot_secs(), 999_999_999),
             PorPuzzleKind::FibonacciDelayDev,
             u64::MAX,
-            true,
+            false,
         ),
     ];
 

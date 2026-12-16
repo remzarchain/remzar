@@ -50,11 +50,45 @@ struct TestChain {
     _db: TestDb,
 }
 
-fn unique_root(label: &str) -> PathBuf {
-    let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
+fn test_signer(label: &[u8]) -> (String, fips204::ml_dsa_65::PrivateKey) {
+    use fips204::traits::{KeyGen, SerDes};
+    let seed = blake3::hash(label);
+    let (public, secret) = fips204::ml_dsa_65::KG::keygen_from_seed(seed.as_bytes());
+    (
+        remzar::utility::helper::derive_wallet_id_from_pubkey_bytes(&public.into_bytes()),
+        secret,
+    )
+}
 
-    std::env::temp_dir().join(format!("remzar_proptest_account_guard_{label}_{pid}_{id}"))
+fn sign_fixture_fields(tx: &mut Transaction, key: &fips204::ml_dsa_65::PrivateKey) {
+    use remzar::blockchain::transaction_007_authorization::{
+        TransferSigningPayload, sign_transfer,
+    };
+    let payload = TransferSigningPayload {
+        version: tx.version,
+        genesis_hash: &tx.genesis_hash,
+        sender: std::str::from_utf8(&tx.sender).expect("fixture sender"),
+        receiver: std::str::from_utf8(&tx.receiver).expect("fixture receiver"),
+        amount_atomic: tx.amount,
+        sequence: tx.sequence,
+        timestamp: tx.timestamp,
+    };
+    *tx.authorization =
+        sign_transfer(&payload, &tx.genesis_hash, key).expect("sign fixture fields");
+}
+
+fn create_test_root(label: &str) -> PathBuf {
+    let pid = std::process::id();
+    loop {
+        let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("remzar_proptest_account_guard_{label}_{pid}_{id}"));
+        match std::fs::create_dir(&root) {
+            Ok(()) => return root,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("cannot create test directory {}: {error}", root.display()),
+        }
+    }
 }
 
 fn path_to_string(path: &Path) -> String {
@@ -64,7 +98,7 @@ fn path_to_string(path: &Path) -> String {
 }
 
 fn wallet(seed: u64) -> String {
-    format!("r{seed:0128x}")
+    test_signer(&seed.to_be_bytes()).0
 }
 
 fn wallet_arr(seed: u64) -> [u8; REMZAR_WALLET_LEN] {
@@ -89,9 +123,7 @@ fn node_opts(root: &Path) -> NodeOpts {
 }
 
 fn new_blockchain_db(label: &str) -> TestDb {
-    let root = unique_root(label);
-
-    std::fs::create_dir_all(&root).expect("test root directory should be created");
+    let root = create_test_root(label);
 
     let opts = node_opts(&root);
     let blockchain_path = root.join(GlobalConfiguration::BLOCKCHAIN_DATABASE_DIR);
@@ -210,16 +242,21 @@ fn tx_batch(index: u64, transactions: Vec<TxKind>) -> Result<TransactionBatch, E
 }
 
 fn manual_tx(sender_seed: u64, receiver_seed: u64, amount: u64) -> Transaction {
-    Transaction {
-        sender: wallet_arr(sender_seed),
-        receiver: wallet_arr(receiver_seed),
-        amount,
-        timestamp: GlobalConfiguration::MIN_TIMESTAMP_SECS.saturating_add(1),
+    let (address, key) = test_signer(&sender_seed.to_be_bytes());
+    let mut tx = Transaction::new(address, wallet(sender_seed.wrapping_add(1)), 1, 0, &key)
+        .expect("signed base transaction");
+    tx.receiver = wallet_arr(receiver_seed);
+    tx.amount = amount;
+    tx.timestamp = GlobalConfiguration::MIN_TIMESTAMP_SECS.saturating_add(1);
+    if tx.sender != tx.receiver && (1..=GlobalConfiguration::MAX_TX_AMOUNT).contains(&amount) {
+        sign_fixture_fields(&mut tx, &key);
     }
+    tx
 }
 
-fn valid_transfer(sender_seed: u64, receiver_seed: u64, amount: u64) -> Transaction {
-    Transaction::new(wallet(sender_seed), wallet(receiver_seed), amount.max(1))
+fn valid_transfer(sender_seed: u64, receiver_seed: u64, amount: u64, sequence: u64) -> Transaction {
+    let (sender, key) = test_signer(&sender_seed.to_be_bytes());
+    Transaction::new(sender, wallet(receiver_seed), amount.max(1), sequence, &key)
         .expect("generated valid transfer should construct")
 }
 
@@ -254,10 +291,26 @@ fn apply_reward_at_height(
     tree.apply_batch(&batch)
 }
 
+// Hold one OS lock for the entire generated case, including fixture teardown.
+// Independent Cargo test processes on this machine use the same lock file.
+fn db_case_guard() -> std::fs::File {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(std::env::temp_dir().join("remzar-proptest-rocksdb-case-v1.lock"))
+        .expect("open shared RocksDB test lock");
+    file.lock().expect("acquire shared RocksDB test lock");
+    file
+}
+
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
-        failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
+        cases: 300,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
+            "tests/proptests_transaction_006_tx_account_tree_guards.proptest-regressions",
+        ))),
         .. Config::default()
     })]
 
@@ -267,16 +320,25 @@ proptest! {
         receiver_seed in 1u64..=1_000_000u64,
         amount in 1u64..=1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         prop_assume!(amount <= GlobalConfiguration::MAX_BLOCK_REWARD);
         prop_assume!(amount <= GlobalConfiguration::MAX_REWARD_SUPPLY);
         prop_assume!(amount <= GlobalConfiguration::MAX_SUPPLY);
 
         let mut chain = new_test_chain("guard_reward_apply");
 
-        apply_reward_at_height(&mut chain.tree, receiver_seed, amount, 1)
-            .expect("valid reward batch should apply");
-
         let receiver = wallet(receiver_seed);
+        prop_assert_eq!(chain.tree.get_balance(&receiver), 0, "initial receiver balance");
+        prop_assert_eq!(chain.tree.total_issued_micro(), 0, "initial issued supply");
+        prop_assert_eq!(chain.tree.rewards_issued_micro(), 0, "initial reward supply");
+        prop_assert_eq!(sum_balances(&chain.tree), 0, "initial balance sum");
+
+        let result = apply_reward_at_height(&mut chain.tree, receiver_seed, amount, 1);
+        prop_assert!(
+            result.is_ok(),
+            "height-1 reward failed for receiver_seed={}, amount={}: {:?}",
+            receiver_seed, amount, result
+        );
 
         prop_assert_eq!(
             chain.tree.get_balance(&receiver),
@@ -311,6 +373,7 @@ proptest! {
         amount_a in 1u64..=1_000_000u64,
         amount_b in 1u64..=1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let receiver_b_seed = receiver_a_seed.saturating_add(receiver_b_delta);
 
         prop_assume!(receiver_a_seed != receiver_b_seed);
@@ -360,6 +423,7 @@ proptest! {
     fn test_003_guard_accepts_max_block_reward_boundary_when_supply_allows(
         receiver_seed in 1u64..=1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         prop_assume!(GlobalConfiguration::MAX_BLOCK_REWARD > 0);
         prop_assume!(GlobalConfiguration::MAX_BLOCK_REWARD <= GlobalConfiguration::MAX_REWARD_SUPPLY);
         prop_assume!(GlobalConfiguration::MAX_BLOCK_REWARD <= GlobalConfiguration::MAX_SUPPLY);
@@ -388,6 +452,7 @@ proptest! {
     fn test_004_guard_rejects_zero_reward_without_mutating_state(
         receiver_seed in 1u64..=1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("guard_zero_reward");
 
         add_blocks_until_tip(&mut chain.tree, 1)
@@ -427,6 +492,7 @@ proptest! {
         receiver_seed in 1u64..=1_000_000u64,
         extra in 1u64..=1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         prop_assume!(GlobalConfiguration::MAX_BLOCK_REWARD < u64::MAX);
 
         let amount = GlobalConfiguration::MAX_BLOCK_REWARD.saturating_add(extra);
@@ -471,6 +537,7 @@ proptest! {
         receiver_seed in 1u64..=1_000_000u64,
         amount in 1u64..=1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         prop_assume!(amount <= GlobalConfiguration::MAX_BLOCK_REWARD);
         prop_assume!(amount <= GlobalConfiguration::MAX_REWARD_SUPPLY);
 
@@ -514,6 +581,7 @@ proptest! {
         funding in 1u64..=1_000_000u64,
         amount_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let receiver_seed = sender_seed.saturating_add(receiver_delta);
 
         prop_assume!(sender_seed != receiver_seed);
@@ -532,7 +600,7 @@ proptest! {
         add_blocks_until_tip(&mut chain.tree, 2)
             .expect("chain should extend to transfer height");
 
-        let tx = valid_transfer(sender_seed, receiver_seed, amount);
+        let tx = valid_transfer(sender_seed, receiver_seed, amount, 0);
         let batch = tx_batch(2, vec![TxKind::Transfer(tx)])
             .expect("transfer batch should construct");
 
@@ -574,6 +642,7 @@ proptest! {
         funding in 1u64..=1_000_000u64,
         extra in 1u64..=1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let receiver_a_seed = sender_seed.saturating_add(receiver_a_delta);
         let receiver_b_seed = sender_seed
             .saturating_add(receiver_b_delta)
@@ -595,8 +664,8 @@ proptest! {
 
         let before_sender = chain.tree.get_balance(&wallet(sender_seed));
 
-        let tx_a = valid_transfer(sender_seed, receiver_a_seed, funding);
-        let tx_b = valid_transfer(sender_seed, receiver_b_seed, extra);
+        let tx_a = valid_transfer(sender_seed, receiver_a_seed, funding, 0);
+        let tx_b = valid_transfer(sender_seed, receiver_b_seed, extra, 1);
 
         let batch = tx_batch(
             2,
@@ -636,6 +705,7 @@ proptest! {
         funding in 1u64..=1_000_000u64,
         amount_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let receiver_seed = sender_seed.saturating_add(receiver_delta);
 
         prop_assume!(sender_seed != receiver_seed);
@@ -653,7 +723,7 @@ proptest! {
         add_blocks_until_tip(&mut chain.tree, 2)
             .expect("chain should extend to transfer height");
 
-        let tx = valid_transfer(sender_seed, receiver_seed, amount);
+        let tx = valid_transfer(sender_seed, receiver_seed, amount, 0);
 
         let batch = tx_batch(
             2,
@@ -686,6 +756,7 @@ proptest! {
         receiver_delta in 1u64..=1_000_000u64,
         funding in 1u64..=1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let receiver_seed = sender_seed.saturating_add(receiver_delta);
 
         prop_assume!(sender_seed != receiver_seed);
@@ -729,6 +800,7 @@ proptest! {
         funding in 1u64..=1_000_000u64,
         amount_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         prop_assume!(funding <= GlobalConfiguration::MAX_BLOCK_REWARD);
         prop_assume!(funding <= GlobalConfiguration::MAX_REWARD_SUPPLY);
 
@@ -767,6 +839,7 @@ proptest! {
         funding in 1u64..=1_000_000u64,
         extra in 1u64..=1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let receiver_seed = sender_seed.saturating_add(receiver_delta);
 
         prop_assume!(sender_seed != receiver_seed);
@@ -814,6 +887,7 @@ proptest! {
         receiver_delta in 1u64..=1_000_000u64,
         funding in 1u64..=1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let receiver_seed = sender_seed.saturating_add(receiver_delta);
 
         prop_assume!(sender_seed != receiver_seed);
@@ -859,6 +933,7 @@ proptest! {
         receiver_delta in 1u64..=1_000_000u64,
         amount in 1u64..=1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let receiver_seed = sender_seed.saturating_add(receiver_delta);
 
         prop_assume!(sender_seed != receiver_seed);
@@ -869,7 +944,7 @@ proptest! {
         add_blocks_until_tip(&mut chain.tree, 1)
             .expect("chain should extend to transfer height");
 
-        let tx = valid_transfer(sender_seed, receiver_seed, amount);
+        let tx = valid_transfer(sender_seed, receiver_seed, amount, 0);
         let batch = tx_batch(1, vec![TxKind::Transfer(tx)])
             .expect("unfunded transfer batch should construct");
 
@@ -903,6 +978,7 @@ proptest! {
         amount_a_seed in any::<u64>(),
         amount_b_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let sender_b_seed = sender_a_seed.saturating_add(sender_b_delta);
         let receiver_a_seed = sender_b_seed.saturating_add(receiver_a_delta);
         let receiver_b_seed = receiver_a_seed.saturating_add(receiver_b_delta);
@@ -941,8 +1017,8 @@ proptest! {
         add_blocks_until_tip(&mut chain.tree, 3)
             .expect("chain should extend to transfer batch height");
 
-        let tx_a = valid_transfer(sender_a_seed, receiver_a_seed, amount_a);
-        let tx_b = valid_transfer(sender_b_seed, receiver_b_seed, amount_b);
+        let tx_a = valid_transfer(sender_a_seed, receiver_a_seed, amount_a, 0);
+        let tx_b = valid_transfer(sender_b_seed, receiver_b_seed, amount_b, 0);
 
         let batch = tx_batch(
             3,
@@ -990,6 +1066,7 @@ proptest! {
     fn test_016_guard_accepts_valid_register_node_without_changing_balances_or_supply(
         register_seed in 1u64..=1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("guard_valid_register");
 
         add_blocks_until_tip(&mut chain.tree, 1)
@@ -1027,6 +1104,7 @@ proptest! {
     fn test_017_guard_rejects_invalid_register_wallet_without_mutating_state(
         probe in any::<u8>(),
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("guard_invalid_register");
 
         add_blocks_until_tip(&mut chain.tree, 1)
@@ -1068,6 +1146,7 @@ proptest! {
     fn test_018_guard_accepts_empty_batch_at_matching_tip_without_mutation(
         height in 0u64..=8u64,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("guard_empty_batch_matching_tip");
 
         add_blocks_until_tip(&mut chain.tree, height)
@@ -1099,6 +1178,7 @@ proptest! {
         tip_height in 0u64..=8u64,
         delta in 1u64..=8u64,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("guard_batch_height_mismatch");
 
         add_blocks_until_tip(&mut chain.tree, tip_height)
@@ -1169,6 +1249,7 @@ proptest! {
         account_seed in 1u64..=1_000_000u64,
         balance in 1u64..=1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("guard_supply_invariant_violation");
 
         add_blocks_until_tip(&mut chain.tree, 0)
@@ -1201,6 +1282,7 @@ proptest! {
         transfer_amount_seed in any::<u64>(),
         reward_amount in 1u64..=1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let receiver_seed = sender_seed.saturating_add(receiver_delta);
         let reward_receiver_seed = receiver_seed.saturating_add(reward_receiver_delta);
 
@@ -1228,7 +1310,7 @@ proptest! {
         add_blocks_until_tip(&mut chain.tree, 2)
             .expect("chain should extend to mixed batch height");
 
-        let transfer = valid_transfer(sender_seed, receiver_seed, transfer_amount);
+        let transfer = valid_transfer(sender_seed, receiver_seed, transfer_amount, 0);
         let reward = valid_reward(reward_receiver_seed, reward_amount, 2);
 
         let batch = tx_batch(
@@ -1273,6 +1355,7 @@ proptest! {
         receiver_delta in 1u64..=1_000_000u64,
         reward_amount in 1u64..=1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let receiver_seed = sender_seed.saturating_add(receiver_delta);
 
         prop_assume!(sender_seed != receiver_seed);
@@ -1286,7 +1369,7 @@ proptest! {
             .expect("chain should extend to batch height");
 
         let reward = valid_reward(sender_seed, reward_amount, 1);
-        let transfer = valid_transfer(sender_seed, receiver_seed, reward_amount);
+        let transfer = valid_transfer(sender_seed, receiver_seed, reward_amount, 0);
 
         let batch = tx_batch(
             1,
@@ -1324,6 +1407,7 @@ proptest! {
         amount_a_seed in any::<u64>(),
         amount_b_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let sender_b_seed = sender_a_seed.saturating_add(sender_b_delta);
         let receiver_a_seed = sender_b_seed.saturating_add(receiver_a_delta);
         let receiver_b_seed = receiver_a_seed.saturating_add(receiver_b_delta);
@@ -1365,8 +1449,8 @@ proptest! {
                 .expect("chain should extend to transfer height");
         }
 
-        let tx_a = valid_transfer(sender_a_seed, receiver_a_seed, amount_a);
-        let tx_b = valid_transfer(sender_b_seed, receiver_b_seed, amount_b);
+        let tx_a = valid_transfer(sender_a_seed, receiver_a_seed, amount_a, 0);
+        let tx_b = valid_transfer(sender_b_seed, receiver_b_seed, amount_b, 0);
 
         let batch_a = tx_batch(
             3,
@@ -1407,6 +1491,7 @@ proptest! {
         amount in any::<u64>(),
         case in 0usize..5usize,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("guard_panic_safety");
 
         add_blocks_until_tip(&mut chain.tree, 1)
@@ -1449,6 +1534,7 @@ proptest! {
         funding in 1u64..=1_000_000u64,
         invalid_case in 0usize..4usize,
     ) {
+        let _db_case = db_case_guard();
         let receiver_seed = sender_seed.saturating_add(receiver_delta);
 
         prop_assume!(sender_seed != receiver_seed);
@@ -1476,7 +1562,7 @@ proptest! {
                 funding.saturating_add(1),
             ))],
             _ => {
-                let tx = valid_transfer(sender_seed, receiver_seed, 1);
+                let tx = valid_transfer(sender_seed, receiver_seed, 1, 0);
                 vec![TxKind::Transfer(tx.clone()), TxKind::Transfer(tx)]
             }
         };

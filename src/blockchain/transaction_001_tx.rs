@@ -7,6 +7,14 @@ use crate::utility::helper::{
 };
 use crate::utility::time_policy::TimePolicy;
 
+use crate::blockchain::transaction_007_authorization::{
+    TRANSFER_AUTH_VERSION, TransferAuthorization, TransferSigningPayload, sign_transfer,
+    verify_transfer,
+};
+use crate::utility::alpha_001_global_configuration::GlobalConfiguration;
+use crate::utility::hash_system_remzarhash::RemzarHash;
+use crate::utility::helper::decode_hex_to_64;
+use fips204::ml_dsa_65;
 use postcard::{from_bytes, to_allocvec};
 use serde::{Deserialize, Serialize};
 
@@ -18,8 +26,17 @@ pub struct Transaction {
     pub sender: [u8; REMZAR_WALLET_LEN],
     #[serde(with = "serde_big_array::BigArray")]
     pub receiver: [u8; REMZAR_WALLET_LEN],
+    #[serde(with = "be_u64")]
     pub amount: u64,
+    #[serde(with = "be_u64")]
     pub timestamp: u64,
+    #[serde(with = "be_u16")]
+    pub version: u16,
+    #[serde(with = "serde_big_array::BigArray")]
+    pub genesis_hash: [u8; 64],
+    #[serde(with = "be_u64")]
+    pub sequence: u64,
+    pub authorization: Box<TransferAuthorization>,
 }
 
 impl Transaction {
@@ -28,7 +45,13 @@ impl Transaction {
     // ─────────────────────────────────────────────────────────────
 
     /// Creates a new transaction given micro-units.
-    pub fn new(sender: String, receiver: String, amount: u64) -> Result<Self, ErrorDetection> {
+    pub fn new(
+        sender: String,
+        receiver: String,
+        amount: u64,
+        sequence: u64,
+        signing_key: &ml_dsa_65::PrivateKey,
+    ) -> Result<Self, ErrorDetection> {
         // Validate + canonicalize through helper.rs
         let (sender_canon, receiver_canon) = Self::basic_checks(&sender, &receiver, amount)?;
 
@@ -36,11 +59,26 @@ impl Transaction {
         let receiver_arr = Self::str_to_arr(&receiver_canon)?;
         let timestamp = Self::now_ts()?;
 
+        let genesis_hash = decode_hex_to_64(GlobalConfiguration::GENESIS_HASH_HEX)?;
+        let payload = TransferSigningPayload {
+            version: TRANSFER_AUTH_VERSION,
+            genesis_hash: &genesis_hash,
+            sender: &sender_canon,
+            receiver: &receiver_canon,
+            amount_atomic: amount,
+            sequence,
+            timestamp,
+        };
+        let authorization = sign_transfer(&payload, &genesis_hash, signing_key)?;
         let tx = Self {
             sender: sender_arr,
             receiver: receiver_arr,
             amount,
             timestamp,
+            version: TRANSFER_AUTH_VERSION,
+            genesis_hash,
+            sequence,
+            authorization: Box::new(authorization),
         };
 
         // New locally-created txs should satisfy mempool/runtime freshness too.
@@ -53,6 +91,8 @@ impl Transaction {
         sender: String,
         receiver: String,
         amount_remzar: f64,
+        sequence: u64,
+        signing_key: &ml_dsa_65::PrivateKey,
     ) -> Result<Self, ErrorDetection> {
         // Handle NaN and infinities explicitly so tests get stable error contracts.
         if amount_remzar.is_nan() {
@@ -116,7 +156,7 @@ impl Transaction {
             ));
         }
 
-        Self::new(sender, receiver, amount_micro)
+        Self::new(sender, receiver, amount_micro, sequence, signing_key)
     }
 
     // Backwards-compat alias (if other code still calls new_from_aos)
@@ -124,8 +164,10 @@ impl Transaction {
         sender: String,
         receiver: String,
         amount_aos: f64,
+        sequence: u64,
+        signing_key: &ml_dsa_65::PrivateKey,
     ) -> Result<Self, ErrorDetection> {
-        Self::new_from_remzar(sender, receiver, amount_aos)
+        Self::new_from_remzar(sender, receiver, amount_aos, sequence, signing_key)
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -154,7 +196,23 @@ impl Transaction {
     /// Replay-safe structural validation.
     pub fn validate_structural(&self) -> Result<(), ErrorDetection> {
         Self::basic_checks_arr(&self.sender, &self.receiver, self.amount)?;
-        Self::validate_timestamp_structural(self.timestamp)
+        Self::validate_timestamp_structural(self.timestamp)?;
+        let sender = parse_wallet_address_bytes(&self.sender)?;
+        let receiver = parse_wallet_address_bytes(&self.receiver)?;
+        let trusted_genesis = decode_hex_to_64(GlobalConfiguration::GENESIS_HASH_HEX)?;
+        verify_transfer(
+            &TransferSigningPayload {
+                version: self.version,
+                genesis_hash: &self.genesis_hash,
+                sender,
+                receiver,
+                amount_atomic: self.amount,
+                sequence: self.sequence,
+                timestamp: self.timestamp,
+            },
+            &trusted_genesis,
+            &self.authorization,
+        )
     }
 
     /// Runtime-only validation for mempool / gossip admission.
@@ -284,7 +342,7 @@ impl Transaction {
 
     pub fn id(&self) -> Result<String, ErrorDetection> {
         let bytes = self.serialize()?;
-        Ok(blake3::hash(&bytes).to_hex().to_string())
+        Ok(hex::encode(RemzarHash::compute_bytes_hash(&bytes)))
     }
 
     #[inline]
@@ -321,3 +379,29 @@ fn validation_err(message: impl Into<String>) -> ErrorDetection {
         tx_id: None,
     }
 }
+
+// Binary transaction integers are fixed-width BE even inside Postcard containers.
+// JSON retains numeric values for audit/explorer consumers.
+macro_rules! big_endian_serde {
+    ($module:ident, $ty:ty, $len:expr) => {
+        pub(crate) mod $module {
+            use serde::{Deserialize, Deserializer, Serialize, Serializer};
+            pub fn serialize<S: Serializer>(value: &$ty, s: S) -> Result<S::Ok, S::Error> {
+                if s.is_human_readable() {
+                    value.serialize(s)
+                } else {
+                    value.to_be_bytes().serialize(s)
+                }
+            }
+            pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<$ty, D::Error> {
+                if d.is_human_readable() {
+                    <$ty>::deserialize(d)
+                } else {
+                    <[u8; $len]>::deserialize(d).map(<$ty>::from_be_bytes)
+                }
+            }
+        }
+    };
+}
+big_endian_serde!(be_u64, u64, 8);
+big_endian_serde!(be_u16, u16, 2);

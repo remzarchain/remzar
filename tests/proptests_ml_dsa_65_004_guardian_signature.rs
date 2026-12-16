@@ -75,7 +75,7 @@ fn test_batch_merkle_root(batch: &[Vec<u8>]) -> [u8; 64] {
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]

@@ -234,7 +234,7 @@ fn on_local_tip_advanced_model(state: &mut ModelSyncState) {
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         ..Config::default()
     })]

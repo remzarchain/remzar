@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 const COMMITTEE_HASH_DOMAIN: &[u8] = b"remzar:por:committee:v3|";
 
 /// Domain separator for per-validator leader scoring.
-const LEADER_SCORE_DOMAIN: &[u8] = b"remzar:por:leader-score:v3|";
+const LEADER_SCORE_DOMAIN: &[u8] = b"remzar:por:leader-score:v4-fresh-chain|";
 
 /// Domain separator for trace fingerprinting / debugging.
 const TRACE_HASH_DOMAIN: &[u8] = b"remzar:por:trace:v3|";
@@ -335,6 +335,8 @@ impl LeaderSchedule {
         RemzarHash::compute_bytes_hash(&preimage)
     }
 
+    /// Every N consecutive usable rounds visit all N canonical validators.
+    /// Offline status never changes this deterministic verification rule.
     pub fn ordered_validators_for_round(
         snapshot: &CommitteeSnapshot,
         round: u64,
@@ -350,7 +352,7 @@ impl LeaderSchedule {
                         snapshot.committee_hash,
                         snapshot.parent_hash,
                         snapshot.height,
-                        round,
+                        0, // A fixed permutation for this canonical parent/height.
                         v,
                     ),
                     v.clone(),
@@ -360,7 +362,16 @@ impl LeaderSchedule {
 
         scored.sort_unstable_by(|(sa, wa), (sb, wb)| sa.cmp(sb).then_with(|| wa.cmp(wb)));
 
-        Ok(scored.into_iter().map(|(_, v)| v).collect())
+        let mut ordered: Vec<String> = scored.into_iter().map(|(_, v)| v).collect();
+        let committee_size = u64::try_from(ordered.len())
+            .map_err(|_| Self::validation_err("Committee size does not fit u64"))?;
+        let turn_u64 = round
+            .checked_rem_euclid(committee_size)
+            .ok_or_else(|| Self::validation_err("Cannot rotate an empty committee"))?;
+        let turn = usize::try_from(turn_u64)
+            .map_err(|_| Self::validation_err("Leader turn does not fit usize"))?;
+        ordered.rotate_left(turn);
+        Ok(ordered)
     }
 
     pub fn leader_for_round(
@@ -400,74 +411,48 @@ impl LeaderSchedule {
         })
     }
 
-    /// Deterministic nominal height start time from genesis and block interval.
+    /// Nominal height start using the shared TimeManager convention.
+    ///
+    /// Height 1 starts at genesis (slot 0). This saturating convenience
+    /// wrapper preserves the public API; timestamp validation uses the
+    /// checked TimeManager helpers instead.
     #[must_use]
     pub fn height_start_unix(tm: &TimeManager, height: u64) -> u64 {
-        let genesis = tm.cfg().genesis_time_unix.max(1);
-        if height <= 1 {
-            return genesis;
-        }
-
-        let delta = height
-            .saturating_sub(1)
-            .saturating_mul(tm.block_interval_secs().max(1));
-
-        genesis.saturating_add(delta)
+        tm.height_start_unix(height)
     }
 
-    /// Derive the round from an explicit timestamp.
+    /// Derive an unbounded proposer round from an explicit timestamp.
+    ///
+    /// Local minting and historical validation use the same height origin
+    /// and boundary rule. No local clock is read here. The shared helper
+    /// rejects genesis, invalid time configuration, invalid timestamps,
+    /// overflowing height starts and timestamps before the nominal start.
     pub fn round_for_height_from_timestamp(
         tm: &TimeManager,
         height: u64,
         observed_time_unix: u64,
     ) -> Result<(u64, u64, u64, u64), ErrorDetection> {
-        if height == 0 {
-            return Err(Self::validation_err(
-                "round_for_height_from_timestamp called for height=0",
-            ));
-        }
-
-        let tau = tm.failover_window_secs().max(1);
-        let height_start = Self::height_start_unix(tm, height);
-
-        if observed_time_unix < height_start {
-            return Err(Self::validation_err(format!(
-                "timestamp {} is earlier than nominal start {} for height {}",
-                observed_time_unix, height_start, height
-            )));
-        }
-
-        let elapsed = observed_time_unix.saturating_sub(height_start);
-        let round = elapsed.div_euclid(tau);
-        let round_start = height_start.saturating_add(round.saturating_mul(tau));
-        let in_round = observed_time_unix.saturating_sub(round_start);
+        let (round, elapsed) =
+            tm.round_for_height_from_block_timestamp(height, observed_time_unix)?;
+        let in_round = tm.in_round_from_height_elapsed(elapsed);
+        let round_start = observed_time_unix
+            .checked_sub(in_round)
+            .ok_or_else(|| Self::validation_err("Proposer round start underflow"))?;
 
         Ok((round, elapsed, in_round, round_start))
     }
 
-    /// Local mint-time round derivation.
+    /// Local mint-time round derivation using the actual supplied timestamp.
+    ///
+    /// Do not clamp an early timestamp forward to the nominal start: doing
+    /// so would authorize a round that validation of that timestamp rejects.
+    /// A caller arriving before the height start must defer the proposal.
     pub fn round_for_height_now(
         tm: &TimeManager,
         height: u64,
         now_unix: u64,
     ) -> Result<(u64, u64, u64, u64), ErrorDetection> {
-        if height == 0 {
-            return Err(Self::validation_err(
-                "round_for_height_now called for height=0",
-            ));
-        }
-
-        let height_start = Self::height_start_unix(tm, height);
-        let drift = tm.slot_gate_drift_secs();
-
-        if now_unix.saturating_add(drift) < height_start {
-            return Err(Self::validation_err(format!(
-                "too early to propose height {} (now={} height_start={} drift={}s)",
-                height, now_unix, height_start, drift
-            )));
-        }
-
-        Self::round_for_height_from_timestamp(tm, height, now_unix.max(height_start))
+        Self::round_for_height_from_timestamp(tm, height, now_unix)
     }
 
     pub fn trace_for_timestamp(
@@ -551,18 +536,16 @@ impl LeaderSchedule {
         Ok(())
     }
 
-    /// Legacy round-local safety check retained for compatibility / diagnostics.
+    /// Reserve puzzle time, assembly/signing slack and leader grace before starting work.
     pub fn ensure_enough_time_in_round_for_local_puzzle(
         tm: &TimeManager,
         in_round_secs: u64,
     ) -> Result<(), ErrorDetection> {
         let tau_secs = tm.failover_window_secs().max(1);
-        let puzzle_secs = tm.puzzle_interval_secs().max(1);
-
-        let need = puzzle_secs.saturating_add(1);
+        let need = tm.cfg().local_start_reserve_secs()?;
         let remaining = tau_secs.saturating_sub(in_round_secs);
 
-        if remaining < need {
+        if tm.local_round_puzzle_budget_secs(in_round_secs)?.is_none() {
             return Err(Self::validation_err(format!(
                 "too late in round to start puzzle safely (in_round={}s remaining={}s need>={}s)",
                 in_round_secs, remaining, need
@@ -654,7 +637,8 @@ impl LeaderSchedule {
             )));
         }
 
-        Self::ensure_within_slot_proposal_window(tm, trace.elapsed_secs)?;
+        let slot = tm.current_slot_checked(now_unix)?;
+        Self::ensure_within_slot_proposal_window(tm, tm.secs_into_slot_checked(slot, now_unix)?)?;
         self.ensure_local_runtime_mint_eligibility(committee_eligibility)?;
 
         Ok(trace)

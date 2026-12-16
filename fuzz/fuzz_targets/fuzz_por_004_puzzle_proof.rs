@@ -30,16 +30,7 @@ mod utility {
     }
 
     pub mod alpha_001_global_configuration {
-        pub struct GlobalConfiguration;
-
-        impl GlobalConfiguration {
-            pub const BLOCK_CREATION_INTERVAL_SECS: u64 = 30;
-            pub const PUZZLE_CREATION_INTERVAL_SECS: u64 = 1;
-
-            pub const MAX_ITEM_BYTES: usize = 4 * 1024 * 1024;
-            pub const MAX_BATCH_ITEMS: usize = 50_000;
-            pub const MAX_TOTAL_BATCH_BYTES: usize = 64 * 1024 * 1024;
-        }
+        include!("../../src/utility/alpha_001_global_configuration.rs");
     }
 
     pub mod hash_system_remzarhash {
@@ -59,6 +50,7 @@ mod utility {
     }
 
     pub mod helper {
+        pub const UNIT_DIVISOR: u64 = 100_000_000;
         use crate::utility::alpha_002_error_detection_system::ErrorDetection;
 
         pub const REMZAR_WALLET_LEN: usize = 129;
@@ -227,24 +219,18 @@ fuzz_target!(|data: &[u8]| {
    Config / engine helpers
    ───────────────────────────────────────────────────────────── */
 
-fn zero_delay_cfg(kind: PorPuzzleKind) -> PorConsensusConfig {
-    PorConsensusConfig {
-        target_block_time: Duration::from_millis(0),
-        puzzle_kind: kind,
-        max_local_puzzle_ms: 1,
-    }
+fn verification_cfg(kind: PorPuzzleKind) -> PorConsensusConfig {
+    let mut cfg = PorConsensusConfig::from_globals();
+    cfg.puzzle_kind = kind;
+    cfg
 }
 
 fn derive_only_cfg(kind: PorPuzzleKind) -> PorConsensusConfig {
-    PorConsensusConfig {
-        target_block_time: Duration::from_secs(1),
-        puzzle_kind: kind,
-        max_local_puzzle_ms: 1_000,
-    }
+    verification_cfg(kind)
 }
 
-fn engine_zero_delay(kind: PorPuzzleKind) -> PorPuzzleEngine {
-    PorPuzzleEngine::new(zero_delay_cfg(kind))
+fn engine_verification(kind: PorPuzzleKind) -> PorPuzzleEngine {
+    PorPuzzleEngine::new(verification_cfg(kind))
 }
 
 fn engine_derive_only(kind: PorPuzzleKind) -> PorPuzzleEngine {
@@ -297,7 +283,7 @@ fn fuzz_postcard_decode_untrusted(data: &[u8]) {
 fn fuzz_valid_fibonacci_proof_roundtrip(data: &[u8]) {
     let mut r = FuzzBytes::new(data);
 
-    let engine = engine_zero_delay(PorPuzzleKind::FibonacciDelayDev);
+    let engine = engine_verification(PorPuzzleKind::FibonacciDelayDev);
 
     let height = r.next_u64() % 10_000_001;
     let validator = make_valid_wallet(&mut r);
@@ -305,7 +291,7 @@ fn fuzz_valid_fibonacci_proof_roundtrip(data: &[u8]) {
 
     let header = engine.derive_puzzle(height, &validator, prev);
 
-    let solution = match engine.solve_locally_checked(&header) {
+    let solution = match fixture_solution(&engine, &header) {
         Ok(s) => s,
         Err(_) => return,
     };
@@ -340,7 +326,7 @@ fn fuzz_valid_fibonacci_proof_roundtrip(data: &[u8]) {
 fn fuzz_verify_and_record_valid(data: &[u8]) {
     let mut r = FuzzBytes::new(data);
 
-    let engine = engine_zero_delay(PorPuzzleKind::FibonacciDelayDev);
+    let engine = engine_verification(PorPuzzleKind::FibonacciDelayDev);
 
     let height = r.next_u64() % 10_000_001;
     let validator = make_valid_wallet(&mut r);
@@ -348,7 +334,7 @@ fn fuzz_verify_and_record_valid(data: &[u8]) {
 
     let header = engine.derive_puzzle(height, &validator, prev);
 
-    let solution = match engine.solve_locally_checked(&header) {
+    let solution = match fixture_solution(&engine, &header) {
         Ok(s) => s,
         Err(_) => return,
     };
@@ -383,7 +369,7 @@ fn fuzz_verify_and_record_valid(data: &[u8]) {
 fn fuzz_tampered_proof_behavior(data: &[u8]) {
     let mut r = FuzzBytes::new(data);
 
-    let engine = engine_zero_delay(PorPuzzleKind::FibonacciDelayDev);
+    let engine = engine_verification(PorPuzzleKind::FibonacciDelayDev);
 
     let height = r.next_u64() % 10_000_000;
     let validator = make_valid_wallet(&mut r);
@@ -391,7 +377,7 @@ fn fuzz_tampered_proof_behavior(data: &[u8]) {
 
     let header = engine.derive_puzzle(height, &validator, prev);
 
-    let solution = match engine.solve_locally_checked(&header) {
+    let solution = match fixture_solution(&engine, &header) {
         Ok(s) => s,
         Err(_) => return,
     };
@@ -457,7 +443,7 @@ fn fuzz_tampered_proof_behavior(data: &[u8]) {
 fn fuzz_noncanonical_validator_rejection(data: &[u8]) {
     let mut r = FuzzBytes::new(data);
 
-    let engine = engine_zero_delay(PorPuzzleKind::FibonacciDelayDev);
+    let engine = engine_verification(PorPuzzleKind::FibonacciDelayDev);
 
     let height = r.next_u64() % 10_000_001;
     let valid = make_valid_wallet(&mut r);
@@ -465,7 +451,7 @@ fn fuzz_noncanonical_validator_rejection(data: &[u8]) {
 
     let header = engine.derive_puzzle(height, &valid, prev);
 
-    let solution = match engine.solve_locally_checked(&header) {
+    let solution = match fixture_solution(&engine, &header) {
         Ok(s) => s,
         Err(_) => return,
     };
@@ -497,7 +483,7 @@ fn fuzz_noncanonical_validator_rejection(data: &[u8]) {
 fn fuzz_pool_recording_idempotence(data: &[u8]) {
     let mut r = FuzzBytes::new(data);
 
-    let engine = engine_zero_delay(PorPuzzleKind::FibonacciDelayDev);
+    let engine = engine_verification(PorPuzzleKind::FibonacciDelayDev);
     let mut pool = PorPuzzlePool::new();
 
     let height = r.next_u64() % 10_000_001;
@@ -510,7 +496,7 @@ fn fuzz_pool_recording_idempotence(data: &[u8]) {
 
         let header = engine.derive_puzzle(height, &validator, prev);
 
-        let solution = match engine.solve_locally_checked(&header) {
+        let solution = match fixture_solution(&engine, &header) {
             Ok(s) => s,
             Err(_) => continue,
         };
@@ -854,4 +840,20 @@ impl<'a> FuzzBytes<'a> {
 
         &self.data[start..start + len]
     }
+}
+// Verification fixtures use an independent Fibonacci oracle. They do not claim
+// to exercise elapsed-time solving. The actual solver is called only with an
+// expired deadline, preserving its early-rejection coverage without sleeps.
+fn fixture_solution(
+    engine: &PorPuzzleEngine,
+    header: &crate::por_002_puzzle_engine::PorPuzzleHeader,
+) -> Result<crate::por_002_puzzle_engine::PorPuzzleSolution, utility::alpha_002_error_detection_system::ErrorDetection> {
+    assert!(header.param <= 44);
+    assert!(engine.solve_locally_before_deadline(header, std::time::Instant::now()).is_err());
+    let solution = crate::por_002_puzzle_engine::PorPuzzleSolution {
+        header: header.clone(), output: fib_expected(header.param), solved_in_ms: 0,
+    };
+    engine.verify_checked(&solution, header.height, &header.validator, header.prev_block_hash)
+        .expect("canonical Fibonacci witness must verify with production config");
+    Ok(solution)
 }

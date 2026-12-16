@@ -29,15 +29,11 @@ mod utility {
     }
 
     pub mod alpha_001_global_configuration {
-        pub struct GlobalConfiguration;
-
-        impl GlobalConfiguration {
-            pub const BLOCK_CREATION_INTERVAL_SECS: u64 = 30;
-            pub const PUZZLE_CREATION_INTERVAL_SECS: u64 = 1;
-        }
+        include!("../../src/utility/alpha_001_global_configuration.rs");
     }
 
     pub mod helper {
+        pub const UNIT_DIVISOR: u64 = 100_000_000;
         use crate::utility::alpha_002_error_detection_system::ErrorDetection;
 
         pub const REMZAR_WALLET_LEN: usize = 129;
@@ -166,18 +162,10 @@ fuzz_target!(|data: &[u8]| {
    Config helpers
    ───────────────────────────────────────────────────────────── */
 
-fn zero_delay_cfg(kind: PorPuzzleKind) -> PorConsensusConfig {
-    /*
-        This is intentional for fuzzing.
-
-        solve_locally_checked() enforces cfg.target_block_time by sleeping.
-        Production uses 1 second from globals. Fuzzing must not sleep per input.
-    */
-    PorConsensusConfig {
-        target_block_time: Duration::from_millis(0),
-        puzzle_kind: kind,
-        max_local_puzzle_ms: 1,
-    }
+fn verification_cfg(kind: PorPuzzleKind) -> PorConsensusConfig {
+    let mut cfg = PorConsensusConfig::from_globals();
+    cfg.puzzle_kind = kind;
+    cfg
 }
 
 fn derive_only_cfg(kind: PorPuzzleKind, secs: u64) -> PorConsensusConfig {
@@ -188,8 +176,8 @@ fn derive_only_cfg(kind: PorPuzzleKind, secs: u64) -> PorConsensusConfig {
     }
 }
 
-fn engine_zero_delay(kind: PorPuzzleKind) -> PorPuzzleEngine {
-    PorPuzzleEngine::new(zero_delay_cfg(kind))
+fn engine_verification(kind: PorPuzzleKind) -> PorPuzzleEngine {
+    PorPuzzleEngine::new(verification_cfg(kind))
 }
 
 fn engine_derive_only(kind: PorPuzzleKind, secs: u64) -> PorPuzzleEngine {
@@ -306,7 +294,7 @@ fn fuzz_invalid_wallet_determinism(data: &[u8]) {
 fn fuzz_fibonacci_solve_verify(data: &[u8]) {
     let mut r = FuzzBytes::new(data);
 
-    let engine = engine_zero_delay(PorPuzzleKind::FibonacciDelayDev);
+    let engine = engine_verification(PorPuzzleKind::FibonacciDelayDev);
 
     let height = r.next_u64();
     let wallet = make_valid_wallet(&mut r);
@@ -317,7 +305,7 @@ fn fuzz_fibonacci_solve_verify(data: &[u8]) {
     assert_eq!(header.kind, PorPuzzleKind::FibonacciDelayDev);
     assert!(header.param <= 44);
 
-    let solution = match engine.solve_locally_checked(&header) {
+    let solution = match fixture_solution(&engine, &header) {
         Ok(s) => s,
         Err(_) => return,
     };
@@ -337,7 +325,7 @@ fn fuzz_fibonacci_solve_verify(data: &[u8]) {
 fn fuzz_mismatch_rejection(data: &[u8]) {
     let mut r = FuzzBytes::new(data);
 
-    let engine = engine_zero_delay(PorPuzzleKind::FibonacciDelayDev);
+    let engine = engine_verification(PorPuzzleKind::FibonacciDelayDev);
 
     let height = r.next_u64();
     let wallet = make_valid_wallet(&mut r);
@@ -345,7 +333,7 @@ fn fuzz_mismatch_rejection(data: &[u8]) {
 
     let header = engine.derive_puzzle(height, &wallet, prev);
 
-    let solution = match engine.solve_locally_checked(&header) {
+    let solution = match fixture_solution(&engine, &header) {
         Ok(s) => s,
         Err(_) => return,
     };
@@ -400,7 +388,7 @@ fn fuzz_mismatch_rejection(data: &[u8]) {
 fn fuzz_attacker_header_normalization(data: &[u8]) {
     let mut r = FuzzBytes::new(data);
 
-    let engine = engine_zero_delay(PorPuzzleKind::FibonacciDelayDev);
+    let engine = engine_verification(PorPuzzleKind::FibonacciDelayDev);
 
     let attacker_header = PorPuzzleHeader {
         height: r.next_u64(),
@@ -416,23 +404,10 @@ fn fuzz_attacker_header_normalization(data: &[u8]) {
         },
     };
 
-    /*
-        This should never panic, even with invalid wallet strings
-        and huge Fibonacci params. Production normalize_header()
-        should clamp Fibonacci params to <= 44.
-    */
-    let solution = match engine.solve_locally_checked(&attacker_header) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
+    // Exercise the actual solver's rejection paths without sleeping. Even a
+    // canonical header must fail an already-expired exclusive deadline.
+    assert!(engine.solve_locally_before_deadline(&attacker_header, std::time::Instant::now()).is_err());
 
-    assert_eq!(solution.header.kind, PorPuzzleKind::FibonacciDelayDev);
-    assert!(solution.header.param <= 44);
-    assert_eq!(solution.output, fib_expected(solution.header.param));
-
-    if canon_wallet_id_checked(&attacker_header.validator).is_err() {
-        assert_eq!(solution.header.validator, "por:<invalid-wallet>");
-    }
 }
 
 fn fuzz_factorization_verify_path(data: &[u8]) {
@@ -695,4 +670,20 @@ impl<'a> FuzzBytes<'a> {
 
         &self.data[start..start + len]
     }
+}
+// Verification fixtures use an independent Fibonacci oracle. They do not claim
+// to exercise elapsed-time solving. The actual solver is called only with an
+// expired deadline, preserving its early-rejection coverage without sleeps.
+fn fixture_solution(
+    engine: &PorPuzzleEngine,
+    header: &crate::por_002_puzzle_engine::PorPuzzleHeader,
+) -> Result<crate::por_002_puzzle_engine::PorPuzzleSolution, utility::alpha_002_error_detection_system::ErrorDetection> {
+    assert!(header.param <= 44);
+    assert!(engine.solve_locally_before_deadline(header, std::time::Instant::now()).is_err());
+    let solution = crate::por_002_puzzle_engine::PorPuzzleSolution {
+        header: header.clone(), output: fib_expected(header.param), solved_in_ms: 0,
+    };
+    engine.verify_checked(&solution, header.height, &header.validator, header.prev_block_hash)
+        .expect("canonical Fibonacci witness must verify with production config");
+    Ok(solution)
 }

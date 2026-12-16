@@ -1,3 +1,4 @@
+use fips204::{ml_dsa_65, traits::SerDes};
 use remzar::blockchain::transaction_001_tx::Transaction;
 use remzar::blockchain::transaction_004_tx_kind::TxKind;
 use remzar::network::p2p_010_netcmd::NetCmd;
@@ -11,6 +12,7 @@ use remzar::tokens::game_slot_machine::{
 use remzar::utility::alpha_001_global_configuration::GlobalConfiguration;
 use remzar::utility::alpha_002_error_detection_system::ErrorDetection;
 use remzar::utility::hash_system_remzarhash::RemzarHash;
+use remzar::utility::helper::derive_wallet_id_from_pubkey_bytes;
 use remzar::utility::helper::{UNIT_DIVISOR, canon_wallet_id_checked};
 use remzar::utility::logging_data::JsonLogger;
 
@@ -25,14 +27,20 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 struct TestEnv {
     _root: PathBuf,
     opts: NodeOpts,
+    manager: RockDBManager,
     db: Arc<DB>,
     logger: JsonLogger,
 }
 
-struct MinimalDbEnv {
-    _root: PathBuf,
-    db: DB,
-    logger: JsonLogger,
+fn signing_wallet() -> Result<(String, ml_dsa_65::PrivateKey), ErrorDetection> {
+    let (public_key, signing_key) =
+        ml_dsa_65::try_keygen().map_err(|e| ErrorDetection::CryptographicError {
+            message: e.to_string(),
+        })?;
+    Ok((
+        derive_wallet_id_from_pubkey_bytes(&public_key.into_bytes()),
+        signing_key,
+    ))
 }
 
 fn boxed(message: String) -> Box<dyn Error> {
@@ -56,6 +64,14 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn new_test_env(name: &str) -> TestResult<TestEnv> {
+    make_test_env(name, None)
+}
+
+fn new_minimal_db_env(name: &str, cf_names: &[&str]) -> TestResult<TestEnv> {
+    make_test_env(name, Some(cf_names))
+}
+
+fn make_test_env(name: &str, initial_cfs: Option<&[&str]>) -> TestResult<TestEnv> {
     let root = temp_root(name);
     std::fs::create_dir_all(&root)?;
 
@@ -68,6 +84,26 @@ fn new_test_env(name: &str) -> TestResult<TestEnv> {
 
     let logger = JsonLogger::new(&directory).map_err(boxed)?;
 
+    if let Some(names) = initial_cfs {
+        directory.create_blockchain_directory().map_err(boxed)?;
+        let mut options = Options::default();
+        options.create_if_missing(true);
+        options.create_missing_column_families(true);
+        let descriptors = names
+            .iter()
+            .map(|name| ColumnFamilyDescriptor::new(*name, Options::default()));
+        let seed_db = DB::open_cf_descriptors(&options, &directory.blockchain_path, descriptors)?;
+        for required in [
+            GlobalConfiguration::TRANSACTION_COLUMN_NAME,
+            GlobalConfiguration::TX_TO_HASH_COLUMN_NAME,
+        ] {
+            assert_eq!(
+                seed_db.cf_handle(required).is_some(),
+                names.contains(&required)
+            );
+        }
+    }
+
     let blockchain_path = directory.blockchain_path.to_string_lossy().to_string();
     let manager = RockDBManager::new_blockchain(&opts, &blockchain_path)?;
     let db = manager.open_db_blockchain()?;
@@ -75,34 +111,7 @@ fn new_test_env(name: &str) -> TestResult<TestEnv> {
     Ok(TestEnv {
         _root: root,
         opts,
-        db,
-        logger,
-    })
-}
-
-fn new_minimal_db_env(name: &str, cf_names: &[&str]) -> TestResult<MinimalDbEnv> {
-    let root = temp_root(name);
-    std::fs::create_dir_all(&root)?;
-
-    let directory = DirectoryDB::from_base_dir(&root).map_err(boxed)?;
-    directory.create_log_directory().map_err(boxed)?;
-    let logger = JsonLogger::new(&directory).map_err(boxed)?;
-
-    let db_path = root.join("minimal_db");
-
-    let mut db_opts = Options::default();
-    db_opts.create_if_missing(true);
-    db_opts.create_missing_column_families(true);
-
-    let mut descriptors = vec![ColumnFamilyDescriptor::new("default", Options::default())];
-    for name in cf_names {
-        descriptors.push(ColumnFamilyDescriptor::new(*name, Options::default()));
-    }
-
-    let db = DB::open_cf_descriptors(&db_opts, &db_path, descriptors)?;
-
-    Ok(MinimalDbEnv {
-        _root: root,
+        manager,
         db,
         logger,
     })
@@ -115,7 +124,12 @@ fn cf_values(db: &DB, cf_name: &str) -> TestResult<Vec<Vec<u8>>> {
 
     let mut values = Vec::new();
     for item in db.iterator_cf(cf, IteratorMode::Start) {
-        let (_, value) = item?;
+        let (key, value) = item?;
+        if cf_name == GlobalConfiguration::TRANSACTION_COLUMN_NAME
+            && key.as_ref() == b"__mempool_bytes_used_v1"
+        {
+            continue;
+        }
         values.push(value.to_vec());
     }
 
@@ -130,6 +144,11 @@ fn cf_keys(db: &DB, cf_name: &str) -> TestResult<Vec<Vec<u8>>> {
     let mut keys = Vec::new();
     for item in db.iterator_cf(cf, IteratorMode::Start) {
         let (key, _) = item?;
+        if cf_name == GlobalConfiguration::TRANSACTION_COLUMN_NAME
+            && key.as_ref() == b"__mempool_bytes_used_v1"
+        {
+            continue;
+        }
         keys.push(key.to_vec());
     }
 
@@ -314,9 +333,9 @@ fn test_17_remzar_hash_changes_when_bytes_change() {
 
 #[test]
 fn test_18_txkind_transfer_tag_is_transfer() -> TestResult {
-    let sender = canonical_wallet(18);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(19);
-    let tx = Transaction::new(sender, receiver, SLOT_ENTRY_FEE_MICRO)?;
+    let tx = Transaction::new(sender, receiver, SLOT_ENTRY_FEE_MICRO, 0, &signing_key)?;
     let kind = TxKind::Transfer(tx);
 
     assert_eq!(kind.tag(), "transfer");
@@ -325,9 +344,9 @@ fn test_18_txkind_transfer_tag_is_transfer() -> TestResult {
 
 #[test]
 fn test_19_txkind_transfer_validate_accepts_valid_transfer() -> TestResult {
-    let sender = canonical_wallet(20);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(21);
-    let tx = Transaction::new(sender, receiver, SLOT_ENTRY_FEE_MICRO)?;
+    let tx = Transaction::new(sender, receiver, SLOT_ENTRY_FEE_MICRO, 0, &signing_key)?;
     let kind = TxKind::Transfer(tx);
 
     kind.validate()?;
@@ -336,9 +355,15 @@ fn test_19_txkind_transfer_validate_accepts_valid_transfer() -> TestResult {
 
 #[test]
 fn test_20_txkind_transfer_touched_addresses_contains_sender_and_receiver() -> TestResult {
-    let sender = canonical_wallet(22);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(23);
-    let tx = Transaction::new(sender.clone(), receiver.clone(), SLOT_ENTRY_FEE_MICRO)?;
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
+        SLOT_ENTRY_FEE_MICRO,
+        0,
+        &signing_key,
+    )?;
     let kind = TxKind::Transfer(tx);
 
     let touched: BTreeSet<String> = kind.touched_addresses().into_iter().collect();
@@ -351,9 +376,15 @@ fn test_20_txkind_transfer_touched_addresses_contains_sender_and_receiver() -> T
 
 #[test]
 fn test_21_txkind_transfer_normalized_sender_and_receiver_are_present() -> TestResult {
-    let sender = canonical_wallet(24);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(25);
-    let tx = Transaction::new(sender.clone(), receiver.clone(), SLOT_ENTRY_FEE_MICRO)?;
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
+        SLOT_ENTRY_FEE_MICRO,
+        0,
+        &signing_key,
+    )?;
     let kind = TxKind::Transfer(tx);
 
     assert_eq!(kind.normalized_sender().as_deref(), Some(sender.as_str()));
@@ -367,16 +398,17 @@ fn test_21_txkind_transfer_normalized_sender_and_receiver_are_present() -> TestR
 #[test]
 fn test_22_enqueue_valid_transfer_writes_one_transaction_record() -> TestResult {
     let env = new_test_env("test_22")?;
-    let sender = canonical_wallet(26);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(27);
 
-    enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &receiver,
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
+        0,
+        &signing_key,
     )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
     assert_eq!(
         cf_count(
@@ -391,16 +423,17 @@ fn test_22_enqueue_valid_transfer_writes_one_transaction_record() -> TestResult 
 #[test]
 fn test_23_enqueue_valid_transfer_writes_one_hash_record() -> TestResult {
     let env = new_test_env("test_23")?;
-    let sender = canonical_wallet(28);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(29);
 
-    enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &receiver,
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
+        0,
+        &signing_key,
     )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
     assert_eq!(
         cf_count(env.db.as_ref(), GlobalConfiguration::TX_TO_HASH_COLUMN_NAME)?,
@@ -412,16 +445,17 @@ fn test_23_enqueue_valid_transfer_writes_one_hash_record() -> TestResult {
 #[test]
 fn test_24_enqueue_valid_transfer_decodes_as_txkind_transfer() -> TestResult {
     let env = new_test_env("test_24")?;
-    let sender = canonical_wallet(30);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(31);
 
-    enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &receiver,
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
+        0,
+        &signing_key,
     )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
     let tx = single_stored_transfer(&env)?;
 
@@ -432,16 +466,17 @@ fn test_24_enqueue_valid_transfer_decodes_as_txkind_transfer() -> TestResult {
 #[test]
 fn test_25_enqueue_valid_transfer_preserves_sender_and_receiver() -> TestResult {
     let env = new_test_env("test_25")?;
-    let sender = canonical_wallet(32);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(33);
 
-    enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &receiver,
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
+        0,
+        &signing_key,
     )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
     let tx = single_stored_transfer(&env)?;
     let stored_sender = std::str::from_utf8(&tx.sender)?;
@@ -455,16 +490,17 @@ fn test_25_enqueue_valid_transfer_preserves_sender_and_receiver() -> TestResult 
 #[test]
 fn test_26_enqueue_hash_index_key_matches_remzar_hash_of_stored_txkind() -> TestResult {
     let env = new_test_env("test_26")?;
-    let sender = canonical_wallet(34);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(35);
 
-    enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &receiver,
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
+        0,
+        &signing_key,
     )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
     let tx_values = cf_values(
         env.db.as_ref(),
@@ -495,23 +531,25 @@ fn test_26_enqueue_hash_index_key_matches_remzar_hash_of_stored_txkind() -> Test
 #[test]
 fn test_27_enqueue_two_different_amounts_writes_two_hash_records() -> TestResult {
     let env = new_test_env("test_27")?;
-    let sender = canonical_wallet(36);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(37);
 
-    enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &receiver,
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
+        0,
+        &signing_key,
     )?;
-    enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &receiver,
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO.saturating_add(1),
-        &env.logger,
+        1,
+        &signing_key,
     )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
     assert_eq!(
         cf_count(env.db.as_ref(), GlobalConfiguration::TX_TO_HASH_COLUMN_NAME)?,
@@ -523,24 +561,26 @@ fn test_27_enqueue_two_different_amounts_writes_two_hash_records() -> TestResult
 #[test]
 fn test_28_enqueue_two_different_receivers_writes_two_hash_records() -> TestResult {
     let env = new_test_env("test_28")?;
-    let sender = canonical_wallet(38);
+    let (sender, signing_key) = signing_wallet()?;
     let first_receiver = canonical_wallet(39);
     let second_receiver = canonical_wallet(40);
 
-    enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &first_receiver,
+    let tx = Transaction::new(
+        sender.clone(),
+        first_receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
+        0,
+        &signing_key,
     )?;
-    enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &second_receiver,
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
+    let tx = Transaction::new(
+        sender.clone(),
+        second_receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
+        1,
+        &signing_key,
     )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
     assert_eq!(
         cf_count(env.db.as_ref(), GlobalConfiguration::TX_TO_HASH_COLUMN_NAME)?,
@@ -552,12 +592,14 @@ fn test_28_enqueue_two_different_receivers_writes_two_hash_records() -> TestResu
 #[test]
 fn test_29_enqueue_zero_amount_is_rejected_and_writes_nothing() -> TestResult {
     let env = new_test_env("test_29")?;
-    let sender = canonical_wallet(41);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(42);
 
-    let result = enqueue_transfer_to_mempool(env.db.as_ref(), &sender, &receiver, 0, &env.logger);
+    let mut tx = Transaction::new(sender, receiver, SLOT_ENTRY_FEE_MICRO, 0, &signing_key)?;
+    tx.amount = 0;
+    let result = enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger);
 
-    assert_err_contains(result, "Amount must be > 0");
+    assert_err_contains(result, "Transaction amount must be greater than zero");
     assert_eq!(
         cf_count(
             env.db.as_ref(),
@@ -575,17 +617,19 @@ fn test_29_enqueue_zero_amount_is_rejected_and_writes_nothing() -> TestResult {
 #[test]
 fn test_30_enqueue_self_transfer_is_rejected_and_writes_nothing() -> TestResult {
     let env = new_test_env("test_30")?;
-    let sender = canonical_wallet(43);
+    let (sender, signing_key) = signing_wallet()?;
 
-    let result = enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &sender,
+    let mut tx = Transaction::new(
+        sender,
+        canonical_wallet(1),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
-    );
+        0,
+        &signing_key,
+    )?;
+    tx.receiver = tx.sender;
+    let result = enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger);
 
-    assert_err_contains(result, "Refusing self-transfer");
+    assert_err_contains(result, "Sender and receiver cannot be the same");
     assert_eq!(
         cf_count(
             env.db.as_ref(),
@@ -602,17 +646,20 @@ fn test_30_enqueue_self_transfer_is_rejected_and_writes_nothing() -> TestResult 
 
 #[test]
 fn test_31_enqueue_invalid_sender_prefix_is_rejected() -> TestResult {
+    let (valid_sender, signing_key) = signing_wallet()?;
     let env = new_test_env("test_31")?;
     let sender = format!("p{}", hex::encode([44u8; 64]));
     let receiver = canonical_wallet(45);
 
-    let result = enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &receiver,
+    let mut tx = Transaction::new(
+        valid_sender,
+        receiver,
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
-    );
+        0,
+        &signing_key,
+    )?;
+    tx.sender.copy_from_slice(sender.as_bytes());
+    let result = enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger);
 
     assert!(result.is_err());
     assert_eq!(
@@ -628,16 +675,18 @@ fn test_31_enqueue_invalid_sender_prefix_is_rejected() -> TestResult {
 #[test]
 fn test_32_enqueue_invalid_receiver_prefix_is_rejected() -> TestResult {
     let env = new_test_env("test_32")?;
-    let sender = canonical_wallet(46);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = format!("p{}", hex::encode([47u8; 64]));
 
-    let result = enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &receiver,
+    let mut tx = Transaction::new(
+        sender,
+        canonical_wallet(1),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
-    );
+        0,
+        &signing_key,
+    )?;
+    tx.receiver.copy_from_slice(receiver.as_bytes());
+    let result = enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger);
 
     assert!(result.is_err());
     assert_eq!(
@@ -652,17 +701,19 @@ fn test_32_enqueue_invalid_receiver_prefix_is_rejected() -> TestResult {
 
 #[test]
 fn test_33_enqueue_short_sender_is_rejected() -> TestResult {
+    let (_, signing_key) = signing_wallet()?;
     let env = new_test_env("test_33")?;
     let sender = "r1234".to_string();
     let receiver = canonical_wallet(48);
 
-    let result = enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &receiver,
+    let result = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
-    );
+        0,
+        &signing_key,
+    )
+    .and_then(|tx| enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger));
 
     assert!(result.is_err());
     Ok(())
@@ -671,85 +722,112 @@ fn test_33_enqueue_short_sender_is_rejected() -> TestResult {
 #[test]
 fn test_34_enqueue_receiver_with_non_hex_body_is_rejected() -> TestResult {
     let env = new_test_env("test_34")?;
-    let sender = canonical_wallet(49);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = format!("r{}", "g".repeat(128));
 
-    let result = enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &receiver,
+    let mut tx = Transaction::new(
+        sender,
+        canonical_wallet(1),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
-    );
+        0,
+        &signing_key,
+    )?;
+    tx.receiver.copy_from_slice(receiver.as_bytes());
+    let result = enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger);
 
     assert!(result.is_err());
     Ok(())
 }
 
 #[test]
-fn test_35_enqueue_u64_max_amount_is_stored_as_payload_amount() -> TestResult {
+fn test_35_enqueue_max_consensus_amount_is_stored_as_payload_amount() -> TestResult {
     let env = new_test_env("test_35")?;
-    let sender = canonical_wallet(50);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(51);
 
-    enqueue_transfer_to_mempool(env.db.as_ref(), &sender, &receiver, u64::MAX, &env.logger)?;
+    assert!(Transaction::new(sender.clone(), receiver.clone(), u64::MAX, 0, &signing_key).is_err());
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
+        GlobalConfiguration::MAX_TX_AMOUNT,
+        0,
+        &signing_key,
+    )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
     let tx = single_stored_transfer(&env)?;
 
-    assert_eq!(tx.amount, u64::MAX);
+    assert_eq!(tx.amount, GlobalConfiguration::MAX_TX_AMOUNT);
     Ok(())
 }
 
 #[test]
-fn test_36_enqueue_missing_transaction_cf_returns_database_error() -> TestResult {
+fn test_36_manager_creates_missing_transaction_cf_before_enqueue() -> TestResult {
     let env = new_minimal_db_env("test_36", &[GlobalConfiguration::TX_TO_HASH_COLUMN_NAME])?;
-    let sender = canonical_wallet(52);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(53);
 
-    let result = enqueue_transfer_to_mempool(
-        &env.db,
-        &sender,
-        &receiver,
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
-    );
+        0,
+        &signing_key,
+    )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
-    assert!(matches!(result, Err(ErrorDetection::DatabaseError { .. })));
+    assert_eq!(
+        cf_count(&env.db, GlobalConfiguration::TRANSACTION_COLUMN_NAME)?,
+        1
+    );
+    assert_eq!(
+        cf_count(&env.db, GlobalConfiguration::TX_TO_HASH_COLUMN_NAME)?,
+        1
+    );
     Ok(())
 }
 
 #[test]
-fn test_37_enqueue_missing_tx_hash_cf_returns_database_error() -> TestResult {
+fn test_37_manager_creates_missing_tx_hash_cf_before_enqueue() -> TestResult {
     let env = new_minimal_db_env("test_37", &[GlobalConfiguration::TRANSACTION_COLUMN_NAME])?;
-    let sender = canonical_wallet(54);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(55);
 
-    let result = enqueue_transfer_to_mempool(
-        &env.db,
-        &sender,
-        &receiver,
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
-    );
+        0,
+        &signing_key,
+    )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
-    assert!(matches!(result, Err(ErrorDetection::DatabaseError { .. })));
+    assert_eq!(
+        cf_count(&env.db, GlobalConfiguration::TRANSACTION_COLUMN_NAME)?,
+        1
+    );
+    assert_eq!(
+        cf_count(&env.db, GlobalConfiguration::TX_TO_HASH_COLUMN_NAME)?,
+        1
+    );
     Ok(())
 }
 
 #[test]
 fn test_38_load_enqueue_one_hundred_unique_amounts() -> TestResult {
     let env = new_test_env("test_38")?;
-    let sender = canonical_wallet(56);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(57);
 
     for offset in 0u64..100u64 {
-        enqueue_transfer_to_mempool(
-            env.db.as_ref(),
-            &sender,
-            &receiver,
+        let tx = Transaction::new(
+            sender.clone(),
+            receiver.clone(),
             SLOT_ENTRY_FEE_MICRO.saturating_add(offset),
-            &env.logger,
+            offset,
+            &signing_key,
         )?;
+        enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
     }
 
     assert_eq!(
@@ -764,18 +842,18 @@ fn test_39_concurrent_enqueue_unique_transfers() -> TestResult {
     let env = new_test_env("test_39")?;
     let db = Arc::clone(&env.db);
     let logger = Arc::new(env.logger);
+    let manager = Arc::new(env.manager);
 
     let mut handles = Vec::new();
 
     for worker in 0u64..4u64 {
-        let db_clone = Arc::clone(&db);
+        let manager_clone = Arc::clone(&manager);
         let logger_clone = Arc::clone(&logger);
 
         let handle = std::thread::spawn(move || -> Result<(), ErrorDetection> {
-            let sender_byte = u8::try_from(60u64.saturating_add(worker)).unwrap_or_default();
             let receiver_byte = u8::try_from(70u64.saturating_add(worker)).unwrap_or_default();
 
-            let sender = canonical_wallet(sender_byte);
+            let (sender, signing_key) = signing_wallet()?;
             let receiver = canonical_wallet(receiver_byte);
 
             for offset in 0u64..25u64 {
@@ -783,13 +861,14 @@ fn test_39_concurrent_enqueue_unique_transfers() -> TestResult {
                     .saturating_add(worker.saturating_mul(1_000))
                     .saturating_add(offset);
 
-                enqueue_transfer_to_mempool(
-                    db_clone.as_ref(),
-                    &sender,
-                    &receiver,
+                let tx = Transaction::new(
+                    sender.clone(),
+                    receiver.clone(),
                     amount,
-                    logger_clone.as_ref(),
+                    offset,
+                    &signing_key,
                 )?;
+                enqueue_transfer_to_mempool(manager_clone.as_ref(), &tx, logger_clone.as_ref())?;
             }
 
             Ok(())
@@ -820,9 +899,9 @@ fn test_39_concurrent_enqueue_unique_transfers() -> TestResult {
 #[test]
 fn test_40_slot_machine_context_callbacks_are_callable_without_interactive_play() -> TestResult {
     let env = new_test_env("test_40")?;
-    let sender = canonical_wallet(80);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(81);
-    let tx = Transaction::new(sender, receiver, SLOT_ENTRY_FEE_MICRO)?;
+    let tx = Transaction::new(sender, receiver, SLOT_ENTRY_FEE_MICRO, 0, &signing_key)?;
 
     let mut sent_count = 0u64;
     let mut send_net_cmd = |cmd: NetCmd| -> Result<(), ErrorDetection> {
@@ -837,7 +916,7 @@ fn test_40_slot_machine_context_callbacks_are_callable_without_interactive_play(
     {
         let ctx = SlotMachineContext {
             opts: &env.opts,
-            db: env.db.as_ref(),
+            db_manager: &env.manager,
             json_logger: &env.logger,
             send_net_cmd: &mut send_net_cmd,
             get_balance_micro: &mut get_balance_micro,
@@ -942,9 +1021,9 @@ fn test_48_generated_wallet_vector_set_all_unique() {
 
 #[test]
 fn test_49_txkind_transfer_postcard_roundtrip_preserves_amount() -> TestResult {
-    let sender = canonical_wallet(82);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(83);
-    let tx = Transaction::new(sender, receiver, SLOT_ENTRY_FEE_MICRO)?;
+    let tx = Transaction::new(sender, receiver, SLOT_ENTRY_FEE_MICRO, 0, &signing_key)?;
     let kind = TxKind::Transfer(tx);
 
     let bytes = kind.serialize()?;
@@ -964,9 +1043,9 @@ fn test_49_txkind_transfer_postcard_roundtrip_preserves_amount() -> TestResult {
 
 #[test]
 fn test_50_txkind_transfer_serialized_hash_is_deterministic() -> TestResult {
-    let sender = canonical_wallet(84);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(85);
-    let tx = Transaction::new(sender, receiver, SLOT_ENTRY_FEE_MICRO)?;
+    let tx = Transaction::new(sender, receiver, SLOT_ENTRY_FEE_MICRO, 0, &signing_key)?;
     let kind = TxKind::Transfer(tx);
 
     let bytes = kind.serialize()?;
@@ -980,9 +1059,9 @@ fn test_50_txkind_transfer_serialized_hash_is_deterministic() -> TestResult {
 
 #[test]
 fn test_51_remzar_hash_hex_for_transfer_is_128_chars() -> TestResult {
-    let sender = canonical_wallet(86);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(87);
-    let tx = Transaction::new(sender, receiver, SLOT_ENTRY_FEE_MICRO)?;
+    let tx = Transaction::new(sender, receiver, SLOT_ENTRY_FEE_MICRO, 0, &signing_key)?;
     let kind = TxKind::Transfer(tx);
     let bytes = kind.serialize()?;
 
@@ -999,9 +1078,9 @@ fn test_51_remzar_hash_hex_for_transfer_is_128_chars() -> TestResult {
 
 #[test]
 fn test_52_truncated_hash_for_transfer_is_16_chars() -> TestResult {
-    let sender = canonical_wallet(88);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(89);
-    let tx = Transaction::new(sender, receiver, SLOT_ENTRY_FEE_MICRO)?;
+    let tx = Transaction::new(sender, receiver, SLOT_ENTRY_FEE_MICRO, 0, &signing_key)?;
     let kind = TxKind::Transfer(tx);
 
     let truncated = RemzarHash::compute_truncated_hash(&kind)?;
@@ -1017,9 +1096,9 @@ fn test_52_truncated_hash_for_transfer_is_16_chars() -> TestResult {
 
 #[test]
 fn test_53_verify_data_hash_accepts_matching_transfer_hash() -> TestResult {
-    let sender = canonical_wallet(90);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(91);
-    let tx = Transaction::new(sender, receiver, SLOT_ENTRY_FEE_MICRO)?;
+    let tx = Transaction::new(sender, receiver, SLOT_ENTRY_FEE_MICRO, 0, &signing_key)?;
     let kind = TxKind::Transfer(tx);
 
     let hash = RemzarHash::compute_data_hash(&kind)?;
@@ -1031,14 +1110,20 @@ fn test_53_verify_data_hash_accepts_matching_transfer_hash() -> TestResult {
 
 #[test]
 fn test_54_verify_data_hash_rejects_different_valid_hash() -> TestResult {
-    let sender = canonical_wallet(92);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(93);
-    let tx = Transaction::new(sender, receiver, SLOT_ENTRY_FEE_MICRO)?;
+    let tx = Transaction::new(sender, receiver, SLOT_ENTRY_FEE_MICRO, 0, &signing_key)?;
     let kind = TxKind::Transfer(tx);
 
-    let other_sender = canonical_wallet(94);
+    let (other_sender, other_signing_key) = signing_wallet()?;
     let other_receiver = canonical_wallet(95);
-    let other_tx = Transaction::new(other_sender, other_receiver, SLOT_ENTRY_FEE_MICRO)?;
+    let other_tx = Transaction::new(
+        other_sender,
+        other_receiver,
+        SLOT_ENTRY_FEE_MICRO,
+        0,
+        &other_signing_key,
+    )?;
     let other_kind = TxKind::Transfer(other_tx);
 
     let other_hash = RemzarHash::compute_data_hash(&other_kind)?;
@@ -1057,16 +1142,17 @@ fn test_55_enqueue_valid_transfer_into_minimal_db_with_required_cfs() -> TestRes
             GlobalConfiguration::TX_TO_HASH_COLUMN_NAME,
         ],
     )?;
-    let sender = canonical_wallet(96);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(97);
 
-    enqueue_transfer_to_mempool(
-        &env.db,
-        &sender,
-        &receiver,
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
+        0,
+        &signing_key,
     )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
     assert_eq!(
         cf_count(&env.db, GlobalConfiguration::TRANSACTION_COLUMN_NAME)?,
@@ -1088,16 +1174,17 @@ fn test_56_minimal_db_stored_value_decodes_as_transfer() -> TestResult {
             GlobalConfiguration::TX_TO_HASH_COLUMN_NAME,
         ],
     )?;
-    let sender = canonical_wallet(98);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(99);
 
-    enqueue_transfer_to_mempool(
-        &env.db,
-        &sender,
-        &receiver,
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
+        0,
+        &signing_key,
     )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
     let values = cf_values(&env.db, GlobalConfiguration::TRANSACTION_COLUMN_NAME)?;
     let value = values
@@ -1118,16 +1205,17 @@ fn test_57_minimal_db_hash_key_is_64_bytes() -> TestResult {
             GlobalConfiguration::TX_TO_HASH_COLUMN_NAME,
         ],
     )?;
-    let sender = canonical_wallet(100);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(101);
 
-    enqueue_transfer_to_mempool(
-        &env.db,
-        &sender,
-        &receiver,
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
+        0,
+        &signing_key,
     )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
     let keys = cf_keys(&env.db, GlobalConfiguration::TX_TO_HASH_COLUMN_NAME)?;
     let key = keys
@@ -1141,16 +1229,17 @@ fn test_57_minimal_db_hash_key_is_64_bytes() -> TestResult {
 #[test]
 fn test_58_transaction_column_key_uses_tx_prefix() -> TestResult {
     let env = new_test_env("test_58")?;
-    let sender = canonical_wallet(102);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(103);
 
-    enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &receiver,
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
+        0,
+        &signing_key,
     )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
     let keys = cf_keys(
         env.db.as_ref(),
@@ -1168,16 +1257,17 @@ fn test_58_transaction_column_key_uses_tx_prefix() -> TestResult {
 #[test]
 fn test_59_transaction_column_key_has_three_underscore_parts() -> TestResult {
     let env = new_test_env("test_59")?;
-    let sender = canonical_wallet(104);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(105);
 
-    enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &receiver,
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
+        0,
+        &signing_key,
     )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
     let keys = cf_keys(
         env.db.as_ref(),
@@ -1197,16 +1287,17 @@ fn test_59_transaction_column_key_has_three_underscore_parts() -> TestResult {
 #[test]
 fn test_60_hash_cf_value_equals_transaction_cf_value_for_single_enqueue() -> TestResult {
     let env = new_test_env("test_60")?;
-    let sender = canonical_wallet(106);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(107);
 
-    enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &receiver,
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
+        0,
+        &signing_key,
     )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
     let tx_values = cf_values(
         env.db.as_ref(),
@@ -1223,16 +1314,17 @@ fn test_60_hash_cf_value_equals_transaction_cf_value_for_single_enqueue() -> Tes
 #[test]
 fn test_61_hash_cf_key_matches_value_hash_for_single_enqueue() -> TestResult {
     let env = new_test_env("test_61")?;
-    let sender = canonical_wallet(108);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(109);
 
-    enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &receiver,
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
+        0,
+        &signing_key,
     )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
     let hash_keys = cf_keys(env.db.as_ref(), GlobalConfiguration::TX_TO_HASH_COLUMN_NAME)?;
     let hash_values = cf_values(env.db.as_ref(), GlobalConfiguration::TX_TO_HASH_COLUMN_NAME)?;
@@ -1254,16 +1346,17 @@ fn test_61_hash_cf_key_matches_value_hash_for_single_enqueue() -> TestResult {
 #[test]
 fn test_62_stored_transfer_validate_passes_after_enqueue() -> TestResult {
     let env = new_test_env("test_62")?;
-    let sender = canonical_wallet(110);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(111);
 
-    enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &receiver,
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
+        0,
+        &signing_key,
     )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
     let tx = single_stored_transfer(&env)?;
     tx.validate()?;
@@ -1276,15 +1369,16 @@ fn test_63_load_enqueue_fifty_unique_senders_same_receiver() -> TestResult {
     let env = new_test_env("test_63")?;
     let receiver = canonical_wallet(112);
 
-    for byte in 113u8..=162u8 {
-        let sender = canonical_wallet(byte);
-        enqueue_transfer_to_mempool(
-            env.db.as_ref(),
-            &sender,
-            &receiver,
+    for _ in 113u8..=162u8 {
+        let (sender, signing_key) = signing_wallet()?;
+        let tx = Transaction::new(
+            sender.clone(),
+            receiver.clone(),
             SLOT_ENTRY_FEE_MICRO,
-            &env.logger,
+            0,
+            &signing_key,
         )?;
+        enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
     }
 
     assert_eq!(
@@ -1297,17 +1391,18 @@ fn test_63_load_enqueue_fifty_unique_senders_same_receiver() -> TestResult {
 #[test]
 fn test_64_load_enqueue_fifty_unique_receivers_same_sender() -> TestResult {
     let env = new_test_env("test_64")?;
-    let sender = canonical_wallet(163);
+    let (sender, signing_key) = signing_wallet()?;
 
     for byte in 164u8..=213u8 {
         let receiver = canonical_wallet(byte);
-        enqueue_transfer_to_mempool(
-            env.db.as_ref(),
-            &sender,
-            &receiver,
+        let tx = Transaction::new(
+            sender.clone(),
+            receiver.clone(),
             SLOT_ENTRY_FEE_MICRO,
-            &env.logger,
+            u64::from(byte - 164),
+            &signing_key,
         )?;
+        enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
     }
 
     assert_eq!(
@@ -1326,17 +1421,18 @@ fn test_65_load_enqueue_twenty_five_unique_amounts_minimal_db() -> TestResult {
             GlobalConfiguration::TX_TO_HASH_COLUMN_NAME,
         ],
     )?;
-    let sender = canonical_wallet(214);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(215);
 
     for offset in 0u64..25u64 {
-        enqueue_transfer_to_mempool(
-            &env.db,
-            &sender,
-            &receiver,
+        let tx = Transaction::new(
+            sender.clone(),
+            receiver.clone(),
             SLOT_ENTRY_FEE_MICRO.saturating_add(offset),
-            &env.logger,
+            offset,
+            &signing_key,
         )?;
+        enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
     }
 
     assert_eq!(
@@ -1349,17 +1445,18 @@ fn test_65_load_enqueue_twenty_five_unique_amounts_minimal_db() -> TestResult {
 #[test]
 fn test_66_all_load_inserted_values_decode_as_transfer() -> TestResult {
     let env = new_test_env("test_66")?;
-    let sender = canonical_wallet(216);
+    let (sender, signing_key) = signing_wallet()?;
 
     for byte in 217u8..=226u8 {
         let receiver = canonical_wallet(byte);
-        enqueue_transfer_to_mempool(
-            env.db.as_ref(),
-            &sender,
-            &receiver,
+        let tx = Transaction::new(
+            sender.clone(),
+            receiver.clone(),
             SLOT_ENTRY_FEE_MICRO,
-            &env.logger,
+            u64::from(byte - 217),
+            &signing_key,
         )?;
+        enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
     }
 
     let values = cf_values(
@@ -1379,17 +1476,18 @@ fn test_66_all_load_inserted_values_decode_as_transfer() -> TestResult {
 #[test]
 fn test_67_all_load_inserted_transfers_validate() -> TestResult {
     let env = new_test_env("test_67")?;
-    let sender = canonical_wallet(227);
+    let (sender, signing_key) = signing_wallet()?;
 
     for byte in 228u8..=237u8 {
         let receiver = canonical_wallet(byte);
-        enqueue_transfer_to_mempool(
-            env.db.as_ref(),
-            &sender,
-            &receiver,
+        let tx = Transaction::new(
+            sender.clone(),
+            receiver.clone(),
             SLOT_ENTRY_FEE_MICRO.saturating_add(u64::from(byte)),
-            &env.logger,
+            u64::from(byte - 228),
+            &signing_key,
         )?;
+        enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
     }
 
     let values = cf_values(
@@ -1406,23 +1504,24 @@ fn test_67_all_load_inserted_transfers_validate() -> TestResult {
 }
 
 #[test]
-fn test_68_stored_transaction_id_is_64_hex_chars() -> TestResult {
+fn test_68_stored_transaction_id_is_128_hex_chars() -> TestResult {
     let env = new_test_env("test_68")?;
-    let sender = canonical_wallet(238);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(239);
 
-    enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &receiver,
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
+        0,
+        &signing_key,
     )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
     let tx = single_stored_transfer(&env)?;
     let id = tx.id()?;
 
-    assert_eq!(id.len(), 64);
+    assert_eq!(id.len(), 128);
     assert!(
         id.chars()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
@@ -1432,10 +1531,13 @@ fn test_68_stored_transaction_id_is_64_hex_chars() -> TestResult {
 
 #[test]
 fn test_69_transaction_amount_as_remzar_for_entry_fee_is_one() -> TestResult {
+    let (sender, signing_key) = signing_wallet()?;
     let tx = Transaction::new(
-        canonical_wallet(240),
+        sender.clone(),
         canonical_wallet(241),
         SLOT_ENTRY_FEE_MICRO,
+        0,
+        &signing_key,
     )?;
     let formatted = remzar::utility::helper::format_remzar_trim(tx.amount);
 
@@ -1445,16 +1547,18 @@ fn test_69_transaction_amount_as_remzar_for_entry_fee_is_one() -> TestResult {
 
 #[test]
 fn test_70_enqueue_empty_sender_is_rejected() -> TestResult {
+    let (_, signing_key) = signing_wallet()?;
     let env = new_test_env("test_70")?;
     let receiver = canonical_wallet(242);
 
-    let result = enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        "",
-        &receiver,
+    let result = Transaction::new(
+        String::new(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
-    );
+        0,
+        &signing_key,
+    )
+    .and_then(|tx| enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger));
 
     assert!(result.is_err());
     Ok(())
@@ -1463,15 +1567,16 @@ fn test_70_enqueue_empty_sender_is_rejected() -> TestResult {
 #[test]
 fn test_71_enqueue_empty_receiver_is_rejected() -> TestResult {
     let env = new_test_env("test_71")?;
-    let sender = canonical_wallet(243);
+    let (sender, signing_key) = signing_wallet()?;
 
-    let result = enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        "",
+    let result = Transaction::new(
+        sender.clone(),
+        String::new(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
-    );
+        0,
+        &signing_key,
+    )
+    .and_then(|tx| enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger));
 
     assert!(result.is_err());
     Ok(())
@@ -1479,17 +1584,19 @@ fn test_71_enqueue_empty_receiver_is_rejected() -> TestResult {
 
 #[test]
 fn test_72_enqueue_too_long_sender_is_rejected() -> TestResult {
+    let (_, signing_key) = signing_wallet()?;
     let env = new_test_env("test_72")?;
     let sender = format!("r{}00", hex::encode([244u8; 64]));
     let receiver = canonical_wallet(245);
 
-    let result = enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &receiver,
+    let result = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
-    );
+        0,
+        &signing_key,
+    )
+    .and_then(|tx| enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger));
 
     assert!(result.is_err());
     Ok(())
@@ -1498,16 +1605,17 @@ fn test_72_enqueue_too_long_sender_is_rejected() -> TestResult {
 #[test]
 fn test_73_enqueue_too_short_receiver_is_rejected() -> TestResult {
     let env = new_test_env("test_73")?;
-    let sender = canonical_wallet(246);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = format!("r{}", hex::encode([247u8; 63]));
 
-    let result = enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &receiver,
+    let result = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
-    );
+        0,
+        &signing_key,
+    )
+    .and_then(|tx| enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger));
 
     assert!(result.is_err());
     Ok(())
@@ -1516,36 +1624,46 @@ fn test_73_enqueue_too_short_receiver_is_rejected() -> TestResult {
 #[test]
 fn test_74_enqueue_receiver_with_non_hex_z_body_is_rejected() -> TestResult {
     let env = new_test_env("test_74")?;
-    let sender = canonical_wallet(248);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = format!("r{}", "z".repeat(128));
 
-    let result = enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &receiver,
+    let mut tx = Transaction::new(
+        sender,
+        canonical_wallet(1),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
-    );
+        0,
+        &signing_key,
+    )?;
+    tx.receiver.copy_from_slice(receiver.as_bytes());
+    let result = enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger);
 
     assert!(result.is_err());
     Ok(())
 }
 
 #[test]
-fn test_75_enqueue_db_with_only_default_cf_returns_database_error() -> TestResult {
+fn test_75_manager_initializes_default_only_db_before_enqueue() -> TestResult {
     let env = new_minimal_db_env("test_75", &[])?;
-    let sender = canonical_wallet(249);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(250);
 
-    let result = enqueue_transfer_to_mempool(
-        &env.db,
-        &sender,
-        &receiver,
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
-    );
+        0,
+        &signing_key,
+    )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
-    assert!(matches!(result, Err(ErrorDetection::DatabaseError { .. })));
+    assert_eq!(
+        cf_count(&env.db, GlobalConfiguration::TRANSACTION_COLUMN_NAME)?,
+        1
+    );
+    assert_eq!(
+        cf_count(&env.db, GlobalConfiguration::TX_TO_HASH_COLUMN_NAME)?,
+        1
+    );
     Ok(())
 }
 
@@ -1576,9 +1694,9 @@ fn test_77_json_logger_general_flush_succeeds() -> TestResult {
 #[test]
 fn test_78_slot_machine_context_send_txkind_callback_is_callable() -> TestResult {
     let env = new_test_env("test_78")?;
-    let sender = canonical_wallet(251);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(252);
-    let tx = Transaction::new(sender, receiver, SLOT_ENTRY_FEE_MICRO)?;
+    let tx = Transaction::new(sender, receiver, SLOT_ENTRY_FEE_MICRO, 0, &signing_key)?;
     let kind = TxKind::Transfer(tx);
 
     let mut send_txkind_count = 0u64;
@@ -1594,7 +1712,7 @@ fn test_78_slot_machine_context_send_txkind_callback_is_callable() -> TestResult
     {
         let ctx = SlotMachineContext {
             opts: &env.opts,
-            db: env.db.as_ref(),
+            db_manager: &env.manager,
             json_logger: &env.logger,
             send_net_cmd: &mut send_net_cmd,
             get_balance_micro: &mut get_balance_micro,
@@ -1624,7 +1742,7 @@ fn test_79_slot_machine_context_balance_callback_can_branch_by_wallet() -> TestR
 
     let ctx = SlotMachineContext {
         opts: &env.opts,
-        db: env.db.as_ref(),
+        db_manager: &env.manager,
         json_logger: &env.logger,
         send_net_cmd: &mut send_net_cmd,
         get_balance_micro: &mut get_balance_micro,
@@ -1745,22 +1863,30 @@ fn test_89_edge_canonical_wallet_trims_outer_whitespace_if_helper_allows_it() ->
 }
 
 #[test]
-fn test_90_edge_transaction_new_rejects_zero_amount() {
-    let sender = canonical_wallet(90);
+fn test_90_edge_transaction_new_rejects_zero_amount() -> TestResult {
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(91);
 
-    let result = Transaction::new(sender, receiver, 0);
+    let result = Transaction::new(sender, receiver, 0, 0, &signing_key);
 
     assert!(result.is_err());
+    Ok(())
 }
 
 #[test]
-fn test_91_edge_transaction_new_rejects_same_sender_receiver() {
-    let sender = canonical_wallet(92);
+fn test_91_edge_transaction_new_rejects_same_sender_receiver() -> TestResult {
+    let (sender, signing_key) = signing_wallet()?;
 
-    let result = Transaction::new(sender.clone(), sender, SLOT_ENTRY_FEE_MICRO);
+    let result = Transaction::new(
+        sender.clone(),
+        sender,
+        SLOT_ENTRY_FEE_MICRO,
+        0,
+        &signing_key,
+    );
 
     assert!(result.is_err());
+    Ok(())
 }
 
 #[test]
@@ -1780,16 +1906,23 @@ fn test_93_edge_txkind_deserialize_rejects_garbage_bytes() {
 
 #[test]
 fn test_94_vector_txkind_transfer_roundtrip_for_boundary_amounts() -> TestResult {
+    let (sender, signing_key) = signing_wallet()?;
     let amounts = [
         1u64,
         SLOT_ENTRY_FEE_MICRO,
         SLOT_ENTRY_FEE_MICRO.saturating_add(1),
         100u64.saturating_mul(UNIT_DIVISOR),
-        u64::MAX,
+        GlobalConfiguration::MAX_TX_AMOUNT,
     ];
 
     for amount in amounts {
-        let tx = Transaction::new(canonical_wallet(94), canonical_wallet(95), amount)?;
+        let tx = Transaction::new(
+            sender.clone(),
+            canonical_wallet(95),
+            amount,
+            0,
+            &signing_key,
+        )?;
         let kind = TxKind::Transfer(tx);
         let encoded = kind.serialize()?;
         let decoded = TxKind::deserialize(&encoded)?;
@@ -1810,7 +1943,7 @@ fn test_94_vector_txkind_transfer_roundtrip_for_boundary_amounts() -> TestResult
 #[test]
 fn test_95_vector_enqueue_boundary_amounts_each_decode_correctly() -> TestResult {
     let env = new_test_env("test_95")?;
-    let sender = canonical_wallet(96);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(97);
     let amounts = [
         1u64,
@@ -1819,8 +1952,15 @@ fn test_95_vector_enqueue_boundary_amounts_each_decode_correctly() -> TestResult
         100u64.saturating_mul(UNIT_DIVISOR),
     ];
 
-    for amount in amounts {
-        enqueue_transfer_to_mempool(env.db.as_ref(), &sender, &receiver, amount, &env.logger)?;
+    for (sequence, amount) in (0u64..).zip(amounts) {
+        let tx = Transaction::new(
+            sender.clone(),
+            receiver.clone(),
+            amount,
+            sequence,
+            &signing_key,
+        )?;
+        enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
     }
 
     let values = cf_values(
@@ -1852,17 +1992,18 @@ fn test_95_vector_enqueue_boundary_amounts_each_decode_correctly() -> TestResult
 #[test]
 fn test_96_edge_enqueue_sender_with_newline_is_trimmed_and_accepted() -> TestResult {
     let env = new_test_env("test_96")?;
-    let sender = canonical_wallet(98);
+    let (sender, signing_key) = signing_wallet()?;
     let sender_with_newline = format!("{sender}\n");
     let receiver = canonical_wallet(99);
 
-    enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender_with_newline,
-        &receiver,
+    let tx = Transaction::new(
+        sender_with_newline.clone(),
+        receiver.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
+        0,
+        &signing_key,
     )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
     assert_eq!(
         cf_count(
@@ -1882,17 +2023,18 @@ fn test_96_edge_enqueue_sender_with_newline_is_trimmed_and_accepted() -> TestRes
 #[test]
 fn test_97_edge_enqueue_receiver_with_tab_is_trimmed_and_accepted() -> TestResult {
     let env = new_test_env("test_97")?;
-    let sender = canonical_wallet(100);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(101);
     let receiver_with_tab = format!("{receiver}\t");
 
-    enqueue_transfer_to_mempool(
-        env.db.as_ref(),
-        &sender,
-        &receiver_with_tab,
+    let tx = Transaction::new(
+        sender.clone(),
+        receiver_with_tab.clone(),
         SLOT_ENTRY_FEE_MICRO,
-        &env.logger,
+        0,
+        &signing_key,
     )?;
+    enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
 
     assert_eq!(
         cf_count(
@@ -1912,11 +2054,18 @@ fn test_97_edge_enqueue_receiver_with_tab_is_trimmed_and_accepted() -> TestResul
 #[test]
 fn test_98_vector_hash_cf_keys_are_unique_for_vector_amounts() -> TestResult {
     let env = new_test_env("test_98")?;
-    let sender = canonical_wallet(102);
+    let (sender, signing_key) = signing_wallet()?;
     let receiver = canonical_wallet(103);
 
     for amount in 1u64..=20u64 {
-        enqueue_transfer_to_mempool(env.db.as_ref(), &sender, &receiver, amount, &env.logger)?;
+        let tx = Transaction::new(
+            sender.clone(),
+            receiver.clone(),
+            amount,
+            amount - 1,
+            &signing_key,
+        )?;
+        enqueue_transfer_to_mempool(&env.manager, &tx, &env.logger)?;
     }
 
     let keys = cf_keys(env.db.as_ref(), GlobalConfiguration::TX_TO_HASH_COLUMN_NAME)?;
@@ -1928,10 +2077,13 @@ fn test_98_vector_hash_cf_keys_are_unique_for_vector_amounts() -> TestResult {
 
 #[test]
 fn test_99_edge_verify_data_hash_rejects_short_expected_hash() -> TestResult {
+    let (sender, signing_key) = signing_wallet()?;
     let tx = Transaction::new(
-        canonical_wallet(104),
+        sender.clone(),
         canonical_wallet(105),
         SLOT_ENTRY_FEE_MICRO,
+        0,
+        &signing_key,
     )?;
     let kind = TxKind::Transfer(tx);
 

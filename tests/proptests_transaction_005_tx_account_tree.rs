@@ -56,6 +56,33 @@ impl TestChain {
     }
 }
 
+fn test_signer(label: &[u8]) -> (String, fips204::ml_dsa_65::PrivateKey) {
+    use fips204::traits::{KeyGen, SerDes};
+    let seed = blake3::hash(label);
+    let (public, secret) = fips204::ml_dsa_65::KG::keygen_from_seed(seed.as_bytes());
+    (
+        remzar::utility::helper::derive_wallet_id_from_pubkey_bytes(&public.into_bytes()),
+        secret,
+    )
+}
+
+fn sign_fixture_fields(tx: &mut Transaction, key: &fips204::ml_dsa_65::PrivateKey) {
+    use remzar::blockchain::transaction_007_authorization::{
+        TransferSigningPayload, sign_transfer,
+    };
+    let payload = TransferSigningPayload {
+        version: tx.version,
+        genesis_hash: &tx.genesis_hash,
+        sender: std::str::from_utf8(&tx.sender).expect("fixture sender"),
+        receiver: std::str::from_utf8(&tx.receiver).expect("fixture receiver"),
+        amount_atomic: tx.amount,
+        sequence: tx.sequence,
+        timestamp: tx.timestamp,
+    };
+    *tx.authorization =
+        sign_transfer(&payload, &tx.genesis_hash, key).expect("sign fixture fields");
+}
+
 fn unique_root(label: &str) -> PathBuf {
     let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -82,9 +109,14 @@ fn node_opts(root: &Path) -> NodeOpts {
 }
 
 fn new_blockchain_db(label: &str) -> TestDb {
-    let root = unique_root(label);
-
-    std::fs::create_dir_all(&root).expect("test root directory should be created");
+    let root = loop {
+        let path = unique_root(label);
+        match std::fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("cannot create {}: {e}", path.display()),
+        }
+    };
 
     let opts = node_opts(&root);
     let blockchain_path = root.join(GlobalConfiguration::BLOCKCHAIN_DATABASE_DIR);
@@ -107,7 +139,7 @@ fn new_test_chain(label: &str) -> TestChain {
 }
 
 fn wallet(seed: u64) -> String {
-    format!("r{seed:0128x}")
+    test_signer(&seed.to_be_bytes()).0
 }
 
 fn wallet_arr(seed: u64) -> [u8; REMZAR_WALLET_LEN] {
@@ -229,12 +261,16 @@ fn tx_batch(index: u64, transactions: Vec<TxKind>) -> Result<TransactionBatch, E
 }
 
 fn manual_tx(sender: u64, receiver: u64, amount: u64) -> Transaction {
-    Transaction {
-        sender: wallet_arr(sender),
-        receiver: wallet_arr(receiver),
-        amount,
-        timestamp: 1_800_020_000,
+    let (address, key) = test_signer(&sender.to_be_bytes());
+    let mut tx = Transaction::new(address, wallet(sender.wrapping_add(1)), 1, 0, &key)
+        .expect("signed base transaction");
+    tx.receiver = wallet_arr(receiver);
+    tx.amount = amount;
+    tx.timestamp = 1_800_020_000;
+    if tx.sender != tx.receiver && (1..=GlobalConfiguration::MAX_TX_AMOUNT).contains(&amount) {
+        sign_fixture_fields(&mut tx, &key);
     }
+    tx
 }
 
 fn sum_balances(tree: &AccountModelTree) -> u64 {
@@ -278,9 +314,22 @@ fn read_account_balance(
     }
 }
 
+// Share the account-tree guard suite's lock across processes, through fixture teardown.
+fn db_case_guard() -> std::fs::File {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(std::env::temp_dir().join("remzar-proptest-rocksdb-case-v1.lock"))
+        .expect("open shared RocksDB test lock");
+    file.lock().expect("acquire shared RocksDB test lock");
+    file
+}
+
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]
@@ -294,6 +343,7 @@ proptest! {
         update in 0u64..=1_000_000_000u64,
         dec_seed in 0u64..=1_000_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("balance_ops");
         let account = wallet(account_seed);
 
@@ -345,6 +395,7 @@ proptest! {
         balance in 0u64..=1_000_000u64,
         extra in 1u64..=1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("decrement_errors");
         let account = wallet(account_seed);
         let missing = wallet(account_seed.saturating_add(10_000_000));
@@ -377,6 +428,7 @@ proptest! {
         account_seed in 1u64..=1_000_000u64,
         excess in 1u64..=1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("supply_cap_excess");
         let account = wallet(account_seed);
 
@@ -413,13 +465,14 @@ proptest! {
         starting_balance in 1u64..=1_000_000_000u64,
         amount_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("apply_transaction_valid");
 
         let receiver_seed = sender_seed.saturating_add(receiver_seed_delta);
 
         prop_assume!(sender_seed != receiver_seed);
 
-        let sender = wallet(sender_seed);
+        let (sender, key) = test_signer(&sender_seed.to_be_bytes());
         let receiver = wallet(receiver_seed);
 
         let amount = amount_seed % starting_balance.saturating_add(1);
@@ -431,7 +484,7 @@ proptest! {
 
         let before_total = sum_balances(&chain.tree);
 
-        let tx = Transaction::new(sender.clone(), receiver.clone(), amount)
+        let tx = Transaction::new(sender.clone(), receiver.clone(), amount, 0, &key)
             .expect("generated valid transfer should construct");
 
         chain.tree
@@ -465,6 +518,7 @@ proptest! {
         starting_balance in 1u64..=1_000_000u64,
         invalid_case in 0usize..3usize,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("apply_transaction_invalid");
 
         let receiver_seed = sender_seed.saturating_add(receiver_seed_delta);
@@ -512,6 +566,7 @@ proptest! {
         balance in 0u64..=1_000_000_000u64,
         block_count in 0usize..8usize,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("state_roundtrip_compact");
         let account = wallet(account_seed);
 
@@ -575,6 +630,7 @@ proptest! {
         balance_b in 0u64..=1_000_000_000u64,
         block_count in 0usize..8usize,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("commit_load_roundtrip_compact");
 
         let account_a = wallet(account_a_seed);
@@ -634,6 +690,7 @@ proptest! {
         balance_a in 0u64..=1_000_000_000u64,
         balance_b in 0u64..=1_000_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("flush_balances");
 
         let account_a = wallet(account_a_seed);
@@ -679,6 +736,7 @@ proptest! {
     fn test_009_add_block_accepts_linear_blocks_and_queues_out_of_order_child_until_parent_arrives(
         extra_blocks in 0usize..5usize,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("block_ordering");
 
         let genesis = test_block(0, [0u8; 64])
@@ -745,6 +803,7 @@ proptest! {
     fn test_010_add_block_rejects_invalid_previous_hash_without_advancing_tip(
         bad_hash_seed in any::<u8>(),
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("bad_previous_hash");
 
         let genesis = test_block(0, [0u8; 64])
@@ -865,6 +924,7 @@ proptest! {
         receiver_seed in 1u64..=1_000_000u64,
         reward_amount in 1u64..=1_000_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("apply_batch_reward");
         let receiver = wallet(receiver_seed);
 
@@ -906,12 +966,13 @@ proptest! {
         funding in 1u64..=1_000_000_000u64,
         amount_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("apply_batch_transfer_after_reward");
 
         let receiver_seed = sender_seed.saturating_add(receiver_delta);
         prop_assume!(sender_seed != receiver_seed);
 
-        let sender = wallet(sender_seed);
+        let (sender, key) = test_signer(&sender_seed.to_be_bytes());
         let receiver = wallet(receiver_seed);
 
         prop_assume!(funding <= GlobalConfiguration::MAX_REWARD_SUPPLY);
@@ -926,7 +987,7 @@ proptest! {
         prop_assume!(amount > 0);
         prop_assume!(amount <= GlobalConfiguration::MAX_TX_AMOUNT);
 
-        let tx = Transaction::new(sender.clone(), receiver.clone(), amount)
+        let tx = Transaction::new(sender.clone(), receiver.clone(), amount, 0, &key)
             .expect("generated transfer should construct");
 
         let batch = tx_batch(2, vec![TxKind::Transfer(tx)])
@@ -963,12 +1024,13 @@ proptest! {
         funding in 1u64..=1_000_000u64,
         case in 0usize..4usize,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("apply_batch_invalid_transfer");
 
         let receiver_seed = sender_seed.saturating_add(receiver_delta);
         prop_assume!(sender_seed != receiver_seed);
 
-        let sender = wallet(sender_seed);
+        let (sender, key) = test_signer(&sender_seed.to_be_bytes());
         let receiver = wallet(receiver_seed);
 
         fund_with_reward(&mut chain.tree, &sender, funding)
@@ -988,7 +1050,7 @@ proptest! {
                     .expect("insufficient transfer batch should construct")
             }
             1 => {
-                let tx = Transaction::new(sender.clone(), receiver.clone(), 1)
+                let tx = Transaction::new(sender.clone(), receiver.clone(), 1, 0, &key)
                     .expect("valid tx should construct");
                 tx_batch(2, vec![TxKind::Transfer(tx.clone()), TxKind::Transfer(tx)])
                     .expect("duplicate transfer batch should construct")
@@ -1034,6 +1096,7 @@ proptest! {
     fn test_014_conversion_reexports_roundtrip_for_bounded_micro_amounts(
         amount in 1u64..=1_000_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let remzar = from_micro_units(amount);
         let micro = to_micro_units(remzar);
 
@@ -1050,6 +1113,7 @@ proptest! {
         account_seed in 1u64..=1_000_000u64,
         balance in 0u64..=1_000_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("balance_decimal");
         let account = wallet(account_seed);
 
@@ -1074,6 +1138,7 @@ proptest! {
         block_count in 1usize..8usize,
         missing_delta in 1usize..8usize,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("get_block_by_index");
 
         let blocks = add_linear_blocks(&mut chain.tree, block_count)
@@ -1100,6 +1165,7 @@ proptest! {
     fn test_017_duplicate_or_old_block_is_ignored_without_changing_chain_length(
         extra_blocks in 0usize..5usize,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("duplicate_old_block");
 
         let blocks = add_linear_blocks(&mut chain.tree, 3usize.saturating_add(extra_blocks))
@@ -1129,6 +1195,7 @@ proptest! {
         balance in 0u64..=1_000_000_000u64,
         block_count in 0usize..8usize,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("state_deterministic");
         let account = wallet(account_seed);
 
@@ -1165,6 +1232,7 @@ proptest! {
         block_count in 0usize..8usize,
         keep_seed in any::<usize>(),
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("state_truncated");
         let account = wallet(account_seed);
 
@@ -1195,6 +1263,7 @@ proptest! {
         balance in 0u64..=1_000_000_000u64,
         extra in proptest::collection::vec(any::<u8>(), 1..64),
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("state_trailing_bytes");
         let account = wallet(account_seed);
 
@@ -1217,6 +1286,7 @@ proptest! {
     fn test_021_load_state_rejects_missing_committed_state(
         probe in any::<u8>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_blockchain_db("load_state_missing");
 
         prop_assert!(
@@ -1241,6 +1311,7 @@ proptest! {
         untouched_balance in 0u64..=1_000_000_000u64,
         amount_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("flush_for_batch");
 
         let receiver_seed = sender_seed.saturating_add(receiver_delta);
@@ -1250,7 +1321,7 @@ proptest! {
         prop_assume!(sender_seed != untouched_seed);
         prop_assume!(receiver_seed != untouched_seed);
 
-        let sender = wallet(sender_seed);
+        let (sender, key) = test_signer(&sender_seed.to_be_bytes());
         let receiver = wallet(receiver_seed);
         let untouched = wallet(untouched_seed);
 
@@ -1261,7 +1332,7 @@ proptest! {
         let amount = amount_seed % 1_000_000u64.saturating_add(1);
         let amount = amount.max(1);
 
-        let tx = Transaction::new(sender.clone(), receiver.clone(), amount)
+        let tx = Transaction::new(sender.clone(), receiver.clone(), amount, 0, &key)
             .expect("valid transfer should construct");
 
         let batch = tx_batch(1, vec![TxKind::Transfer(tx)])
@@ -1299,6 +1370,7 @@ proptest! {
         block_count in 0usize..8usize,
         height in 0u64..=1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("scheduled_reward_views");
 
         add_linear_blocks(&mut chain.tree, block_count)
@@ -1332,6 +1404,7 @@ proptest! {
         receiver_seed in 1u64..=1_000_000u64,
         reward_amount in 1u64..=1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("duplicate_rewards");
 
         let receiver = wallet(receiver_seed);
@@ -1383,6 +1456,7 @@ proptest! {
     fn test_025_deserialize_state_never_panics_for_arbitrary_external_bytes(
         data in proptest::collection::vec(any::<u8>(), 0..4096),
     ) {
+        let _db_case = db_case_guard();
         let db = new_blockchain_db("state_panic_safety");
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1402,6 +1476,7 @@ proptest! {
         balance in 0u64..=1_000_000_000u64,
         block_count in 1usize..16usize,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("compact_no_recent_blocks");
         let account = wallet(account_seed);
 
@@ -1445,6 +1520,7 @@ proptest! {
         balance in 0u64..=1_000_000_000u64,
         block_count in 1usize..16usize,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("compact_commit_no_history");
         let account = wallet(account_seed);
 
@@ -1479,6 +1555,7 @@ proptest! {
         balance in 0u64..=1_000_000_000u64,
         block_count in 1usize..32usize,
     ) {
+        let _db_case = db_case_guard();
         let account = wallet(account_seed);
 
         let mut empty_chain = new_test_chain("compact_size_empty_blocks");
@@ -1509,6 +1586,7 @@ proptest! {
         balance in 0u64..=1_000_000_000u64,
         block_count in 1usize..16usize,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("compact_reserialize");
         let account = wallet(account_seed);
 
@@ -1586,6 +1664,7 @@ proptest! {
         balance in 0u64..=1_000_000_000u64,
         block_count in 1usize..16usize,
     ) {
+        let _db_case = db_case_guard();
         let mut chain = new_test_chain("compact_db_runtime_cache_only");
         let account = wallet(account_seed);
 

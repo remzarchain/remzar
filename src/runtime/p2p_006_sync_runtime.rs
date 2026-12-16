@@ -800,7 +800,7 @@ pub async fn run_node(opts: NodeOpts) -> Result<(), Box<dyn Error>> {
         // pass the validator signing key through to OrchestrationLoop/BlockMint
         signing_key: Arc::clone(&signing_key),
 
-        tm: Arc::clone(&tm_from_genesis_or_block0(&genesis_path, &db)),
+        tm: tm_from_genesis_or_block0(&genesis_path, &db)?,
         reorg_manager,
         local_wallet: my_wallet,
         console_bus: console_bus_for_loop,
@@ -820,22 +820,40 @@ pub async fn run_node(opts: NodeOpts) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Build TimeManager (prefer genesis.json; fall back to block #0; else now)
-fn tm_from_genesis_or_block0(genesis_path: &str, db: &Arc<RockDBManager>) -> Arc<TimeManager> {
-    let tm = match TimeManager::new_from_genesis_file(genesis_path) {
-        Ok(tm) => tm,
-        Err(_) => {
-            // Try block #0 in DB
-            if let Ok(Some(block0)) = db.get_block_by_index(0) {
-                TimeManager::new(TimeConfig::from_genesis_ts(block0.metadata.timestamp))
-            } else {
-                TimeManager::new(TimeConfig::from_genesis_ts(TimeManager::now_unix()))
-            }
+/// Build checked timing from the existing genesis file or persisted block zero.
+fn tm_from_genesis_or_block0(
+    genesis_path: &str,
+    db: &Arc<RockDBManager>,
+) -> Result<Arc<TimeManager>, ErrorDetection> {
+    let block0 = db.get_block_by_index(0)?;
+    let genesis_file_exists =
+        Path::new(genesis_path)
+            .try_exists()
+            .map_err(|error| ErrorDetection::ValidationError {
+                message: format!("Cannot inspect genesis file for timing initialization: {error}"),
+                tx_id: None,
+            })?;
+    let tm = if genesis_file_exists {
+        let tm = TimeManager::new_from_genesis_file(genesis_path)?;
+        if let Some(b0) = block0.as_ref()
+            && b0.metadata.timestamp != tm.cfg().genesis_time_unix
+        {
+            return Err(ErrorDetection::ValidationError {
+                message: "Genesis file timestamp differs from persisted block zero; refusing inconsistent slot timing".into(),
+                tx_id: None,
+            });
         }
+        tm
+    } else {
+        let b0 = block0.ok_or_else(|| ErrorDetection::ValidationError {
+            message: "Cannot initialize slot timing: genesis file and persisted block zero are both unavailable".into(),
+            tx_id: None,
+        })?;
+        TimeManager::new_checked(TimeConfig::from_genesis_ts(b0.metadata.timestamp))?
     };
     // Ensure seconds-first derivation matches the const
     tm.assert_activation_delay_consistent();
-    Arc::new(tm)
+    Ok(Arc::new(tm))
 }
 
 impl Default for NodeOpts {

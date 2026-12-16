@@ -92,7 +92,7 @@ fn fresh_signing_key() -> fips204::ml_dsa_65::PrivateKey {
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]

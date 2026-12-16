@@ -808,22 +808,34 @@ fn test_39_adversarial_serial_wallet_generation_unique_addresses() {
 
 #[test]
 fn test_40_load_generate_and_store_ten_wallet_files() {
+    // Finish slow key generation before opening the temporary storage directory.
+    let mut wallets = Vec::with_capacity(GlobalConfiguration::MAX_BATCH_WALLETS);
+    for seed in 0..GlobalConfiguration::MAX_BATCH_WALLETS {
+        let wallet = make_wallet(&deterministic_passphrase(seed));
+        assert_wallet_valid(&wallet);
+        wallets.push(wallet);
+    }
+
     let temp = TempTree::new("test_40");
     let opts = make_node_opts(&temp.child("node"));
     let directory = directory_from_opts(&opts);
-
     assert_ok(
         directory.create_wallets_directory(),
         "create_wallets_directory",
     );
 
-    for seed in 0..GlobalConfiguration::MAX_BATCH_WALLETS {
-        let passphrase = deterministic_passphrase(seed);
-        let wallet = make_wallet(&passphrase);
-        let wallet_file = write_wallet_file(&directory, &wallet);
+    for wallet in &wallets {
+        let path = wallet_file_path(&directory, wallet);
+        let mut file = assert_ok(fs::File::create_new(&path), "create unique wallet file");
+        assert_ok(
+            std::io::Write::write_all(&mut file, &wallet.encrypted_secret),
+            "write wallet file",
+        );
+    }
 
-        assert!(wallet_file.exists());
-        assert_wallet_valid(&wallet);
+    for wallet in &wallets {
+        let path = wallet_file_path(&directory, wallet);
+        assert_wallet_file_contains(&path, &wallet.encrypted_secret);
     }
 
     assert_eq!(

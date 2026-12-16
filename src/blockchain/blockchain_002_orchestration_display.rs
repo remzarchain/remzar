@@ -1,5 +1,7 @@
 //! Orchestration display helpers extracted from the unified orchestration loop.
 
+use std::fmt::Arguments;
+use std::io::{self, Write};
 use std::sync::Arc;
 
 use crate::blockchain::{
@@ -26,6 +28,15 @@ impl OrchestrationDisplay {
             db,
             console_bus,
             log_sequence: true,
+        }
+    }
+
+    /// Best-effort display output: a failed terminal write must not panic
+    /// or prevent publishing the line to the live console.
+    /// The stdout lock is held only for this one line.
+    fn print_terminal_line(args: Arguments<'_>) {
+        match writeln!(io::stdout().lock(), "{args}") {
+            Ok(()) | Err(_) => {}
         }
     }
 
@@ -90,6 +101,8 @@ impl OrchestrationDisplay {
                             .unwrap_or(0)
                     };
 
+                    let tx_count_display = format!("{tx_count:>4}");
+
                     let reward_display = {
                         let reward_micro = RewardHalving::get_block_reward(h);
                         helper::format_remzar_trim(reward_micro)
@@ -110,68 +123,66 @@ impl OrchestrationDisplay {
                     let ts = Self::runtime_display_timestamp();
 
                     if minted_locally {
-                        let line = format!(
-                            "{}  minted:    {}  | block: {} | txs: {} | reward: {}/{} | hash: {}",
-                            ts,
-                            ">",
-                            h,
-                            tx_count,
-                            reward_display.as_str(),
-                            reward_left.as_str(),
-                            hash_print,
-                        );
-
                         if should_print_terminal {
-                            println!(
+                            Self::print_terminal_line(format_args!(
                                 "{}  minted:    {}  | block: {} | txs: {} | reward: {}/{} | hash: {}",
                                 ts,
                                 ">".green(),
                                 h.to_string().green(),
-                                tx_count.to_string().green(),
+                                tx_count_display.as_str().green(),
                                 reward_display.as_str().green(),
                                 reward_left.as_str().green(),
                                 hash_print.green()
-                            );
+                            ));
                         }
 
                         if should_publish_live_console {
+                            let line = format!(
+                                "{}  minted:    {}  | block: {} | txs: {} | reward: {}/{} | hash: {}",
+                                ts,
+                                ">",
+                                h,
+                                tx_count_display,
+                                reward_display.as_str(),
+                                reward_left.as_str(),
+                                hash_print,
+                            );
                             self.console_bus.publish_live_chain_line(line);
                         }
                     } else {
-                        let line = format!(
-                            "{}  accepted:  {}  | block: {} | txs: {} | reward: {}/{} | hash: {}",
-                            ts,
-                            "<",
-                            h,
-                            tx_count,
-                            reward_display.as_str(),
-                            reward_left.as_str(),
-                            hash_print,
-                        );
-
                         if should_print_terminal {
-                            println!(
+                            Self::print_terminal_line(format_args!(
                                 "{}  accepted:  {}  | block: {} | txs: {} | reward: {}/{} | hash: {}",
                                 ts,
                                 "<".cyan(),
                                 h.to_string().cyan(),
-                                tx_count.to_string().cyan(),
+                                tx_count_display.as_str().cyan(),
                                 reward_display.as_str().cyan(),
                                 reward_left.as_str().cyan(),
                                 hash_print.cyan()
-                            );
+                            ));
                         }
 
                         if should_publish_live_console {
+                            let line = format!(
+                                "{}  accepted:  {}  | block: {} | txs: {} | reward: {}/{} | hash: {}",
+                                ts,
+                                "<",
+                                h,
+                                tx_count_display,
+                                reward_display.as_str(),
+                                reward_left.as_str(),
+                                hash_print,
+                            );
                             self.console_bus.publish_live_chain_line(line);
                         }
                     }
                 } else if should_print_terminal {
-                    println!(
+                    Self::print_terminal_line(format_args!(
                         "{}  accepted <  | block: {} | [header missing in DB?]",
                         Self::runtime_display_timestamp(),
                         h
-                    );
+                    ));
                 }
             }
 

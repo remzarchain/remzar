@@ -200,7 +200,7 @@ fn assert_valid_passport_shape(passport: &DigitalPassport) -> Result<(), TestCas
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]

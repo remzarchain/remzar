@@ -3,7 +3,7 @@
 use super::blockchain_002_orchestration_display::OrchestrationDisplay;
 use crate::commandline::s_04_view_blockchain_console::ConsoleBus;
 use crate::consensus::por_000_ephemeral_registration::NodeEphemeral;
-use crate::consensus::por_005_time_management::TimeManager;
+use crate::consensus::por_005_time_management::{LocalMintStage, TimeManager};
 use crate::consensus::por_006_committee_eligibility::CommitteeStatusUpdate;
 use crate::network::p2p_006_reqresp::Hash;
 use crate::network::p2p_010_netcmd::NetCmd;
@@ -95,6 +95,27 @@ impl MintSyncSnapshot {
 /// Founder/offline reboot repair scan limit.
 const MAX_FOUNDER_REBOOT_TIP_REPAIR_SCAN_DEPTH: u64 = 512;
 
+/// Producer-side retry throttle only. Canonical inclusion, not this latch,
+/// decides whether a renewal is due. Called by the single orchestration loop.
+fn stage_due_renewal_once_per_tip(
+    last_successful_tip: &AtomicU64,
+    tip: u64,
+    due: bool,
+    stage: impl FnOnce() -> Result<(), ErrorDetection>,
+) -> Result<bool, ErrorDetection> {
+    if !due {
+        last_successful_tip.store(u64::MAX, Ordering::SeqCst);
+        return Ok(false);
+    }
+    if last_successful_tip.load(Ordering::SeqCst) == tip {
+        return Ok(false);
+    }
+    // Do not consume the retry opportunity on construction or storage failure.
+    stage()?;
+    last_successful_tip.store(tip, Ordering::SeqCst);
+    Ok(true)
+}
+
 impl OrchestrationEngine {
     /// Runtime-only UTC timestamp for logs and terminal output.
     fn runtime_log_timestamp() -> String {
@@ -175,6 +196,113 @@ impl OrchestrationEngine {
         }
     }
 
+    /// classification for current consensus errors.
+    fn mint_preflight_reason(error: &ErrorDetection) -> &'static str {
+        let ErrorDetection::ValidationError { message, .. } = error else {
+            return "non_validation_error_details_withheld";
+        };
+        let known = [
+            (
+                "no canonical validators at height ",
+                "canonical_committee_empty",
+            ),
+            (
+                "canonical validator set collapsed to empty",
+                "canonical_committee_empty_after_normalization",
+            ),
+            (
+                "canonical validator set too large",
+                "canonical_committee_oversized",
+            ),
+            (
+                "local wallet is not in canonical committee",
+                "local_not_in_canonical_committee",
+            ),
+            (
+                "local mint suppressed by runtime policy:",
+                "runtime_policy_denied",
+            ),
+            (
+                "orchestration mint preflight called for height=0",
+                "invalid_height",
+            ),
+            (
+                "orchestration mint preflight called with zero prev_hash",
+                "zero_parent_hash",
+            ),
+            (
+                "orchestration mint preflight blocked: parent hash is not known locally",
+                "parent_not_available_by_hash",
+            ),
+            (
+                "orchestration mint preflight blocked: validator state rebuilt only through tip",
+                "stale_validator_state",
+            ),
+            (
+                "orchestration mint preflight blocked: validator state rebuild marker missing",
+                "validator_rebuild_marker_missing",
+            ),
+            (
+                "orchestration mint preflight blocked: canonical tip context mismatch",
+                "canonical_tip_context_mismatch",
+            ),
+            (
+                "orchestration mint preflight blocked: canonical tip context missing",
+                "canonical_tip_context_missing",
+            ),
+            (
+                "orchestration mint preflight blocked: incomplete canonical tip context",
+                "canonical_tip_context_incomplete",
+            ),
+            (
+                "committee snapshot created for height=0",
+                "invalid_committee_height",
+            ),
+            ("committee snapshot empty", "canonical_committee_empty"),
+            (
+                "committee snapshot too large",
+                "canonical_committee_oversized",
+            ),
+            (
+                "committee snapshot contains duplicate/non-canonical validators",
+                "committee_members_invalid",
+            ),
+            (
+                "committee snapshot hash mismatch",
+                "committee_hash_mismatch",
+            ),
+        ];
+        known
+            .iter()
+            .find_map(|(prefix, code)| message.starts_with(*prefix).then_some(*code))
+            .unwrap_or("unclassified_validation_error_details_withheld")
+    }
+
+    fn mint_runtime_reason_tags(error: &ErrorDetection) -> String {
+        let ErrorDetection::ValidationError { message, .. } = error else {
+            return "not_applicable".into();
+        };
+        if !message.starts_with("local mint suppressed by runtime policy:") {
+            return "not_applicable".into();
+        }
+        let tags: Vec<_> = [
+            "NotLive",
+            "NotSynced",
+            "TooFarBehind",
+            "NotEnoughPeers",
+            "NotEnoughWalletPeers",
+            "Isolated",
+        ]
+        .into_iter()
+        .filter(|tag| message.contains(*tag))
+        .collect();
+        if tags.is_empty() {
+            "unknown_runtime_reason_details_withheld".into()
+        } else {
+            tags.join(",")
+        }
+    }
+
     fn local_wallet_live_in_ephemeral(&self) -> bool {
         let reg = self.node.ephemeral();
         match reg.lock() {
@@ -232,24 +360,13 @@ impl OrchestrationEngine {
         })
     }
 
-    /// Allow exactly one canonical register/renew emission per observed local tip height.
-    fn should_emit_canonical_register_for_tip(&self, tip_now: u64) -> bool {
-        self.last_canonical_register_tip
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |prev| {
-                if prev != u64::MAX
-                    && tip_now.saturating_sub(prev)
-                        < GlobalConfiguration::CANONICAL_RENEW_INTERVAL_BLOCKS
-                {
-                    None
-                } else {
-                    Some(tip_now)
-                }
-            })
-            .is_ok()
-    }
-
     /// Stage and gossip the canonical RegisterNode renew tx.
-    fn emit_canonical_register_renewal(&self, swarm: &mut Swarm<RemzarBehaviour>, tip_now: u64) {
+    fn emit_canonical_register_renewal(
+        &self,
+        swarm: &mut Swarm<RemzarBehaviour>,
+        tip_now: u64,
+        due: bool,
+    ) {
         if self.local_wallet.is_empty() {
             return;
         }
@@ -258,24 +375,31 @@ impl OrchestrationEngine {
             return;
         }
 
-        if !self.should_emit_canonical_register_for_tip(tip_now) {
-            return;
-        }
-
-        let reg_tx = match RegisterNodeTx::new(self.local_wallet.clone()) {
-            Ok(tx) => tx,
-            Err(..) => {
-                return;
+        let mut staged_kind = None;
+        let staged =
+            stage_due_renewal_once_per_tip(&self.last_canonical_register_tip, tip_now, due, || {
+                let kind = TxKind::RegisterNode(RegisterNodeTx::new(self.local_wallet.clone())?);
+                kind.validate()?;
+                // A full local mempool must not prevent an eligible peer from
+                // receiving the renewal. Keep the payload available on failure.
+                staged_kind = Some(kind.clone());
+                self.mempool.add_tx_kind(&kind)?;
+                Ok(())
+            });
+        let staged_ok = match staged {
+            Ok(false) => return,
+            Err(_) => {
+                tracing::debug!(
+                    "[RENEWAL][SUBMIT] tip={} result=retry reason=local_staging_failed",
+                    tip_now
+                );
+                false
             }
+            Ok(true) => true,
         };
-
-        let kind = TxKind::RegisterNode(reg_tx);
-
-        if kind.validate().is_err() {
+        let Some(kind) = staged_kind else {
             return;
-        }
-
-        drop(self.mempool.add_tx_kind(&kind));
+        };
 
         let has_subscribers = swarm.behaviour().gossipsub.all_peers().next().is_some();
 
@@ -283,7 +407,13 @@ impl OrchestrationEngine {
             return;
         }
 
-        drop(Broadcaster::new(swarm).send_tx_kind(&kind));
+        let published = Broadcaster::new(swarm).send_tx_kind(&kind).is_ok();
+        tracing::debug!(
+            "[RENEWAL][SUBMIT] tip={} staged={} published={} confirmed=false",
+            tip_now,
+            staged_ok,
+            published
+        );
     }
 
     fn update_local_runtime_mint_policy(
@@ -351,7 +481,7 @@ impl OrchestrationEngine {
     }
 
     fn clear_staged_local_puzzle_proof(&self, miner: &mut BlockchainBuilder, reason: &str) {
-        if let Some(proof) = miner.take_pending_puzzle_proof() {
+        if let Some(proof) = miner.consensus_mut().clear_pending_puzzle_proof() {
             tracing::debug!(
                 "{} [MINT][POR][DROP] clearing staged local puzzle proof reason={} height={} validator_local={} prev_hash_present={}",
                 Self::runtime_log_timestamp(),
@@ -570,17 +700,55 @@ impl OrchestrationEngine {
         false
     }
 
-    fn refresh_miner_validator_state(
+    /// Normal scheduling only verifies the parent. Recovery writes and safety
+    /// resets belong exclusively to the exceptional missing/corrupt-parent path,
+    /// before a round is reserved, never on every healthy mint attempt.
+    pub(super) fn prepare_mint_parent(
         &self,
         chain: &mut AccountModelTree,
         miner: &mut BlockchainBuilder,
+    ) -> bool {
+        let healthy = self
+            .db
+            .get_tip_height()
+            .ok()
+            .and_then(|height| {
+                self.db
+                    .get_block_by_index(height)
+                    .ok()
+                    .flatten()
+                    .map(|block| {
+                        block.metadata.index == height
+                            && self.verify_block_is_hash_indexed(height, block.block_hash)
+                    })
+            })
+            .unwrap_or(false);
+        healthy
+            || self.repair_founder_reboot_tip_for_mint(chain, miner, "scheduler_parent_recovery")
+    }
+
+    fn refresh_miner_validator_state(
+        &self,
+        _chain: &mut AccountModelTree,
+        miner: &mut BlockchainBuilder,
         reason: &str,
     ) -> bool {
-        if !self.repair_founder_reboot_tip_for_mint(chain, miner, reason) {
-            return false;
-        }
-
-        match miner.validator_state_mut().rebuild_from_chain(None) {
+        // The scheduler prepares state before admitting this attempt. Never
+        // replay history here: a changed parent goes back to preparation.
+        let ready = miner
+            .validator_state()
+            .is_verified_at_current_tip()
+            .and_then(|ready| {
+                if ready {
+                    Ok(())
+                } else {
+                    Err(ErrorDetection::ValidationError {
+                        message: "validator state requires scheduler preparation".into(),
+                        tx_id: None,
+                    })
+                }
+            });
+        match ready {
             Ok(()) => {
                 let tip_now = self.db.get_tip_height().unwrap_or(0);
 
@@ -597,7 +765,7 @@ impl OrchestrationEngine {
                             .set_runtime_canonical_tip_context(tip_now, tip_block.block_hash);
 
                         tracing::debug!(
-                            "{} [VALIDATORS] refreshed canonical ValidatorState from chain ({}) and aligned consensus safety to VERIFIED tip={} hash_indexed=true",
+                            "{} [VALIDATORS] verified prepared canonical ValidatorState ({}) and aligned consensus safety to VERIFIED tip={} hash_indexed=true",
                             Self::runtime_log_timestamp(),
                             reason,
                             tip_now,
@@ -630,7 +798,7 @@ impl OrchestrationEngine {
             }
             Err(e) => {
                 tracing::debug!(
-                    "{} [VALIDATORS] WARN: failed to rebuild canonical ValidatorState from chain ({}): {:?}",
+                    "{} [VALIDATORS] WARN: validator checkpoint unavailable; deferring to scheduler ({}): {:?}",
                     Self::runtime_log_timestamp(),
                     reason,
                     e
@@ -815,6 +983,21 @@ impl OrchestrationEngine {
     /// Shared mint attempt body used by both:
     /// - the normal slot-boundary mint tick
     /// - the in-slot failover retry tick
+    fn validate_local_attempt_window(
+        tm: &TimeManager,
+        height: u64,
+        now: u64,
+        stage: LocalMintStage,
+    ) -> Result<(), ErrorDetection> {
+        if tm.local_attempt_round(height, now, stage)?.is_none() {
+            return Err(ErrorDetection::ValidationError {
+                message: "Local mint attempt lacks time for its current stage before proposal or round boundary".into(),
+                tx_id: None,
+            });
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn handle_mint_attempt_common(
         &self,
@@ -829,6 +1012,7 @@ impl OrchestrationEngine {
         is_failover_retry: bool,
     ) {
         *attempt_ticks = (*attempt_ticks).saturating_add(1);
+        let attempt_started = std::time::Instant::now();
 
         tracing::debug!(
             "{} [{} #{}] entering mint branch",
@@ -1163,18 +1347,49 @@ impl OrchestrationEngine {
                     );
                 }
                 Err(e) => {
+                    let canonical = miner
+                        .validator_state()
+                        .proposable_at(next_h, self.tm.proposer_delay_blocks());
+                    let local = miner.validator_state().meta_for(&self.local_wallet);
+                    let slot_context = TimePolicy::now_unix_secs_runtime().ok().and_then(|now| {
+                        self.tm
+                            .current_slot_checked(now)
+                            .ok()
+                            .map(|slot| (slot, self.tm.secs_into_slot(slot, now)))
+                    });
+                    // interpolate arbitrary errors, addresses, hashes or paths.
                     tracing::debug!(
-                        "{} [MINT][PREFLIGHT] result=skip reason=canonical_or_runtime_denied h={} tip={} prev_hash={} local_wallet_id={} failover_retry={} quorum_seen={} quorum_needed={} local_live={} wallet_peers={} err_kind={:?}",
+                        "{} [MINT][PREFLIGHT_DENIED] reason={} runtime_reasons={} h={} tip={} canonical_proposers={} canonical_records={} local_in_committee={} local_join_height={:?} local_last_renew_height={:?} local_lease_expiry_height={:?} local_exit_height={:?} lease_blocks={} has_synced={} is_syncing={} background_sync={} last_synced_index={:?} local_live={} connected_wallet_peers={} ephemeral_quorum_seen={} ephemeral_quorum_needed={} canonical_quorum_needed={:?} slot={:?} slot_elapsed_secs={:?} attempt_elapsed_ms={} failover_retry={} err_kind={:?}",
                         Self::runtime_log_timestamp(),
+                        Self::mint_preflight_reason(&e),
+                        Self::mint_runtime_reason_tags(&e),
                         next_h,
                         tip_now,
-                        Self::short_hash(&prev_hash),
-                        Self::safe_wallet_id(&self.local_wallet),
-                        is_failover_retry,
-                        live_committee_seen,
-                        quorum_needed,
+                        canonical.len(),
+                        miner.validator_state().len(),
+                        canonical
+                            .iter()
+                            .any(|wallet| wallet.eq_ignore_ascii_case(&self.local_wallet)),
+                        local.as_ref().map(|m| m.join_height),
+                        local.as_ref().map(|m| m.last_renew_height),
+                        local.as_ref().map(|m| m
+                            .last_renew_height
+                            .saturating_add(GlobalConfiguration::CANONICAL_LEASE_BLOCKS)),
+                        local.as_ref().and_then(|m| m.exit_height),
+                        GlobalConfiguration::CANONICAL_LEASE_BLOCKS,
+                        sync_snapshot.has_synced,
+                        sync_snapshot.is_syncing,
+                        sync_snapshot.has_background_sync_work,
+                        sync_snapshot.last_synced_index,
                         local_wallet_live,
                         connected_wallet_peers,
+                        live_committee_seen,
+                        quorum_needed,
+                        quorum_threshold_checked(canonical.len()).ok(),
+                        slot_context.map(|(slot, _)| slot),
+                        slot_context.map(|(_, elapsed)| elapsed),
+                        attempt_started.elapsed().as_millis(),
+                        is_failover_retry,
                         std::mem::discriminant(&e)
                     );
                     self.clear_staged_local_puzzle_proof(
@@ -1184,6 +1399,24 @@ impl OrchestrationEngine {
                     self.print_new_blocks_since(chain, last_logged_tip, last_minted_height);
                     return;
                 }
+            }
+
+            // Preflight can invalidate a staged proof, so derive the stage again.
+            let stage = miner.consensus().local_mint_stage(next_h, prev_hash);
+            let timing_ready = TimePolicy::now_unix_secs_runtime()
+                .and_then(|now| Self::validate_local_attempt_window(&self.tm, next_h, now, stage));
+            if let Err(error) = timing_ready {
+                tracing::debug!(
+                    "{} [MINT][TIMING_DENIED] reason=proposal_or_round_budget_unavailable h={} tip={} attempt_elapsed_ms={} failover_retry={} err_kind={:?}",
+                    Self::runtime_log_timestamp(),
+                    next_h,
+                    tip_now,
+                    attempt_started.elapsed().as_millis(),
+                    is_failover_retry,
+                    std::mem::discriminant(&error)
+                );
+                self.print_new_blocks_since(chain, last_logged_tip, last_minted_height);
+                return;
             }
 
             let mint_sync_gate_passed = proposal_ready_now;
@@ -1481,6 +1714,22 @@ impl OrchestrationEngine {
                                     block.metadata.index,
                                     e
                                 );
+                                // The account snapshot is already committed. Do not
+                                // claim further applied progress or announce success.
+                                return;
+                            }
+
+                            // Local mint already applied this canonical batch above.
+                            // Persist progress after account-state persistence and
+                            // before notifying sync, so late responses cannot replay it.
+                            if let Err(e) = self.db.set_addr_index_height(block.metadata.index) {
+                                tracing::error!(
+                                    "{} [MINT] ERROR: failed to persist applied height {}: {:?}",
+                                    Self::runtime_log_timestamp(),
+                                    block.metadata.index,
+                                    e
+                                );
+                                return;
                             }
 
                             if let Err(e) = self.db.flush_blockchain_db() {
@@ -1594,8 +1843,14 @@ impl OrchestrationEngine {
             }
 
             if mint_sync_gate_passed {
-                if let Some(proof) = miner.take_pending_puzzle_proof() {
-                    let has_subscribers = swarm.behaviour().gossipsub.all_peers().next().is_some();
+                let has_subscribers = swarm.behaviour().gossipsub.all_peers().next().is_some();
+                // Keep both the assembly proof and the outbound copy when disconnected.
+                let outbound = if has_subscribers {
+                    miner.take_pending_puzzle_proof()
+                } else {
+                    None
+                };
+                if let Some(proof) = outbound {
                     let validator_local = proof.validator.eq_ignore_ascii_case(&self.local_wallet);
                     let prev_hash_present = proof.prev_block_hash != [0u8; 64];
 
@@ -1608,29 +1863,23 @@ impl OrchestrationEngine {
                         prev_hash_present
                     );
 
-                    if has_subscribers {
-                        match Broadcaster::new(swarm).send_por_puzzle_proof(&proof) {
-                            Ok(()) => {
-                                tracing::debug!(
-                                    "{} [MINT][POR] puzzle proof published h={} validator_local={}",
-                                    Self::runtime_log_timestamp(),
-                                    proof.height,
-                                    validator_local
-                                );
-                            }
-                            Err(e) => {
-                                tracing::debug!(
-                                    "{} [MINT][POR] WARN publish puzzle proof failed: {:?}",
-                                    Self::runtime_log_timestamp(),
-                                    e
-                                );
-                            }
+                    match Broadcaster::new(swarm).send_por_puzzle_proof(&proof) {
+                        Ok(()) => {
+                            tracing::debug!(
+                                "{} [MINT][POR] puzzle proof published h={} validator_local={}",
+                                Self::runtime_log_timestamp(),
+                                proof.height,
+                                validator_local
+                            );
                         }
-                    } else {
-                        tracing::debug!(
-                            "{} [MINT][POR] skip puzzle proof gossip: no peers subscribed yet.",
-                            Self::runtime_log_timestamp()
-                        );
+                        Err(e) => {
+                            tracing::debug!(
+                                "{} [MINT][POR] WARN publish puzzle proof failed: {:?}",
+                                Self::runtime_log_timestamp(),
+                                e
+                            );
+                            miner.consensus_mut().retry_puzzle_proof_gossip(proof);
+                        }
                     }
                 }
             } else {
@@ -1653,7 +1902,7 @@ impl OrchestrationEngine {
 
     /// Normal slot-boundary mint entry point.
     ///
-    /// This is the existing 30-second slot-edge path.
+    /// This is the existing 20-second slot-edge path.
     #[allow(clippy::too_many_arguments)]
     pub async fn handle_mint_tick(
         &self,
@@ -1728,14 +1977,14 @@ impl OrchestrationEngine {
             } else {
                 // Runtime dead-peer eviction.
                 //
-                // Canonical renewal stays slow:
-                //     CANONICAL_RENEW_INTERVAL_BLOCKS = 10
+                // Canonical lease = 15 blocks. Producer renewal starts halfway
+                // through the lease and retries from confirmed inclusion state.
                 //
                 // Runtime dead-peer eviction stays fast:
-                //     DEAD_PEER_EVICTION_BLOCKS = 1
+                //     DEAD_PEER_EVICTION_BLOCKS = 3
                 //
-                // With 30s blocks:
-                //     DEAD_PEER_EVICTION_SECS = 30s
+                // With 20s blocks:
+                //     DEAD_PEER_EVICTION_SECS = 60s
                 let max_inactive = Duration::from_secs(
                     GlobalConfiguration::DEAD_PEER_EVICTION_SECS
                         + GlobalConfiguration::HEARTBEAT_GRACE_SECS,
@@ -1803,7 +2052,31 @@ impl OrchestrationEngine {
         }
 
         if !self.local_wallet.is_empty() && registry_ready_now {
-            self.emit_canonical_register_renewal(swarm, tip_now);
+            // Use the same confirmed-height policy as block assembly. No extra
+            // history replay or change to consensus eligibility is introduced.
+            if let Some(next_height) = tip_now.checked_add(1) {
+                let due = if let Some(m) = miner.as_ref() {
+                    m.validator_state()
+                        .registration_due_at(&self.local_wallet, next_height)
+                } else {
+                    // Preserve registration for a connected identity without a
+                    // local builder. Read the persisted map; never replay here.
+                    match crate::blockchain::validatorstate::ValidatorState::load_state(
+                        self.db.as_ref().clone(),
+                    ) {
+                        Ok(state) => state.registration_due_at(&self.local_wallet, next_height),
+                        Err(ErrorDetection::NotFound { .. }) => Ok(true),
+                        Err(error) => Err(error),
+                    }
+                };
+                match due {
+                    Ok(due) => self.emit_canonical_register_renewal(swarm, tip_now, due),
+                    Err(_) => tracing::debug!(
+                        "[RENEWAL][SUBMIT] tip={} result=retry reason=canonical_state_unavailable",
+                        tip_now
+                    ),
+                }
+            }
         }
 
         if !self.local_wallet.is_empty() {
@@ -2225,12 +2498,6 @@ impl OrchestrationEngine {
                     "{} [REGISTRY] peer disconnected; unregistering validator wallet={} peer={}",
                     Self::runtime_log_timestamp(),
                     Self::safe_wallet_id(&wallet),
-                    Self::safe_wallet_id(&peer_str)
-                );
-            } else {
-                tracing::debug!(
-                    "{} [REGISTRY] peer disconnected; no validator mapped for peer={}",
-                    Self::runtime_log_timestamp(),
                     Self::safe_wallet_id(&peer_str)
                 );
             }

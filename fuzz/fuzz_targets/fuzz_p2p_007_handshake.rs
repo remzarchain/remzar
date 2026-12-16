@@ -1,5 +1,93 @@
 #![no_main]
 
+extern crate libp2p as transport_libp2p;
+extern crate self as libp2p;
+pub use transport_libp2p::{PeerId, swarm};
+
+pub mod request_response {
+    use futures::io::{AsyncRead, AsyncWrite};
+    use std::{future::Future, io, pin::Pin};
+    pub use crate::transport_libp2p::request_response::{
+        Config, Event, Message, OutboundRequestId, ProtocolSupport, ResponseChannel,
+    };
+
+    // Interface consumed by the unchanged production codec implementations.
+    pub trait Codec: Send {
+        type Protocol: AsRef<str> + Send + Clone;
+        type Request: Send;
+        type Response: Send;
+        fn read_request<T: AsyncRead + Unpin + Send>(&mut self, p: &Self::Protocol, io: &mut T)
+            -> impl Future<Output = io::Result<Self::Request>> + Send;
+        fn read_response<T: AsyncRead + Unpin + Send>(&mut self, p: &Self::Protocol, io: &mut T)
+            -> impl Future<Output = io::Result<Self::Response>> + Send;
+        fn write_request<T: AsyncWrite + Unpin + Send>(&mut self, p: &Self::Protocol, io: &mut T, value: Self::Request)
+            -> impl Future<Output = io::Result<()>> + Send;
+        fn write_response<T: AsyncWrite + Unpin + Send>(&mut self, p: &Self::Protocol, io: &mut T, value: Self::Response)
+            -> impl Future<Output = io::Result<()>> + Send;
+    }
+
+    #[derive(Clone)]
+    pub struct Adapter<C>(pub C);
+    // Explicit async-trait expansion keeps this target independent of a direct
+    // async-trait dependency. Real libp2p still owns behaviour/events/request IDs.
+    impl<C: Codec> crate::transport_libp2p::request_response::Codec for Adapter<C> {
+        type Protocol = C::Protocol;
+        type Request = C::Request;
+        type Response = C::Response;
+        fn read_request<'a, 'b, 'c, 'async_trait, T>(
+            &'a mut self, p: &'b Self::Protocol, io: &'c mut T,
+        ) -> Pin<Box<dyn Future<Output = io::Result<Self::Request>> + Send + 'async_trait>>
+        where T: AsyncRead + Unpin + Send + 'async_trait,
+              'a: 'async_trait, 'b: 'async_trait, 'c: 'async_trait, Self: 'async_trait,
+        {
+            // Construct before boxing: Protocol only needs Send, not Sync.
+            Box::pin(self.0.read_request(p, io))
+        }
+        fn read_response<'a, 'b, 'c, 'async_trait, T>(
+            &'a mut self, p: &'b Self::Protocol, io: &'c mut T,
+        ) -> Pin<Box<dyn Future<Output = io::Result<Self::Response>> + Send + 'async_trait>>
+        where T: AsyncRead + Unpin + Send + 'async_trait,
+              'a: 'async_trait, 'b: 'async_trait, 'c: 'async_trait, Self: 'async_trait,
+        {
+            // Construct before boxing: Protocol only needs Send, not Sync.
+            Box::pin(self.0.read_response(p, io))
+        }
+        fn write_request<'a, 'b, 'c, 'async_trait, T>(
+            &'a mut self, p: &'b Self::Protocol, io: &'c mut T, value: Self::Request,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'async_trait>>
+        where T: AsyncWrite + Unpin + Send + 'async_trait,
+              'a: 'async_trait, 'b: 'async_trait, 'c: 'async_trait, Self: 'async_trait,
+        {
+            // Construct before boxing: Protocol only needs Send, not Sync.
+            Box::pin(self.0.write_request(p, io, value))
+        }
+        fn write_response<'a, 'b, 'c, 'async_trait, T>(
+            &'a mut self, p: &'b Self::Protocol, io: &'c mut T, value: Self::Response,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'async_trait>>
+        where T: AsyncWrite + Unpin + Send + 'async_trait,
+              'a: 'async_trait, 'b: 'async_trait, 'c: 'async_trait, Self: 'async_trait,
+        {
+            // Construct before boxing: Protocol only needs Send, not Sync.
+            Box::pin(self.0.write_response(p, io, value))
+        }
+    }
+    pub struct Behaviour<C: Codec + Clone + 'static>(crate::transport_libp2p::request_response::Behaviour<Adapter<C>>);
+    impl<C: Codec + Clone + 'static> Behaviour<C> {
+        pub fn with_codec<I>(codec: C, protocols: I, cfg: Config) -> Self
+        where I: IntoIterator<Item = (C::Protocol, ProtocolSupport)> {
+            Self(crate::transport_libp2p::request_response::Behaviour::with_codec(Adapter(codec), protocols, cfg))
+        }
+    }
+    impl<C: Codec + Clone + 'static> std::ops::Deref for Behaviour<C> {
+        type Target = crate::transport_libp2p::request_response::Behaviour<Adapter<C>>;
+        fn deref(&self) -> &Self::Target { &self.0 }
+    }
+    impl<C: Codec + Clone + 'static> std::ops::DerefMut for Behaviour<C> {
+        fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
+    }
+}
+
+
 use futures::executor::block_on;
 use futures::io::Cursor;
 use libfuzzer_sys::fuzz_target;

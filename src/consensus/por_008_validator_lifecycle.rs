@@ -203,6 +203,9 @@ impl ValidatorMeta {
     }
 
     /// True iff the validator is still within its canonical lease at `height`.
+    /// Disconnects and elapsed wall time do not change canonical membership.
+    /// Round rotation must make progress while these offline leases remain valid.
+    /// The last eligible height is inclusive; expiration is at expiry + 1.
     #[must_use]
     pub fn within_lease_at(&self, height: u64, cfg: ValidatorLifecycleConfig) -> bool {
         height <= self.lease_expiry_height(cfg)
@@ -304,19 +307,17 @@ impl ValidatorMeta {
     pub fn mark_exit(&mut self, wallet: &str, height: u64) -> Result<bool, ErrorDetection> {
         self.validate_invariants(wallet)?;
 
-        match self.exit_height {
-            None => {
-                self.exit_height = Some(height);
-                self.validate_invariants(wallet)?;
-                Ok(true)
-            }
-            Some(prev) if height < prev => {
-                self.exit_height = Some(height);
-                self.validate_invariants(wallet)?;
-                Ok(true)
-            }
-            Some(_) => Ok(false),
+        if self.exit_height.is_some_and(|prev| height >= prev) {
+            return Ok(false);
         }
+
+        // Validate the proposed exit before changing the live record. An Err
+        // must leave both a first exit and an earlier-exit update unchanged.
+        let mut candidate = self.clone();
+        candidate.exit_height = Some(height);
+        candidate.validate_invariants(wallet)?;
+        *self = candidate;
+        Ok(true)
     }
 }
 

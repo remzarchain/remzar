@@ -275,8 +275,8 @@ fn global_config_013_base58_alphabet_is_canonical_unique_vector() -> TestResult 
 
 #[test]
 fn global_config_014_block_size_and_buffer_vectors_are_exact() -> TestResult {
-    assert_eq!(GlobalConfiguration::MAX_BLOCK_SIZE, 2_097_152);
-    assert_eq!(GlobalConfiguration::TRANSACTION_BUFFER_LIMIT, 2_097_152);
+    assert_eq!(GlobalConfiguration::MAX_BLOCK_SIZE, 4_194_304);
+    assert_eq!(GlobalConfiguration::TRANSACTION_BUFFER_LIMIT, 4_194_304);
     assert_eq!(GlobalConfiguration::BLOCK_OVERHEAD_RESERVE, 16_384);
     assert_eq!(GlobalConfiguration::MAX_TXS_PER_BLOCK, 7_500);
     assert_eq!(GlobalConfiguration::MAX_BATCH_SERIALIZED_OVERHEAD, 2_048);
@@ -328,10 +328,10 @@ fn global_config_016_economic_supply_vectors_are_consistent() -> TestResult {
 #[test]
 fn global_config_017_reward_reduction_sequence_exact_vector() -> TestResult {
     let expected = [
-        checked_mul_u64(20, UNIT_DIVISOR)?,
+        checked_mul_u64(50, UNIT_DIVISOR)?,
+        checked_mul_u64(25, UNIT_DIVISOR)?,
         checked_mul_u64(10, UNIT_DIVISOR)?,
         checked_mul_u64(5, UNIT_DIVISOR)?,
-        checked_mul_u64(2, UNIT_DIVISOR)?,
         UNIT_DIVISOR,
     ];
 
@@ -339,7 +339,7 @@ fn global_config_017_reward_reduction_sequence_exact_vector() -> TestResult {
 
     assert_eq!(
         GlobalConfiguration::INITIAL_BLOCK_REWARD,
-        checked_mul_u64(20, UNIT_DIVISOR)?
+        checked_mul_u64(50, UNIT_DIVISOR)?
     );
     assert_eq!(GlobalConfiguration::STABILIZED_BLOCK_REWARD, UNIT_DIVISOR);
     assert_eq!(
@@ -363,7 +363,7 @@ fn global_config_018_cumulative_reward_sequence_matches_formula() -> TestResult 
     assert_eq!(
         GlobalConfiguration::CUMULATIVE_REWARD_SEQUENCE,
         checked_mul_u64(
-            checked_mul_u64(38, GlobalConfiguration::HALVING_INTERVAL_BLOCKS)?,
+            checked_mul_u64(91, GlobalConfiguration::HALVING_INTERVAL_BLOCKS)?,
             UNIT_DIVISOR,
         )?
     );
@@ -421,8 +421,9 @@ fn global_config_021_total_reward_blocks_matches_formula() -> TestResult {
         GlobalConfiguration::HALVING_INTERVAL_BLOCKS,
     )?;
 
+    // The rewardless genesis height is already inside the ladder.
     let expected = checked_add_u64(
-        checked_add_u64(GlobalConfiguration::REWARDLESS_PREFIX_BLOCKS, ladder_blocks)?,
+        ladder_blocks,
         GlobalConfiguration::BLOCKS_FOR_STABILIZED_REWARD,
     )?;
 
@@ -453,7 +454,7 @@ fn global_config_023_validator_activation_delay_matches_seconds_formula() -> Tes
         GlobalConfiguration::VALIDATOR_ACTIVATION_DELAY_BLOCKS,
         expected
     );
-    assert_eq!(GlobalConfiguration::VALIDATOR_ACTIVATION_DELAY_BLOCKS, 1);
+    assert_eq!(GlobalConfiguration::VALIDATOR_ACTIVATION_DELAY_BLOCKS, 2);
     Ok(())
 }
 
@@ -1005,7 +1006,7 @@ fn global_config_050_block_payload_capacity_after_overhead_is_positive() -> Test
 
     assert!(payload_capacity > 0);
     assert!(payload_capacity < max_block_size);
-    assert_eq!(payload_capacity, 2_080_768);
+    assert_eq!(payload_capacity, 4_177_920);
     Ok(())
 }
 
@@ -1054,12 +1055,9 @@ fn global_config_054_block_and_puzzle_intervals_are_sane_for_fast_failover() -> 
 }
 
 #[test]
-fn global_config_055_activation_warmup_matches_single_block_slot() -> TestResult {
-    assert_eq!(
-        GlobalConfiguration::ACTIVATION_WARMUP_SECS,
-        GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS
-    );
-    assert_eq!(GlobalConfiguration::VALIDATOR_ACTIVATION_DELAY_BLOCKS, 1);
+fn global_config_055_activation_warmup_spans_two_block_slots() -> TestResult {
+    assert_eq!(GlobalConfiguration::ACTIVATION_WARMUP_SECS, 30);
+    assert_eq!(GlobalConfiguration::VALIDATOR_ACTIVATION_DELAY_BLOCKS, 2);
     Ok(())
 }
 
@@ -1068,14 +1066,14 @@ fn global_config_056_quarantine_and_epoch_slot_bounds_are_sane() -> TestResult {
     assert_condition(GlobalConfiguration::QUARANTINE_BLOCKS > 0);
     assert_condition(GlobalConfiguration::EPOCH_SLOTS > 0);
     assert_condition(GlobalConfiguration::QUARANTINE_BLOCKS < GlobalConfiguration::EPOCH_SLOTS);
-    assert_eq!(GlobalConfiguration::QUARANTINE_BLOCKS, 4);
+    assert_eq!(GlobalConfiguration::QUARANTINE_BLOCKS, 6);
     assert_eq!(GlobalConfiguration::EPOCH_SLOTS, 60);
     Ok(())
 }
 
 #[test]
 fn global_config_057_heartbeat_interval_and_canonical_lease_are_aggressive_vectors() -> TestResult {
-    assert_eq!(GlobalConfiguration::CANONICAL_RENEW_INTERVAL_BLOCKS, 10);
+    assert_eq!(GlobalConfiguration::CANONICAL_RENEW_INTERVAL_BLOCKS, 15);
     assert_eq!(
         GlobalConfiguration::CANONICAL_LEASE_BLOCKS,
         GlobalConfiguration::CANONICAL_RENEW_INTERVAL_BLOCKS
@@ -1086,12 +1084,12 @@ fn global_config_057_heartbeat_interval_and_canonical_lease_are_aggressive_vecto
 
 #[test]
 fn global_config_058_failover_timing_exact_vector_values_match_design() -> TestResult {
-    assert_eq!(GlobalConfiguration::FAILOVER_BUILD_SLACK_SECS, 5);
-    assert_eq!(GlobalConfiguration::FAILOVER_LEADER_GRACE_SECS, 5);
-    assert_eq!(GlobalConfiguration::FAILOVER_SLACK_SECS, 10);
-    assert_eq!(GlobalConfiguration::FAILOVER_WINDOW_SECS, 12);
-    assert_eq!(GlobalConfiguration::SLOT_GOSSIP_BUFFER_SECS, 6);
-    assert_eq!(GlobalConfiguration::FAILOVER_PROPOSAL_DEADLINE_SECS, 24);
+    assert_eq!(GlobalConfiguration::FAILOVER_BUILD_SLACK_SECS, 4);
+    assert_eq!(GlobalConfiguration::FAILOVER_LEADER_GRACE_SECS, 3);
+    assert_eq!(GlobalConfiguration::FAILOVER_SLACK_SECS, 7);
+    assert_eq!(GlobalConfiguration::FAILOVER_WINDOW_SECS, 9);
+    assert_eq!(GlobalConfiguration::SLOT_GOSSIP_BUFFER_SECS, 2);
+    assert_eq!(GlobalConfiguration::FAILOVER_PROPOSAL_DEADLINE_SECS, 18);
     Ok(())
 }
 
@@ -1109,7 +1107,7 @@ fn global_config_059_failover_rounds_fit_exactly_before_gossip_tail() -> TestRes
         .ok_or_else(|| "failover consumed more than proposal deadline".to_string())?;
 
     assert_eq!(proposal_margin, 0);
-    assert_eq!(GlobalConfiguration::SLOT_GOSSIP_BUFFER_SECS, 6);
+    assert_eq!(GlobalConfiguration::SLOT_GOSSIP_BUFFER_SECS, 2);
     assert_eq!(
         checked_add_u64(
             GlobalConfiguration::FAILOVER_PROPOSAL_DEADLINE_SECS,
@@ -1139,7 +1137,7 @@ fn global_config_061_rewardless_prefix_and_reward_delay_only_skip_genesis() -> T
 }
 
 #[test]
-fn global_config_062_reward_sequence_sum_is_exactly_38_remzar() -> TestResult {
+fn global_config_062_reward_sequence_sum_is_exactly_91_remzar() -> TestResult {
     let mut reward_sum_micro = 0_u64;
 
     for reward in GlobalConfiguration::REWARD_REDUCTION_SEQUENCE {
@@ -1147,7 +1145,7 @@ fn global_config_062_reward_sequence_sum_is_exactly_38_remzar() -> TestResult {
     }
 
     assert_eq!(reward_sum_micro.rem_euclid(UNIT_DIVISOR), 0);
-    assert_eq!(reward_sum_micro.div_euclid(UNIT_DIVISOR), 38);
+    assert_eq!(reward_sum_micro.div_euclid(UNIT_DIVISOR), 91);
     Ok(())
 }
 
@@ -1312,10 +1310,10 @@ fn global_config_073_user_chain_directory_and_format_vectors_are_stable() -> Tes
 }
 
 #[test]
-fn global_config_074_default_user_chain_buffer_is_twice_main_block_size() -> TestResult {
+fn global_config_074_default_user_chain_buffer_matches_main_block_size() -> TestResult {
     assert_eq!(
         GlobalConfiguration::DEFAULT_USER_CHAIN_TX_BUFFER_LIMIT,
-        checked_mul_u64(2, GlobalConfiguration::MAX_BLOCK_SIZE)?
+        GlobalConfiguration::MAX_BLOCK_SIZE
     );
     assert_eq!(
         GlobalConfiguration::DEFAULT_USER_CHAIN_BLOCK_SIZE,
@@ -1566,10 +1564,10 @@ fn global_config_090_stabilized_remaining_supply_is_exactly_divisible_by_stabili
 
 #[test]
 fn global_config_091_total_reward_blocks_has_expected_exact_vector_value() -> TestResult {
-    assert_eq!(GlobalConfiguration::TOTAL_REWARD_BLOCKS, 183_500_021);
+    assert_eq!(GlobalConfiguration::TOTAL_REWARD_BLOCKS, 157_000_050);
     assert_eq!(
         GlobalConfiguration::BLOCKS_FOR_STABILIZED_REWARD,
-        181_000_020
+        154_500_050
     );
     Ok(())
 }

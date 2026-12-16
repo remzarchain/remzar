@@ -191,14 +191,14 @@ fn assert_console_is_lazy_without_blockchain_db(opts: &NodeOpts) {
 
 fn minted_line(height: u64) -> String {
     format!(
-        "2026-03-01T00:00:00Z  minted:  >   | block: {height} | txs: 2 | reward: 1/199 | hash: {}",
+        "2026-03-01T00:00:00Z  minted:    >  | block: {height} | txs:    2 | reward: 1/199 | hash: {}",
         "a".repeat(128)
     )
 }
 
 fn accepted_line(height: u64) -> String {
     format!(
-        "2026-03-01T00:00:00Z  accepted:  <  | block: {height} | txs: 3 | reward: 2/198 | hash: {}",
+        "2026-03-01T00:00:00Z  accepted:  <  | block: {height} | txs:    3 | reward: 2/198 | hash: {}",
         "b".repeat(128)
     )
 }
@@ -1728,7 +1728,7 @@ fn test_96_fuzz_like_varied_hash_lengths_are_delivered_exactly() {
 
     for len in hash_lengths {
         bus.publish_live_chain_line(format!(
-            "2026-03-01T00:00:00Z  minted:  >   | block: 96 | txs: 0 | reward: 0/0 | hash: {}",
+            "2026-03-01T00:00:00Z  minted:    >  | block: 96 | txs:    0 | reward: 0/0 | hash: {}",
             "f".repeat(len)
         ));
     }
@@ -1737,7 +1737,7 @@ fn test_96_fuzz_like_varied_hash_lengths_are_delivered_exactly() {
         assert_eq!(
             receive_one(&mut rx, "receive hash length vector"),
             format!(
-                "2026-03-01T00:00:00Z  minted:  >   | block: 96 | txs: 0 | reward: 0/0 | hash: {}",
+                "2026-03-01T00:00:00Z  minted:    >  | block: 96 | txs:    0 | reward: 0/0 | hash: {}",
                 "f".repeat(len)
             )
         );
@@ -1851,5 +1851,129 @@ fn test_100_final_bus_load_threads_vectors_and_lazy_console_all_work() {
     assert_eq!(
         receive_one(&mut rx, "receive final after lazy console"),
         "final after lazy console"
+    );
+}
+
+// Run the public console menu in an isolated copy of this test process. The parent
+// supplies stdin and captures stdout so the tests also cover the private renderers.
+fn check_console_count(name: &str, live: bool, minted: bool, input: &str, expected: &str) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const CHILD: &str = "REMZAR_CONSOLE_ALIGNMENT_CHILD";
+    let timestamp = "2026-03-01T00:00:00Z";
+    let action = if minted {
+        "minted:    >"
+    } else {
+        "accepted:  <"
+    };
+
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        let temp = TempTree::new(name);
+        let opts = make_node_opts(&temp.root);
+        let bus = ConsoleBus::new();
+        let line = format!(
+            "{timestamp}  {action}  | block: 41 | txs: {input} | reward: 50/199 | hash: abc"
+        );
+        if live {
+            let publisher = bus.clone();
+            thread::spawn(move || {
+                while publisher.live_chain_tx.receiver_count() == 0 {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                publisher.publish_live_chain_line(line);
+            });
+        } else {
+            bus.publish_live_chain_line(line);
+        }
+        BlockchainConsoleView::new(bus).run_blocking(&opts).unwrap();
+        return;
+    }
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, name)
+        .env("NO_COLOR", "1")
+        .env("CLICOLOR_FORCE", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input_pipe = child.stdin.take().unwrap();
+    writeln!(input_pipe, "{}", if live { "1" } else { "2" }).unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let reader = thread::spawn(move || {
+        let mut output = String::new();
+        let mut input_pipe = Some(input_pipe);
+        for row in BufReader::new(stdout).lines() {
+            let row = row.unwrap();
+            // EOF returns the live view and then its enclosing menu, even when
+            // the count itself was formatted incorrectly.
+            if row.contains("| hash:") {
+                drop(input_pipe.take());
+            }
+            output.push_str(&row);
+            output.push('\n');
+        }
+        output
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("console timed out: {}", reader.join().unwrap());
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let output = reader.join().unwrap();
+    assert!(status.success(), "console child failed: {output}");
+    let prefix = if live {
+        format!("{timestamp}  {action}  | block: 41")
+    } else {
+        format!("Block #41 | time: {timestamp}")
+    };
+    let row = format!("{prefix} | txs: {expected} | reward: 50/199 | hash: abc");
+    assert!(output.contains(&row), "expected {row:?} in {output:?}");
+}
+
+#[test]
+fn test_101_minted_single_digit() {
+    check_console_count("test_101_minted_single_digit", true, true, "3", "   3");
+}
+
+#[test]
+fn test_102_accepted_two_digits_already_padded() {
+    check_console_count(
+        "test_102_accepted_two_digits_already_padded",
+        true,
+        false,
+        "  11",
+        "  11",
+    );
+}
+
+#[test]
+fn test_103_compact_three_digits() {
+    check_console_count("test_103_compact_three_digits", false, false, "123", " 123");
+}
+
+#[test]
+fn test_104_live_four_digits() {
+    check_console_count("test_104_live_four_digits", true, false, "9999", "9999");
+}
+
+#[test]
+fn test_105_compact_above_width_preserved() {
+    check_console_count(
+        "test_105_compact_above_width_preserved",
+        false,
+        true,
+        "12345",
+        "12345",
     );
 }

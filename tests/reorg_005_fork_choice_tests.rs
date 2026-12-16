@@ -990,9 +990,15 @@ fn test_041_apply_noop_plan_calls_no_callbacks_vector() -> TestResult {
 
 #[test]
 fn test_042_apply_attach_only_updates_tip_and_mapping_vector() -> TestResult {
-    let (fork, block_index, chain_view, _db) =
+    let (fork, block_index, chain_view, db) =
         default_fixture("test_042_apply_attach_only_updates_tip_and_mapping_vector")?;
     let genesis = make_block(0, [0u8; 64], 4200)?;
+    store_canonical_chain(
+        &block_index,
+        &chain_view,
+        &db,
+        std::slice::from_ref(&genesis),
+    )?;
     let child = make_block(1, genesis.block_hash, 4201)?;
 
     store_block_with_status(&block_index, &child, ForkBlockStatus::SideBranch)?;
@@ -1023,9 +1029,15 @@ fn test_042_apply_attach_only_updates_tip_and_mapping_vector() -> TestResult {
 
 #[test]
 fn test_043_apply_attach_only_marks_meta_canonical_vector() -> TestResult {
-    let (fork, block_index, _chain_view, _db) =
+    let (fork, block_index, chain_view, db) =
         default_fixture("test_043_apply_attach_only_marks_meta_canonical_vector")?;
     let genesis = make_block(0, [0u8; 64], 4300)?;
+    store_canonical_chain(
+        &block_index,
+        &chain_view,
+        &db,
+        std::slice::from_ref(&genesis),
+    )?;
     let child = make_block(1, genesis.block_hash, 4301)?;
 
     store_block_with_status(&block_index, &child, ForkBlockStatus::SideBranch)?;
@@ -1145,9 +1157,15 @@ fn test_045_apply_detach_and_attach_callbacks_order_vector() -> TestResult {
 
 #[test]
 fn test_046_apply_reorg_missing_attach_block_errors_vector() -> TestResult {
-    let (fork, _block_index, _chain_view, _db) =
+    let (fork, block_index, chain_view, db) =
         default_fixture("test_046_apply_reorg_missing_attach_block_errors_vector")?;
     let genesis = make_block(0, [0u8; 64], 4600)?;
+    store_canonical_chain(
+        &block_index,
+        &chain_view,
+        &db,
+        std::slice::from_ref(&genesis),
+    )?;
     let missing_hash = deterministic_hash(4601);
     let fake_tip = make_block(1, genesis.block_hash, 4602)?;
 
@@ -1168,9 +1186,15 @@ fn test_046_apply_reorg_missing_attach_block_errors_vector() -> TestResult {
 
 #[test]
 fn test_047_apply_reorg_attach_height_mismatch_errors_vector() -> TestResult {
-    let (fork, block_index, _chain_view, _db) =
+    let (fork, block_index, chain_view, db) =
         default_fixture("test_047_apply_reorg_attach_height_mismatch_errors_vector")?;
     let genesis = make_block(0, [0u8; 64], 4700)?;
+    store_canonical_chain(
+        &block_index,
+        &chain_view,
+        &db,
+        std::slice::from_ref(&genesis),
+    )?;
     let child = make_block(1, genesis.block_hash, 4701)?;
 
     store_block_with_status(&block_index, &child, ForkBlockStatus::SideBranch)?;
@@ -1220,15 +1244,23 @@ fn test_048_apply_reorg_revert_callback_error_propagates_vector() -> TestResult 
         |_h, _hash| Ok(()),
     );
 
-    assert_blockchain_error(result);
+    assert!(
+        matches!(result, Err(ErrorDetection::BlockchainError { ref details }) if details == "revert failure")
+    );
     Ok(())
 }
 
 #[test]
 fn test_049_apply_reorg_apply_callback_error_propagates_vector() -> TestResult {
-    let (fork, block_index, _chain_view, _db) =
+    let (fork, block_index, chain_view, db) =
         default_fixture("test_049_apply_reorg_apply_callback_error_propagates_vector")?;
     let genesis = make_block(0, [0u8; 64], 4900)?;
+    store_canonical_chain(
+        &block_index,
+        &chain_view,
+        &db,
+        std::slice::from_ref(&genesis),
+    )?;
     let child = make_block(1, genesis.block_hash, 4901)?;
 
     store_block_with_status(&block_index, &child, ForkBlockStatus::SideBranch)?;
@@ -1254,15 +1286,23 @@ fn test_049_apply_reorg_apply_callback_error_propagates_vector() -> TestResult {
         },
     );
 
-    assert_blockchain_error(result);
+    assert!(
+        matches!(result, Err(ErrorDetection::BlockchainError { ref details }) if details == "apply failure")
+    );
     Ok(())
 }
 
 #[test]
 fn test_050_apply_reorg_updates_latest_block_projection_vector() -> TestResult {
-    let (fork, block_index, _chain_view, db) =
+    let (fork, block_index, chain_view, db) =
         default_fixture("test_050_apply_reorg_updates_latest_block_projection_vector")?;
     let genesis = make_block(0, [0u8; 64], 5000)?;
+    store_canonical_chain(
+        &block_index,
+        &chain_view,
+        &db,
+        std::slice::from_ref(&genesis),
+    )?;
     let child = make_block(1, genesis.block_hash, 5001)?;
 
     store_block_with_status(&block_index, &child, ForkBlockStatus::SideBranch)?;
@@ -1329,9 +1369,15 @@ fn test_051_apply_reorg_deletes_old_canonical_hash_slots_vector() -> TestResult 
 
 #[test]
 fn test_052_apply_reorg_sets_tip_after_attach_vector() -> TestResult {
-    let (fork, block_index, _chain_view, _db) =
+    let (fork, block_index, chain_view, db) =
         default_fixture("test_052_apply_reorg_sets_tip_after_attach_vector")?;
     let genesis = make_block(0, [0u8; 64], 5200)?;
+    store_canonical_chain(
+        &block_index,
+        &chain_view,
+        &db,
+        std::slice::from_ref(&genesis),
+    )?;
     let child = make_block(1, genesis.block_hash, 5201)?;
 
     store_block_with_status(&block_index, &child, ForkBlockStatus::SideBranch)?;
@@ -1348,14 +1394,22 @@ fn test_052_apply_reorg_sets_tip_after_attach_vector() -> TestResult {
     );
 
     fork.apply_reorg(&plan, |_h, _hash| Ok(()), |_h, _hash| Ok(()))?;
+    assert_eq!(chain_view.get_tip_hash()?, Some(child.block_hash));
+    assert_eq!(chain_view.get_tip_height()?, Some(1));
     Ok(())
 }
 
 #[test]
 fn test_053_apply_reorg_preserves_attached_block_hash_index_vector() -> TestResult {
-    let (fork, block_index, _chain_view, _db) =
+    let (fork, block_index, chain_view, db) =
         default_fixture("test_053_apply_reorg_preserves_attached_block_hash_index_vector")?;
     let genesis = make_block(0, [0u8; 64], 5300)?;
+    store_canonical_chain(
+        &block_index,
+        &chain_view,
+        &db,
+        std::slice::from_ref(&genesis),
+    )?;
     let child = make_block(1, genesis.block_hash, 5301)?;
 
     store_block_with_status(&block_index, &child, ForkBlockStatus::SideBranch)?;
@@ -1379,39 +1433,57 @@ fn test_053_apply_reorg_preserves_attached_block_hash_index_vector() -> TestResu
 
 #[test]
 fn test_054_apply_reorg_detach_without_meta_still_calls_revert_vector() -> TestResult {
-    let (fork, _block_index, _chain_view, _db) =
-        default_fixture("test_054_apply_reorg_detach_without_meta_still_calls_revert_vector")?;
-    let hash = deterministic_hash(54);
-    let plan = ReorgPlan {
-        old_tip_height: 1,
-        old_tip_hash: hash,
-        new_tip_height: 0,
-        new_tip_hash: hash,
-        common_ancestor_height: 0,
-        common_ancestor_hash: hash,
-        detach: vec![ReorgStep { height: 1, hash }],
-        attach: Vec::new(),
-    };
-    let mut reverted = Vec::new();
-
+    let (fork, block_index, chain_view, db) = default_fixture("detach_54")?;
+    let canonical = make_linear_chain(2, 5400)?;
+    let genesis = block_at(&canonical, 0)?;
+    for block in &canonical {
+        block_index.put_block(block)?; // No fork metadata is installed.
+        db.store_latest_block(&block.serialize_for_storage()?, block.metadata.index)?;
+        chain_view.set_hash_at_height(block.metadata.index, &block.block_hash)?;
+    }
+    let tip = last_block(&canonical)?;
+    chain_view.set_tip(&tip.block_hash, tip.metadata.index)?;
+    let detach = canonical
+        .iter()
+        .skip(1)
+        .rev()
+        .map(|b| ReorgStep {
+            height: b.metadata.index,
+            hash: b.block_hash,
+        })
+        .collect();
+    let plan = simple_plan(tip, genesis, genesis, detach, Vec::new());
+    let mut seen = Vec::new();
     fork.apply_reorg(
         &plan,
-        |h, step_hash| {
-            reverted.push((h, step_hash));
+        |h, hash| {
+            seen.push((h, hash));
             Ok(())
         },
         |_h, _hash| Ok(()),
     )?;
-
-    assert_eq!(reverted, vec![(1, hash)]);
+    let expected: Vec<_> = canonical
+        .iter()
+        .skip(1)
+        .rev()
+        .map(|b| (b.metadata.index, b.block_hash))
+        .collect();
+    assert_eq!(seen, expected);
+    assert_eq!(chain_view.get_tip_hash()?, Some(genesis.block_hash));
     Ok(())
 }
 
 #[test]
 fn test_055_apply_reorg_attach_without_meta_still_applies_block_vector() -> TestResult {
-    let (fork, block_index, chain_view, _db) =
+    let (fork, block_index, chain_view, db) =
         default_fixture("test_055_apply_reorg_attach_without_meta_still_applies_block_vector")?;
     let genesis = make_block(0, [0u8; 64], 5500)?;
+    store_canonical_chain(
+        &block_index,
+        &chain_view,
+        &db,
+        std::slice::from_ref(&genesis),
+    )?;
     let child = make_block(1, genesis.block_hash, 5501)?;
 
     block_index.put_block(&child)?;
@@ -1441,9 +1513,15 @@ fn test_055_apply_reorg_attach_without_meta_still_applies_block_vector() -> Test
 
 #[test]
 fn test_056_apply_reorg_multiple_attach_sets_all_mappings_vector() -> TestResult {
-    let (fork, block_index, chain_view, _db) =
+    let (fork, block_index, chain_view, db) =
         default_fixture("test_056_apply_reorg_multiple_attach_sets_all_mappings_vector")?;
     let genesis = make_block(0, [0u8; 64], 5600)?;
+    store_canonical_chain(
+        &block_index,
+        &chain_view,
+        &db,
+        std::slice::from_ref(&genesis),
+    )?;
     let child1 = make_block(1, genesis.block_hash, 5601)?;
     let child2 = make_block(2, child1.block_hash, 5602)?;
 
@@ -1482,9 +1560,15 @@ fn test_056_apply_reorg_multiple_attach_sets_all_mappings_vector() -> TestResult
 
 #[test]
 fn test_057_apply_reorg_multiple_attach_marks_all_canonical_vector() -> TestResult {
-    let (fork, block_index, _chain_view, _db) =
+    let (fork, block_index, chain_view, db) =
         default_fixture("test_057_apply_reorg_multiple_attach_marks_all_canonical_vector")?;
     let genesis = make_block(0, [0u8; 64], 5700)?;
+    store_canonical_chain(
+        &block_index,
+        &chain_view,
+        &db,
+        std::slice::from_ref(&genesis),
+    )?;
     let child1 = make_block(1, genesis.block_hash, 5701)?;
     let child2 = make_block(2, child1.block_hash, 5702)?;
 
@@ -1563,9 +1647,15 @@ fn test_058_apply_reorg_detach_marks_all_detached_side_branch_vector() -> TestRe
 
 #[test]
 fn test_059_apply_reorg_callback_receives_hashes_exactly_vector() -> TestResult {
-    let (fork, block_index, _chain_view, _db) =
+    let (fork, block_index, chain_view, db) =
         default_fixture("test_059_apply_reorg_callback_receives_hashes_exactly_vector")?;
     let genesis = make_block(0, [0u8; 64], 5900)?;
+    store_canonical_chain(
+        &block_index,
+        &chain_view,
+        &db,
+        std::slice::from_ref(&genesis),
+    )?;
     let child = make_block(1, genesis.block_hash, 5901)?;
 
     store_block_with_status(&block_index, &child, ForkBlockStatus::SideBranch)?;
@@ -1597,12 +1687,16 @@ fn test_059_apply_reorg_callback_receives_hashes_exactly_vector() -> TestResult 
 }
 
 #[test]
-fn test_060_apply_reorg_can_attach_height_zero_block_vector() -> TestResult {
-    let (fork, block_index, chain_view, _db) =
-        default_fixture("test_060_apply_reorg_can_attach_height_zero_block_vector")?;
+fn test_060_apply_reorg_rejects_genesis_reattachment_vector() -> TestResult {
+    let (fork, block_index, chain_view, db) =
+        default_fixture("test_060_apply_reorg_rejects_genesis_reattachment_vector")?;
     let genesis = make_block(0, [0u8; 64], 6000)?;
-
-    store_block_with_status(&block_index, &genesis, ForkBlockStatus::SideBranch)?;
+    store_canonical_chain(
+        &block_index,
+        &chain_view,
+        &db,
+        std::slice::from_ref(&genesis),
+    )?;
 
     let plan = simple_plan(
         &genesis,
@@ -1615,7 +1709,7 @@ fn test_060_apply_reorg_can_attach_height_zero_block_vector() -> TestResult {
         }],
     );
 
-    fork.apply_reorg(&plan, |_h, _hash| Ok(()), |_h, _hash| Ok(()))?;
+    assert_blockchain_error(fork.apply_reorg(&plan, |_h, _hash| Ok(()), |_h, _hash| Ok(())));
 
     assert_eq!(
         required(chain_view.get_hash_at_height(0)?, "genesis mapping")?,
@@ -1777,31 +1871,30 @@ fn test_066_property_apply_reorg_multiple_noop_plans() -> TestResult {
 #[test]
 fn test_067_property_apply_reorg_attach_many_single_blocks() -> TestResult {
     for height in 1u64..6u64 {
-        let label = format!("test_067_property_apply_reorg_attach_many_single_blocks_{height}");
-        let (fork, block_index, chain_view, _db) = default_fixture(&label)?;
-        let genesis = make_block(0, [0u8; 64], 6700)?;
-        let child = make_block(height, genesis.block_hash, 6700u64.saturating_add(height))?;
-
+        let (fork, block_index, chain_view, db) =
+            default_fixture(&format!("single_attach_67_{height}"))?;
+        let prefix = make_linear_chain(height, 6700)?;
+        store_canonical_chain(&block_index, &chain_view, &db, &prefix)?;
+        let parent = last_block(&prefix)?;
+        let child = make_block(height, parent.block_hash, 6700 + height)?;
         store_block_with_status(&block_index, &child, ForkBlockStatus::SideBranch)?;
-
         let plan = simple_plan(
-            &genesis,
+            parent,
             &child,
-            &genesis,
+            parent,
             Vec::new(),
             vec![ReorgStep {
                 height,
                 hash: child.block_hash,
             }],
         );
-
         fork.apply_reorg(&plan, |_h, _hash| Ok(()), |_h, _hash| Ok(()))?;
         assert_eq!(
-            required(chain_view.get_hash_at_height(height)?, "attached height")?,
-            child.block_hash
+            chain_view.get_hash_at_height(height)?,
+            Some(child.block_hash)
         );
+        assert_eq!(chain_view.get_tip_hash()?, Some(child.block_hash));
     }
-
     Ok(())
 }
 
@@ -2029,11 +2122,16 @@ fn test_075_adversarial_zero_depth_bound_refuses_non_extension_reorg_vector() ->
 
 #[test]
 fn test_076_adversarial_apply_attach_block_height_zero_mismatch_errors_vector() -> TestResult {
-    let (fork, block_index, _chain_view, _db) = default_fixture(
+    let (fork, block_index, chain_view, db) = default_fixture(
         "test_076_adversarial_apply_attach_block_height_zero_mismatch_errors_vector",
     )?;
     let genesis = make_block(0, [0u8; 64], 7600)?;
-    store_block_with_status(&block_index, &genesis, ForkBlockStatus::SideBranch)?;
+    store_canonical_chain(
+        &block_index,
+        &chain_view,
+        &db,
+        std::slice::from_ref(&genesis),
+    )?;
 
     let plan = simple_plan(
         &genesis,
@@ -2052,20 +2150,27 @@ fn test_076_adversarial_apply_attach_block_height_zero_mismatch_errors_vector() 
 
 #[test]
 fn test_077_adversarial_apply_reorg_revert_error_stops_before_attach_vector() -> TestResult {
-    let (fork, block_index, _chain_view, _db) = default_fixture(
+    let (fork, block_index, chain_view, db) = default_fixture(
         "test_077_adversarial_apply_reorg_revert_error_stops_before_attach_vector",
     )?;
     let genesis = make_block(0, [0u8; 64], 7700)?;
+    let old = make_block(1, genesis.block_hash, 7799)?;
+    store_canonical_chain(
+        &block_index,
+        &chain_view,
+        &db,
+        &[genesis.clone(), old.clone()],
+    )?;
     let child = make_block(1, genesis.block_hash, 7701)?;
     store_block_with_status(&block_index, &child, ForkBlockStatus::SideBranch)?;
 
     let plan = simple_plan(
-        &genesis,
+        &old,
         &child,
         &genesis,
         vec![ReorgStep {
             height: 1,
-            hash: deterministic_hash(7799),
+            hash: old.block_hash,
         }],
         vec![ReorgStep {
             height: 1,
@@ -2087,16 +2192,24 @@ fn test_077_adversarial_apply_reorg_revert_error_stops_before_attach_vector() ->
         },
     );
 
-    assert_blockchain_error(result);
+    assert!(
+        matches!(result, Err(ErrorDetection::BlockchainError { ref details }) if details == "stop before attach")
+    );
     assert_eq!(apply_count, 0);
     Ok(())
 }
 
 #[test]
 fn test_078_adversarial_apply_reorg_apply_error_after_first_attach_vector() -> TestResult {
-    let (fork, block_index, _chain_view, _db) =
+    let (fork, block_index, chain_view, db) =
         default_fixture("test_078_adversarial_apply_reorg_apply_error_after_first_attach_vector")?;
     let genesis = make_block(0, [0u8; 64], 7800)?;
+    store_canonical_chain(
+        &block_index,
+        &chain_view,
+        &db,
+        std::slice::from_ref(&genesis),
+    )?;
     let child1 = make_block(1, genesis.block_hash, 7801)?;
     let child2 = make_block(2, child1.block_hash, 7802)?;
 
@@ -2132,7 +2245,9 @@ fn test_078_adversarial_apply_reorg_apply_error_after_first_attach_vector() -> T
         },
     );
 
-    assert_blockchain_error(result);
+    assert!(
+        matches!(result, Err(ErrorDetection::BlockchainError { ref details }) if details == "apply stop")
+    );
     assert_eq!(apply_count, 1);
     Ok(())
 }
@@ -2191,9 +2306,15 @@ fn test_081_load_on_new_block_long_fork_plan_32_blocks_vector() -> TestResult {
 
 #[test]
 fn test_082_load_apply_reorg_32_attach_steps_vector() -> TestResult {
-    let (fork, block_index, chain_view, _db) =
+    let (fork, block_index, chain_view, db) =
         default_fixture("test_082_load_apply_reorg_32_attach_steps_vector")?;
     let genesis = make_block(0, [0u8; 64], 8200)?;
+    store_canonical_chain(
+        &block_index,
+        &chain_view,
+        &db,
+        std::slice::from_ref(&genesis),
+    )?;
     let fork_blocks = make_fork_from_parent(&genesis, 32, 8210)?;
     store_side_branch(&block_index, &fork_blocks, 100)?;
 
@@ -2283,65 +2404,72 @@ fn test_084_fuzz_on_new_block_randomish_side_branch_lengths() -> TestResult {
 #[test]
 fn test_085_fuzz_apply_single_attach_many_heights() -> TestResult {
     for height in 1u64..16u64 {
-        let label = format!("test_085_fuzz_apply_single_attach_many_heights_{height}");
-        let (fork, block_index, chain_view, _db) = default_fixture(&label)?;
-        let genesis = make_block(0, [0u8; 64], 8500)?;
-        let block = make_block(height, genesis.block_hash, 8500u64.saturating_add(height))?;
-        store_block_with_status(&block_index, &block, ForkBlockStatus::SideBranch)?;
-
+        let (fork, block_index, chain_view, db) =
+            default_fixture(&format!("single_attach_85_{height}"))?;
+        let prefix = make_linear_chain(height, 8500)?;
+        store_canonical_chain(&block_index, &chain_view, &db, &prefix)?;
+        let parent = last_block(&prefix)?;
+        let child = make_block(height, parent.block_hash, 8500 + height)?;
+        store_block_with_status(&block_index, &child, ForkBlockStatus::SideBranch)?;
         let plan = simple_plan(
-            &genesis,
-            &block,
-            &genesis,
+            parent,
+            &child,
+            parent,
             Vec::new(),
             vec![ReorgStep {
                 height,
-                hash: block.block_hash,
+                hash: child.block_hash,
             }],
         );
-
         fork.apply_reorg(&plan, |_h, _hash| Ok(()), |_h, _hash| Ok(()))?;
         assert_eq!(
-            required(chain_view.get_hash_at_height(height)?, "fuzz height")?,
-            block.block_hash
+            chain_view.get_hash_at_height(height)?,
+            Some(child.block_hash)
         );
+        assert_eq!(chain_view.get_tip_hash()?, Some(child.block_hash));
     }
-
     Ok(())
 }
 
 #[test]
 fn test_086_fuzz_apply_detach_callbacks_many_heights() -> TestResult {
-    let (fork, _block_index, _chain_view, _db) =
-        default_fixture("test_086_fuzz_apply_detach_callbacks_many_heights")?;
-    let hash = deterministic_hash(86);
-    let detach = (1u64..17u64)
+    let (fork, block_index, chain_view, db) = default_fixture("detach_86")?;
+    let canonical = make_linear_chain(17, 8600)?;
+    let genesis = block_at(&canonical, 0)?;
+    for block in &canonical {
+        block_index.put_block(block)?; // No fork metadata is installed.
+        db.store_latest_block(&block.serialize_for_storage()?, block.metadata.index)?;
+        chain_view.set_hash_at_height(block.metadata.index, &block.block_hash)?;
+    }
+    let tip = last_block(&canonical)?;
+    chain_view.set_tip(&tip.block_hash, tip.metadata.index)?;
+    let detach = canonical
+        .iter()
+        .skip(1)
         .rev()
-        .map(|height| ReorgStep { height, hash })
-        .collect::<Vec<_>>();
-    let plan = ReorgPlan {
-        old_tip_height: 16,
-        old_tip_hash: hash,
-        new_tip_height: 0,
-        new_tip_hash: hash,
-        common_ancestor_height: 0,
-        common_ancestor_hash: hash,
-        detach,
-        attach: Vec::new(),
-    };
+        .map(|b| ReorgStep {
+            height: b.metadata.index,
+            hash: b.block_hash,
+        })
+        .collect();
+    let plan = simple_plan(tip, genesis, genesis, detach, Vec::new());
     let mut seen = Vec::new();
-
     fork.apply_reorg(
         &plan,
-        |h, _hash| {
-            seen.push(h);
+        |h, hash| {
+            seen.push((h, hash));
             Ok(())
         },
         |_h, _hash| Ok(()),
     )?;
-
-    assert_eq!(seen.first().copied(), Some(16));
-    assert_eq!(seen.last().copied(), Some(1));
+    let expected: Vec<_> = canonical
+        .iter()
+        .skip(1)
+        .rev()
+        .map(|b| (b.metadata.index, b.block_hash))
+        .collect();
+    assert_eq!(seen, expected);
+    assert_eq!(chain_view.get_tip_hash()?, Some(genesis.block_hash));
     Ok(())
 }
 
@@ -2534,9 +2662,15 @@ fn test_092_end_to_end_reorg_callbacks_collect_all_steps_vector() -> TestResult 
 
 #[test]
 fn test_093_load_apply_reorg_64_attach_steps_vector() -> TestResult {
-    let (fork, block_index, chain_view, _db) =
+    let (fork, block_index, chain_view, db) =
         default_fixture("test_093_load_apply_reorg_64_attach_steps_vector")?;
     let genesis = make_block(0, [0u8; 64], 9300)?;
+    store_canonical_chain(
+        &block_index,
+        &chain_view,
+        &db,
+        std::slice::from_ref(&genesis),
+    )?;
     let branch = make_fork_from_parent(&genesis, 64, 9310)?;
     store_side_branch(&block_index, &branch, 100)?;
 

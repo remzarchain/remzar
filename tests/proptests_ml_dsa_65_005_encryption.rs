@@ -10,9 +10,18 @@ fn minimum_encrypted_blob_len() -> usize {
     Cryption::SALT_BYTES + Cryption::NONCE_BYTES + Cryption::GCM_TAG_BYTES
 }
 
+// Serialize memory-intensive Argon2 cases within this test executable.
+static ENCRYPTION_CASE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn encryption_case_guard() -> std::sync::MutexGuard<'static, ()> {
+    ENCRYPTION_CASE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+}
+
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]
@@ -23,6 +32,7 @@ proptest! {
         plaintext in proptest::collection::vec(any::<u8>(), 1..128),
         passphrase in PASSPHRASE_RE,
     ) {
+        let _encryption_case = encryption_case_guard();
         let encrypted = Cryption::encrypt_private_key_bytes(&plaintext, &passphrase)
             .expect("encryption should succeed for non-empty bounded plaintext and passphrase");
 
@@ -54,6 +64,7 @@ proptest! {
         left_tail in "[A-Za-z0-9_!@#%+=.,:-]{0,16}",
         right_tail in "[A-Za-z0-9_!@#%+=.,:-]{0,16}",
     ) {
+        let _encryption_case = encryption_case_guard();
         let passphrase = format!("A{left_tail}");
         let wrong_passphrase = format!("B{right_tail}");
 
@@ -74,6 +85,7 @@ proptest! {
         byte_index_seed in any::<usize>(),
         delta in 1u8..=255u8,
     ) {
+        let _encryption_case = encryption_case_guard();
         let mut encrypted = Cryption::encrypt_private_key_bytes(&plaintext, &passphrase)
             .expect("encryption should succeed");
 
@@ -95,6 +107,7 @@ proptest! {
         passphrase in PASSPHRASE_RE,
         keep_seed in any::<usize>(),
     ) {
+        let _encryption_case = encryption_case_guard();
         let encrypted = Cryption::encrypt_private_key_bytes(&plaintext, &passphrase)
             .expect("encryption should succeed");
 
@@ -104,7 +117,7 @@ proptest! {
         let truncated = &encrypted[..keep_len];
 
         prop_assert!(
-            Cryption::decrypt_private_key_bytes(truncated, &passphrase).is_err(),
+            rejects_truncated_blob(truncated, &passphrase),
             "decryption must reject truncated encrypted blob of length {keep_len}"
         );
     }
@@ -114,6 +127,7 @@ proptest! {
     fn test_005_encrypt_private_key_bytes_rejects_empty_plaintext(
         passphrase in PASSPHRASE_RE,
     ) {
+        let _encryption_case = encryption_case_guard();
         let empty: Vec<u8> = Vec::new();
 
         prop_assert!(
@@ -128,6 +142,7 @@ proptest! {
         private_key in UTF8_SECRET_RE,
         passphrase in PASSPHRASE_RE,
     ) {
+        let _encryption_case = encryption_case_guard();
         let encrypted = Cryption::encrypt_private_key(&private_key, &passphrase)
             .expect("string encryption should succeed for non-empty bounded UTF-8 secret");
 
@@ -146,6 +161,7 @@ proptest! {
     fn test_007_compute_core_hash_is_64_bytes_deterministic_and_input_sensitive(
         tail in proptest::collection::vec(any::<u8>(), 0..128),
     ) {
+        let _encryption_case = encryption_case_guard();
         let mut input_a = Vec::with_capacity(tail.len() + 1);
         input_a.push(0u8);
         input_a.extend_from_slice(&tail);
@@ -183,6 +199,7 @@ proptest! {
         plaintext in proptest::collection::vec(any::<u8>(), 1..128),
         passphrase in PASSPHRASE_RE,
     ) {
+        let _encryption_case = encryption_case_guard();
         let encrypted = Cryption::encrypt_private_key_bytes(&plaintext, &passphrase)
             .expect("encryption should succeed");
 
@@ -214,6 +231,7 @@ proptest! {
         plaintext in proptest::collection::vec(any::<u8>(), 1..128),
         passphrase in PASSPHRASE_RE,
     ) {
+        let _encryption_case = encryption_case_guard();
         let encrypted_a = Cryption::encrypt_private_key_bytes(&plaintext, &passphrase)
             .expect("first encryption should succeed");
 
@@ -253,6 +271,7 @@ proptest! {
         salt_index in 0usize..Cryption::SALT_BYTES,
         delta in 1u8..=255u8,
     ) {
+        let _encryption_case = encryption_case_guard();
         let mut encrypted = Cryption::encrypt_private_key_bytes(&plaintext, &passphrase)
             .expect("encryption should succeed");
 
@@ -272,6 +291,7 @@ proptest! {
         nonce_index in 0usize..Cryption::NONCE_BYTES,
         delta in 1u8..=255u8,
     ) {
+        let _encryption_case = encryption_case_guard();
         let mut encrypted = Cryption::encrypt_private_key_bytes(&plaintext, &passphrase)
             .expect("encryption should succeed");
 
@@ -292,6 +312,7 @@ proptest! {
         body_index_seed in any::<usize>(),
         delta in 1u8..=255u8,
     ) {
+        let _encryption_case = encryption_case_guard();
         let mut encrypted = Cryption::encrypt_private_key_bytes(&plaintext, &passphrase)
             .expect("encryption should succeed");
 
@@ -316,6 +337,7 @@ proptest! {
         tag_index in 0usize..Cryption::GCM_TAG_BYTES,
         delta in 1u8..=255u8,
     ) {
+        let _encryption_case = encryption_case_guard();
         let mut encrypted = Cryption::encrypt_private_key_bytes(&plaintext, &passphrase)
             .expect("encryption should succeed");
 
@@ -337,6 +359,7 @@ proptest! {
         fill in any::<u8>(),
         passphrase in PASSPHRASE_RE,
     ) {
+        let _encryption_case = encryption_case_guard();
         prop_assume!(len < minimum_encrypted_blob_len());
 
         let encrypted = vec![fill; len];
@@ -353,6 +376,7 @@ proptest! {
         tail in proptest::collection::vec(any::<u8>(), 0..32),
         passphrase in PASSPHRASE_RE,
     ) {
+        let _encryption_case = encryption_case_guard();
         let mut non_utf8_plaintext = Vec::with_capacity(tail.len() + 1);
         non_utf8_plaintext.push(0xFF);
         non_utf8_plaintext.extend_from_slice(&tail);
@@ -372,6 +396,7 @@ proptest! {
         spaces in "[ \\t\\r\\n]{0,32}",
         passphrase in PASSPHRASE_RE,
     ) {
+        let _encryption_case = encryption_case_guard();
         prop_assert!(
             Cryption::encrypt_private_key(&spaces, &passphrase).is_err(),
             "legacy string encryption must reject blank or whitespace-only private key strings"
@@ -384,6 +409,7 @@ proptest! {
         plaintext in proptest::collection::vec(any::<u8>(), 1..128),
         spaces in "[ \\t\\r\\n]{0,32}",
     ) {
+        let _encryption_case = encryption_case_guard();
         prop_assert!(
             Cryption::encrypt_private_key_bytes(&plaintext, &spaces).is_err(),
             "byte encryption must reject blank or whitespace-only passphrases"
@@ -397,6 +423,7 @@ proptest! {
         passphrase in PASSPHRASE_RE,
         spaces in "[ \\t\\r\\n]{0,32}",
     ) {
+        let _encryption_case = encryption_case_guard();
         let encrypted = Cryption::encrypt_private_key_bytes(&plaintext, &passphrase)
             .expect("encryption should succeed");
 
@@ -412,6 +439,7 @@ proptest! {
         private_key in UTF8_SECRET_RE,
         passphrase in PASSPHRASE_RE,
     ) {
+        let _encryption_case = encryption_case_guard();
         let encrypted = Cryption::encrypt_private_key(&private_key, &passphrase)
             .expect("string encryption should succeed");
 
@@ -431,6 +459,7 @@ proptest! {
         private_key in UTF8_SECRET_RE,
         passphrase in PASSPHRASE_RE,
     ) {
+        let _encryption_case = encryption_case_guard();
         let encrypted = Cryption::encrypt_private_key_bytes(private_key.as_bytes(), &passphrase)
             .expect("byte encryption should succeed for UTF-8 secret bytes");
 
@@ -447,6 +476,7 @@ proptest! {
     // 21/25
     #[test]
     fn test_021_constants_have_expected_cryption_envelope_sizes(_case in any::<u8>()) {
+        let _encryption_case = encryption_case_guard();
         prop_assert_eq!(
             Cryption::AES256_KEY_BYTES,
             32,
@@ -481,6 +511,7 @@ proptest! {
     // 22/25
     #[test]
     fn test_022_minimum_ml_dsa_secret_blob_constants_match_envelope_math(_case in any::<u8>()) {
+        let _encryption_case = encryption_case_guard();
         prop_assert_eq!(
             Cryption::MIN_ENCRYPTED_BLOB_FOR_ML_DSA_SECRET_BYTES,
             Cryption::SALT_BYTES
@@ -505,6 +536,7 @@ proptest! {
     fn test_023_compute_core_hash_matches_independent_blake3_xof64(
         data in proptest::collection::vec(any::<u8>(), 0..256),
     ) {
+        let _encryption_case = encryption_case_guard();
         let mut hasher = blake3::Hasher::new();
         hasher.update(&data);
 
@@ -526,6 +558,7 @@ proptest! {
         encrypted_blob in proptest::collection::vec(any::<u8>(), 0..256),
         passphrase in PASSPHRASE_RE,
     ) {
+        let _encryption_case = encryption_case_guard();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             Cryption::decrypt_private_key_bytes(&encrypted_blob, &passphrase)
         }));
@@ -542,6 +575,7 @@ proptest! {
         plaintext in proptest::collection::vec(any::<u8>(), 1..128),
         passphrase in PASSPHRASE_RE,
     ) {
+        let _encryption_case = encryption_case_guard();
         let encrypt_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             Cryption::encrypt_private_key_bytes(&plaintext, &passphrase)
         }));
@@ -572,4 +606,35 @@ proptest! {
             "panic-safe encrypt/decrypt path must still preserve plaintext"
         );
     }
+}
+
+fn rejects_truncated_blob(blob: &[u8], passphrase: &str) -> bool {
+    use remzar::utility::alpha_002_error_detection_system::ErrorDetection;
+    match Cryption::decrypt_private_key_bytes(blob, passphrase) {
+        Err(ErrorDetection::ValidationError { .. } | ErrorDetection::DecryptionError { .. }) => {
+            true
+        }
+        Err(err) => panic!("unexpected failure while checking truncation: {err:?}"),
+        Ok(_) => false,
+    }
+}
+
+// Replay the generated inputs from the Windows failure. Salt and nonce remain fresh.
+#[test]
+fn replay_004_logged_encryption_input() {
+    let _encryption_case = encryption_case_guard();
+    let plaintext: &[u8] = &[
+        54, 237, 95, 30, 50, 217, 60, 98, 184, 50, 51, 70, 179, 61, 14, 5, 120, 13, 111, 177, 226,
+        2, 4, 139, 73, 235, 7, 240, 193, 101, 95, 141, 65, 173, 243, 246, 112, 14, 76, 51, 223,
+        160, 65, 158, 231,
+    ];
+    let passphrase = ".%!j#E___95%QV0:L8%JgKl=Nj=";
+    let keep_seed = 3687272717242152438u64;
+    let encrypted = Cryption::encrypt_private_key_bytes(plaintext, passphrase)
+        .expect("replay failed during encryption, before truncation");
+    let restored = Cryption::decrypt_private_key_bytes(&encrypted, passphrase)
+        .expect("replay failed during intact decryption");
+    assert_eq!(restored.as_slice(), plaintext);
+    let keep_len = (keep_seed % encrypted.len() as u64) as usize;
+    assert!(rejects_truncated_blob(&encrypted[..keep_len], passphrase));
 }

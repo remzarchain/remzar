@@ -1,4 +1,17 @@
-//! src/utility/time_policy.rs
+//! Shared timestamp policy for runtime, structural and contextual checks.
+//!
+//! The slot interval controls scheduling, not minimum parent spacing.
+//! Non-genesis parent ordering uses `TimePolicy::validate_parent_timestamp_order`:
+//! the child timestamp must be strictly later than its actual parent.
+//! With integer UNIX seconds this means a minimum difference of one second.
+//!
+//! Parent ordering alone is not full block validation. Callers must verify
+//! parent identity, height continuity, schedule context and proposer eligibility.
+//! Missing parent context must defer acceptance rather than skip this check.
+//! Genesis has no parent and uses structural/genesis validation instead.
+//!
+//! Consensus and replay checks below use supplied chain data, never the local
+//! clock. Runtime freshness checks remain separate from historical validation.
 
 use chrono::Utc;
 
@@ -23,13 +36,19 @@ pub const MAX_SLOT_GATE_DRIFT_SECS: u64 = 24 * 60 * 60;
 /// Hard defensive cap for block interval.
 pub const MAX_BLOCK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
+/// Minimum parent-to-child timestamp increment for the shared ordering rule.
+///
+/// Independent of BLOCK_CREATION_INTERVAL_SECS and slot drift. This permits
+/// variable positive gaps while rejecting equal or decreasing timestamps.
+pub const MIN_PARENT_TIMESTAMP_DELTA_SECS: u64 = 1;
+
 /// Minimal deterministic chain-time config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChainTimePolicyConfig {
     /// UNIX timestamp when slot 0 starts.
     pub genesis_time_unix: u64,
 
-    /// Nominal slot/block interval in seconds.
+    /// Nominal slot cadence in seconds, not minimum parent timestamp spacing.
     pub block_interval_secs: u64,
 
     /// Deterministic drift tolerance around slot boundaries.
@@ -108,6 +127,11 @@ impl ChainTimePolicyConfig {
         Ok(start)
     }
 
+    /// Checked nominal height start; height zero retains the genesis anchor.
+    pub fn height_start_unix_checked(&self, height: u64) -> Result<u64, ErrorDetection> {
+        self.slot_start_unix_checked(height.saturating_sub(1))
+    }
+
     /// Saturating convenience helper for non-validation display/logging only.
     #[must_use]
     pub fn slot_start_unix_saturating(&self, slot: u64) -> u64 {
@@ -135,7 +159,7 @@ impl ChainTimePolicyConfig {
         Ok(elapsed.div_euclid(self.block_interval_secs))
     }
 
-    /// Seconds into a slot from a timestamp.
+    /// Elapsed seconds from a declared slot start; unbounded, with early times clamped to zero.
     pub fn secs_into_slot_checked(&self, slot: u64, ts_unix: u64) -> Result<u64, ErrorDetection> {
         self.validate()?;
         TimePolicy::validate_unix_secs_structural("timestamp", ts_unix)?;
@@ -316,7 +340,30 @@ impl TimePolicy {
     // Consensus / replay checks: deterministic only
     // ─────────────────────────────────────────────────────────────
 
-    /// Validate a canonical block timestamp against the previous canonical block.
+    /// Validate strictly increasing timestamps against the actual branch parent.
+    ///
+    /// Use this fixed policy for non-genesis minting, acceptance, reorganisation
+    /// and replay. A positive gap passes only this ordering check; schedule and
+    /// proposer validation remain required. No timestamp is rewritten or
+    /// clamped, and this check does not impose a maximum gap after downtime.
+    pub fn validate_parent_timestamp_order(
+        block_ts: u64,
+        parent_ts: u64,
+    ) -> Result<(), ErrorDetection> {
+        Self::validate_block_timestamp_against_parent(
+            block_ts,
+            parent_ts,
+            MIN_PARENT_TIMESTAMP_DELTA_SECS,
+        )
+    }
+
+    /// Low-level explicit minimum-gap check retained for API compatibility.
+    ///
+    /// This helper enforces the caller's delta exactly: zero permits equality,
+    /// and twenty requires at least twenty seconds. It does not choose the
+    /// chain's parent-ordering policy. Consensus callers must migrate to
+    /// `validate_parent_timestamp_order` rather than passing the slot interval.
+    /// Existing callers retain their behavior until explicitly migrated.
     pub fn validate_block_timestamp_against_parent(
         block_ts: u64,
         parent_ts: u64,
@@ -344,7 +391,7 @@ impl TimePolicy {
         Ok(())
     }
 
-    /// Validate a block timestamp against a declared slot.
+    /// Validate a declared slot with inclusive drift bounds; this is not a proposer-round check.
     pub fn validate_block_timestamp_for_declared_slot(
         cfg: ChainTimePolicyConfig,
         declared_slot: u64,

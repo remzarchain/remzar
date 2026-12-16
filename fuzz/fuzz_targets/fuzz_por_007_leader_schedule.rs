@@ -7,11 +7,15 @@ use libfuzzer_sys::fuzz_target;
    ───────────────────────────────────────────────────────────── */
 
 mod utility {
+    pub mod alpha_001_global_configuration {
+        include!("../../src/utility/alpha_001_global_configuration.rs");
+    }
     pub mod alpha_002_error_detection_system {
         use core::fmt;
 
         #[derive(Debug, Clone, PartialEq, Eq)]
         pub enum ErrorDetection {
+            TimestampError { message: String, details: String, source: Option<String> },
             ValidationError {
                 message: String,
                 tx_id: Option<String>,
@@ -21,6 +25,7 @@ mod utility {
         impl fmt::Display for ErrorDetection {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 match self {
+                    Self::TimestampError { message, details, .. } => write!(f, "{message}: {details}"),
                     Self::ValidationError { message, tx_id } => {
                         write!(f, "ValidationError(message={message}, tx_id={tx_id:?})")
                     }
@@ -32,6 +37,7 @@ mod utility {
     }
 
     pub mod helper {
+        pub const UNIT_DIVISOR: u64 = 100_000_000;
         use crate::utility::alpha_002_error_detection_system::ErrorDetection;
 
         pub const REMZAR_WALLET_LEN: usize = 129;
@@ -101,43 +107,7 @@ mod utility {
     }
 
     pub mod time_policy {
-        use crate::utility::alpha_002_error_detection_system::ErrorDetection;
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        pub struct TimePolicy;
-
-        impl TimePolicy {
-            #[inline]
-            pub fn now_unix_secs_runtime() -> Result<u64, ErrorDetection> {
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .map_err(|_| ErrorDetection::ValidationError {
-                        message: "runtime time unavailable".to_string(),
-                        tx_id: None,
-                    })
-            }
-
-            #[inline]
-            pub fn validate_unix_secs_structural(
-                field: &str,
-                value: u64,
-            ) -> Result<(), ErrorDetection> {
-                const UNIX_2000_SECS: u64 = 946_684_800;
-                const UNIX_9999_SECS: u64 = 253_402_300_799;
-
-                if value < UNIX_2000_SECS || value > UNIX_9999_SECS {
-                    return Err(ErrorDetection::ValidationError {
-                        message: format!(
-                            "{field} outside supported UNIX seconds range: {value}"
-                        ),
-                        tx_id: None,
-                    });
-                }
-
-                Ok(())
-            }
-        }
+        pub use crate::real_time_policy::*;
     }
 }
 
@@ -146,6 +116,18 @@ mod utility {
    ───────────────────────────────────────────────────────────── */
 
 mod blockchain {
+    pub mod genesis_002_file {
+        pub struct GenesisBlock { pub timestamp: u64 }
+        pub struct GenesisFile { pub genesis_block: GenesisBlock }
+        impl GenesisFile {
+            pub fn from_json_file(_path: &str) -> Result<Self, crate::utility::alpha_002_error_detection_system::ErrorDetection> {
+                // This target supplies genesis explicitly and never reads a file.
+                Err(crate::utility::alpha_002_error_detection_system::ErrorDetection::ValidationError {
+                    message: "file genesis is outside this isolated harness".into(), tx_id: None,
+                })
+            }
+        }
+    }
     pub mod validatorstate {
         #[derive(Debug, Clone, Default)]
         pub struct ValidatorState {
@@ -176,158 +158,7 @@ mod blockchain {
 
 mod consensus {
     pub mod por_005_time_management {
-        use crate::utility::alpha_002_error_detection_system::ErrorDetection;
-        use crate::utility::time_policy::TimePolicy;
-
-        #[derive(Debug, Clone)]
-        pub struct TimeConfig {
-            pub genesis_time_unix: u64,
-            pub block_interval_secs: u64,
-            pub puzzle_interval_secs: u64,
-            pub failover_window_secs: u64,
-            pub proposal_deadline_secs: u64,
-            pub slot_gate_drift_secs: u64,
-            pub proposer_delay_blocks: u64,
-        }
-
-        #[derive(Debug, Clone)]
-        pub struct TimeManager {
-            cfg: TimeConfig,
-        }
-
-        impl TimeManager {
-            #[inline]
-            pub fn new_for_fuzz(cfg: TimeConfig) -> Self {
-                Self { cfg }
-            }
-
-            #[inline]
-            pub fn cfg(&self) -> &TimeConfig {
-                &self.cfg
-            }
-
-            #[inline]
-            pub fn proposer_delay_blocks(&self) -> u64 {
-                self.cfg.proposer_delay_blocks
-            }
-
-            #[inline]
-            pub fn block_interval_secs(&self) -> u64 {
-                self.cfg.block_interval_secs.max(1)
-            }
-
-            #[inline]
-            pub fn puzzle_interval_secs(&self) -> u64 {
-                self.cfg.puzzle_interval_secs.max(1)
-            }
-
-            #[inline]
-            pub fn failover_window_secs(&self) -> u64 {
-                self.cfg.failover_window_secs.max(1)
-            }
-
-            #[inline]
-            pub fn slot_gate_drift_secs(&self) -> u64 {
-                self.cfg.slot_gate_drift_secs
-            }
-
-            #[inline]
-            pub fn proposal_deadline_secs(&self) -> u64 {
-                self.cfg.proposal_deadline_secs.max(1)
-            }
-
-            #[inline]
-            pub fn failover_max_rounds(&self) -> u64 {
-                self.proposal_deadline_secs()
-                    .div_euclid(self.failover_window_secs())
-                    .max(1)
-            }
-
-            #[inline]
-            pub fn current_slot(&self, now_unix: u64) -> u64 {
-                now_unix
-                    .saturating_sub(self.cfg.genesis_time_unix.max(1))
-                    .div_euclid(self.block_interval_secs())
-            }
-
-            #[inline]
-            pub fn current_slot_checked(&self, now_unix: u64) -> Result<u64, ErrorDetection> {
-                TimePolicy::validate_unix_secs_structural("fuzz_now_unix", now_unix)?;
-
-                let genesis = self.cfg.genesis_time_unix.max(1);
-                if now_unix < genesis {
-                    return Err(ErrorDetection::ValidationError {
-                        message: format!(
-                            "timestamp before genesis in fuzz TimeManager: now={now_unix} genesis={genesis}"
-                        ),
-                        tx_id: None,
-                    });
-                }
-
-                Ok(self.current_slot(now_unix))
-            }
-
-            #[inline]
-            pub fn slot_start_unix(&self, slot: u64) -> u64 {
-                self.cfg.genesis_time_unix.max(1).saturating_add(
-                    slot.saturating_mul(self.block_interval_secs()),
-                )
-            }
-
-            #[inline]
-            pub fn slot_start_unix_checked(&self, slot: u64) -> Result<u64, ErrorDetection> {
-                let start = self.slot_start_unix(slot);
-                TimePolicy::validate_unix_secs_structural("fuzz_slot_start_unix", start)?;
-                Ok(start)
-            }
-
-            #[inline]
-            pub fn secs_into_slot_checked(
-                &self,
-                slot: u64,
-                now_unix: u64,
-            ) -> Result<u64, ErrorDetection> {
-                TimePolicy::validate_unix_secs_structural("fuzz_secs_into_slot_now", now_unix)?;
-
-                let slot_start = self.slot_start_unix_checked(slot)?;
-
-                if now_unix < slot_start {
-                    return Ok(0);
-                }
-
-                Ok(now_unix.saturating_sub(slot_start))
-            }
-
-            #[inline]
-            pub fn round_in_slot(&self, slot: u64, now_unix: u64) -> u64 {
-                let slot_start = self.slot_start_unix(slot);
-                let elapsed = now_unix.saturating_sub(slot_start);
-                let raw_round = elapsed.div_euclid(self.failover_window_secs());
-                raw_round.min(self.failover_max_rounds().saturating_sub(1))
-            }
-
-            #[inline]
-            pub fn height_start_unix(&self, height: u64) -> u64 {
-                let genesis = self.cfg.genesis_time_unix.max(1);
-
-                if height <= 1 {
-                    return genesis;
-                }
-
-                genesis.saturating_add(
-                    height
-                        .saturating_sub(1)
-                        .saturating_mul(self.block_interval_secs()),
-                )
-            }
-
-            #[inline]
-            pub fn height_start_unix_checked(&self, height: u64) -> Result<u64, ErrorDetection> {
-                let start = self.height_start_unix(height);
-                TimePolicy::validate_unix_secs_structural("fuzz_height_start_unix", start)?;
-                Ok(start)
-            }
-        }
+        pub use crate::real_time_management::*;
     }
     pub mod por_006_committee_eligibility {
         #[derive(Debug, Clone, PartialEq, Eq)]
@@ -606,6 +437,19 @@ fn fuzz_ordered_validators_and_leader(data: &[u8]) {
     assert_eq!(validators[decision.leader_index_in_snapshot], decision.leader);
 }
 
+// Each slot starts a new round. Its gossip tail stays in the last usable round.
+fn expected_round_timing(tm: &TimeManager, height_start: u64, elapsed: u64) -> (u64, u64, u64) {
+    let slot_secs = tm.block_interval_secs();
+    let window = tm.failover_window_secs();
+    let rounds_per_slot = tm.failover_max_rounds();
+    let slot = elapsed / slot_secs;
+    let offset = elapsed % slot_secs;
+    let window_index = (offset / window).min(rounds_per_slot - 1);
+    let round = slot * rounds_per_slot + window_index;
+    let start = height_start + slot * slot_secs + window_index * window;
+    (round, start, offset - window_index * window)
+}
+
 fn fuzz_round_math(data: &[u8]) {
     let mut r = FuzzBytes::new(data);
 
@@ -620,8 +464,16 @@ fn fuzz_round_math(data: &[u8]) {
         return;
     }
 
-    let height_start = LeaderSchedule::height_start_unix(&tm, height);
-    assert_eq!(height_start, tm.height_start_unix(height));
+    let height_start = match tm.height_start_unix_checked(height) {
+        Ok(start) => start,
+        Err(_) => {
+            let observed = r.next_u64();
+            assert!(LeaderSchedule::round_for_height_from_timestamp(&tm, height, observed).is_err());
+            assert!(LeaderSchedule::round_for_height_now(&tm, height, observed).is_err());
+            return;
+        }
+    };
+    assert_eq!(height_start, LeaderSchedule::height_start_unix(&tm, height));
 
     /*
         Current production behavior:
@@ -637,9 +489,8 @@ fn fuzz_round_math(data: &[u8]) {
             .expect("timestamp at or after height start should derive round");
 
     let expected_elapsed = observed.saturating_sub(height_start);
-    let expected_round = expected_elapsed.div_euclid(tau);
-    let expected_round_start = height_start.saturating_add(expected_round.saturating_mul(tau));
-    let expected_in_round = observed.saturating_sub(expected_round_start);
+    let (expected_round, expected_round_start, expected_in_round) =
+        expected_round_timing(&tm, height_start, expected_elapsed);
 
     assert_eq!(round, expected_round);
     assert_eq!(elapsed, expected_elapsed);
@@ -681,10 +532,14 @@ fn fuzz_round_math(data: &[u8]) {
 
     let tau_secs = tm.failover_window_secs().max(1);
     let puzzle_secs = tm.puzzle_interval_secs().max(1);
-    let need = puzzle_secs.saturating_add(1);
+    use utility::alpha_001_global_configuration::GlobalConfiguration as G;
+    let need = puzzle_secs + G::FAILOVER_BUILD_SLACK_SECS
+        + G::LOCAL_MINT_CLOCK_UNCERTAINTY_SECS + G::LOCAL_MINT_EXCLUSIVE_DEADLINE_MARGIN_SECS;
     let remaining = tau_secs.saturating_sub(in_round);
+    let puzzle_budget = remaining.checked_sub(G::FAILOVER_BUILD_SLACK_SECS)
+        .and_then(|v| v.checked_sub(G::LOCAL_MINT_CLOCK_UNCERTAINTY_SECS));
 
-    if remaining < need {
+    if in_round > tau_secs || remaining < need || puzzle_budget.is_none_or(|v| v <= puzzle_secs) {
         assert!(round_check.is_err());
     } else {
         assert!(round_check.is_ok());
@@ -733,11 +588,8 @@ fn fuzz_trace_and_fingerprint(data: &[u8]) {
     assert_eq!(trace.failover_window_secs, tm.failover_window_secs().max(1));
 
     let expected_elapsed = observed.saturating_sub(height_start);
-    let expected_round = expected_elapsed.div_euclid(tm.failover_window_secs().max(1));
-    let expected_round_start = height_start.saturating_add(
-        expected_round.saturating_mul(tm.failover_window_secs().max(1)),
-    );
-    let expected_in_round = observed.saturating_sub(expected_round_start);
+    let (expected_round, expected_round_start, expected_in_round) =
+        expected_round_timing(&tm, height_start, expected_elapsed);
 
     assert_eq!(trace.elapsed_secs, expected_elapsed);
     assert_eq!(trace.decision.round, expected_round);
@@ -1048,64 +900,17 @@ fn fuzz_state_machine_mixed(data: &[u8]) {
    ───────────────────────────────────────────────────────────── */
 
 fn make_time_manager(r: &mut FuzzBytes<'_>) -> TimeManager {
-    let block_interval_secs = match r.next_u8() % 6 {
-        0 => 1,
-        1 => 7,
-        2 => 30,
-        3 => 60,
-        4 => 120,
-        _ => 1 + (r.next_u64() % 300),
-    };
-
-    let puzzle_interval_secs = match r.next_u8() % 5 {
-        0 => 1,
-        1 => block_interval_secs,
-        2 => block_interval_secs.saturating_sub(1).max(1),
-        3 => 7,
-        _ => 1 + (r.next_u64() % block_interval_secs.max(1)),
-    };
-
-    /*
-        Keep failover_window broad but bounded.
-        Local mint checks may reject when window is too small; the fuzz test
-        now treats that as valid behavior instead of assuming mint must pass.
-    */
-    let failover_window_secs = match r.next_u8() % 6 {
-        0 => 1,
-        1 => puzzle_interval_secs.saturating_add(1),
-        2 => 7,
-        3 => block_interval_secs,
-        4 => block_interval_secs.saturating_add(1),
-        _ => 1 + (r.next_u64() % 120),
-    };
-
-    let proposal_deadline_secs = match r.next_u8() % 6 {
-        0 => 1,
-        1 => block_interval_secs.saturating_sub(1).max(1),
-        2 => block_interval_secs,
-        3 => failover_window_secs,
-        4 => 24,
-        _ => 1 + (r.next_u64() % block_interval_secs.saturating_add(30).max(1)),
-    };
-
-    let genesis_time_unix = match r.next_u8() % 4 {
-        0 => 1,
-        1 => 946_684_800,
-        2 => 1_700_000_000,
-        _ => 1 + (r.next_u64() % 4_000_000_000),
-    };
-
-    let cfg = TimeConfig {
-        genesis_time_unix,
-        block_interval_secs,
-        puzzle_interval_secs,
-        failover_window_secs,
-        proposal_deadline_secs,
-        slot_gate_drift_secs: r.next_u64() % 10,
-        proposer_delay_blocks: r.next_u64() % 16,
-    };
-
-    TimeManager::new_for_fuzz(cfg)
+    // Keep schedule cases valid so they reach leader/round logic; malformed
+    // clock configuration is exercised explicitly below.
+    let genesis = 946_684_800 + r.next_u64() % 3_000_000_000;
+    let mut cfg = TimeConfig::from_genesis_ts(genesis);
+    cfg.block_interval_secs = 20 + r.next_u64() % 281;
+    cfg.failover_proposal_deadline_secs = cfg.block_interval_secs - cfg.slot_gossip_buffer_secs;
+    cfg.failover_max_rounds = cfg.failover_proposal_deadline_secs / cfg.failover_window_secs;
+    let mut invalid = cfg.clone();
+    invalid.failover_window_secs = 0;
+    assert!(TimeManager::new_checked(invalid).is_err());
+    TimeManager::new_checked(cfg).expect("bounded valid schedule clock")
 }
 
 fn canonicalize_list_or_err(raw: &[String]) -> Option<Vec<String>> {
@@ -1393,3 +1198,7 @@ impl<'a> FuzzBytes<'a> {
         &self.data[start..start + len]
     }
 }
+#[path = "../../src/utility/time_policy.rs"]
+mod real_time_policy;
+#[path = "../../src/consensus/por_005_time_management.rs"]
+mod real_time_management;

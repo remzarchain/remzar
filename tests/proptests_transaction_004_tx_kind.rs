@@ -15,6 +15,16 @@ use std::collections::BTreeSet;
 const UNIX_2000: u64 = 946_684_800;
 const TEN_YEARS_SECS: u64 = 3600 * 24 * 365 * 10;
 
+fn test_signer(label: &[u8]) -> (String, fips204::ml_dsa_65::PrivateKey) {
+    use fips204::traits::{KeyGen, SerDes};
+    let seed = blake3::hash(label);
+    let (public, secret) = fips204::ml_dsa_65::KG::keygen_from_seed(seed.as_bytes());
+    (
+        remzar::utility::helper::derive_wallet_id_from_pubkey_bytes(&public.into_bytes()),
+        secret,
+    )
+}
+
 fn wallet_from_tail(tail: &str) -> String {
     format!("r{tail}")
 }
@@ -46,7 +56,7 @@ fn far_future_timestamp() -> Option<u64> {
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]
@@ -58,10 +68,10 @@ proptest! {
         receiver_tail in "[0-9a-f]{127}",
         amount in 1u64..=1_000_000_000_000u64,
     ) {
-        let sender = wallet_with_prefix('0', &sender_tail);
+        let (sender, key) = test_signer(sender_tail.as_bytes());
         let receiver = wallet_with_prefix('1', &receiver_tail);
 
-        let tx = Transaction::new(sender.clone(), receiver.clone(), amount)
+        let tx = Transaction::new(sender.clone(), receiver.clone(), amount, 0, &key)
             .expect("valid transfer should construct");
 
         let kind = TxKind::Transfer(tx);
@@ -340,10 +350,10 @@ proptest! {
         amount in 1u64..=1_000_000_000_000u64,
         keep_seed in any::<usize>(),
     ) {
-        let sender = wallet_with_prefix('0', &sender_tail);
+        let (sender, key) = test_signer(sender_tail.as_bytes());
         let receiver = wallet_with_prefix('1', &receiver_tail);
 
-        let tx = Transaction::new(sender, receiver, amount)
+        let tx = Transaction::new(sender, receiver, amount, 0, &key)
             .expect("valid transfer should construct");
 
         let kind = TxKind::Transfer(tx);
@@ -498,10 +508,10 @@ proptest! {
         amount in 1u64..=1_000_000_000_000u64,
         extra in proptest::collection::vec(1u8..=255u8, 1..16),
     ) {
-        let sender = wallet_with_prefix('0', &sender_tail);
+        let (sender, key) = test_signer(sender_tail.as_bytes());
         let receiver = wallet_with_prefix('1', &receiver_tail);
 
-        let tx = Transaction::new(sender, receiver, amount)
+        let tx = Transaction::new(sender, receiver, amount, 0, &key)
             .expect("valid transfer should construct");
 
         let kind = TxKind::Transfer(tx);
@@ -525,10 +535,10 @@ proptest! {
         amount in 1u64..=1_000_000_000_000u64,
         extra_len in 1usize..16usize,
     ) {
-        let sender = wallet_with_prefix('0', &sender_tail);
+        let (sender, key) = test_signer(sender_tail.as_bytes());
         let receiver = wallet_with_prefix('1', &receiver_tail);
 
-        let tx = Transaction::new(sender, receiver, amount)
+        let tx = Transaction::new(sender, receiver, amount, 0, &key)
             .expect("valid transfer should construct");
 
         let kind = TxKind::Transfer(tx);
@@ -604,10 +614,10 @@ proptest! {
         receiver_tail in "[0-9a-f]{127}",
         amount in 1u64..=1_000_000_000_000u64,
     ) {
-        let sender = wallet_with_prefix('0', &sender_tail);
+        let (sender, key) = test_signer(sender_tail.as_bytes());
         let receiver = wallet_with_prefix('1', &receiver_tail);
 
-        let mut tx = Transaction::new(sender.clone(), receiver, amount)
+        let mut tx = Transaction::new(sender.clone(), receiver, amount, 0, &key)
             .expect("valid transfer should construct");
 
         tx.receiver = tx.sender;
@@ -650,10 +660,10 @@ proptest! {
         receiver_tail in "[0-9a-f]{127}",
         amount in 1u64..=1_000_000_000_000u64,
     ) {
-        let sender = wallet_with_prefix('0', &sender_tail);
+        let (sender, key) = test_signer(sender_tail.as_bytes());
         let receiver = wallet_with_prefix('1', &receiver_tail);
 
-        let mut tx = Transaction::new(sender, receiver, amount)
+        let mut tx = Transaction::new(sender, receiver, amount, 0, &key)
             .expect("valid transfer should construct");
 
         tx.sender[0] = b'p';
@@ -728,10 +738,10 @@ proptest! {
         receiver_tail in "[0-9a-f]{127}",
         amount in 1u64..=1_000_000_000_000u64,
     ) {
-        let sender = wallet_with_prefix('0', &sender_tail);
+        let (sender, key) = test_signer(sender_tail.as_bytes());
         let receiver = wallet_with_prefix('1', &receiver_tail);
 
-        let mut tx = Transaction::new(sender, receiver, amount)
+        let mut tx = Transaction::new(sender, receiver, amount, 0, &key)
             .expect("valid transfer should construct");
 
         tx.amount = 0;
@@ -754,10 +764,10 @@ proptest! {
         receiver_tail in "[0-9a-f]{127}",
         amount in 1u64..=1_000_000_000_000u64,
     ) {
-        let sender = wallet_with_prefix('0', &sender_tail);
+        let (sender, key) = test_signer(sender_tail.as_bytes());
         let receiver = wallet_with_prefix('1', &receiver_tail);
 
-        let mut tx = Transaction::new(sender, receiver, amount)
+        let mut tx = Transaction::new(sender, receiver, amount, 0, &key)
             .expect("valid transfer should construct");
 
         tx.receiver = tx.sender;
@@ -847,11 +857,11 @@ proptest! {
     ) {
         prop_assume!(GlobalConfiguration::MAX_BLOCK_REWARD > 0);
 
-        let sender = wallet_with_prefix('0', &sender_tail);
+        let (sender, key) = test_signer(sender_tail.as_bytes());
         let receiver = wallet_with_prefix('1', &receiver_tail);
 
         let transfer = TxKind::Transfer(
-            Transaction::new(sender, receiver, 1)
+            Transaction::new(sender, receiver, 1, 0, &key)
                 .expect("valid transfer should construct")
         );
 
@@ -890,11 +900,13 @@ proptest! {
     ) {
         prop_assume!(GlobalConfiguration::MAX_BLOCK_REWARD > 0);
 
+        let (sender, key) = test_signer(sender_tail.as_bytes());
         let transfer = TxKind::Transfer(
             Transaction::new(
-                wallet_with_prefix('0', &sender_tail),
+                sender,
                 wallet_with_prefix('1', &receiver_tail),
                 1,
+                0, &key,
             )
             .expect("valid transfer should construct")
         );

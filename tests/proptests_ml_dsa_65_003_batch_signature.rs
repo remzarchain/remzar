@@ -75,7 +75,7 @@ fn test_batch_merkle_root(batch: &[Vec<u8>]) -> [u8; 64] {
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]
@@ -125,13 +125,22 @@ proptest! {
 
         let mut signature = MlDsa65BatchSignature::sign_batch(&signing_key, &refs)
             .expect("signing arbitrary bounded batch should succeed");
+        let baseline = MlDsa65BatchSignature::verify_batch(&verifying_key, &refs, &signature);
+        prop_assert!(baseline.is_ok(), "original signature failed before mutation: {:?}", baseline);
 
-        signature[sig_index] = signature[sig_index].wrapping_add(delta);
+        let original_byte = signature[sig_index];
+        signature[sig_index] = original_byte.wrapping_add(delta);
+        prop_assert_ne!(signature[sig_index], original_byte);
 
-        prop_assert!(
-            MlDsa65BatchSignature::verify_batch(&verifying_key, &refs, &signature).is_err(),
-            "verification must reject a tampered signature byte at index {sig_index}"
+        let result = MlDsa65BatchSignature::verify_batch(&verifying_key, &refs, &signature);
+        if result.is_ok() {
+            prop_assert!(false, "changed signature accepted at index {}, delta {}", sig_index, delta);
+        }
+        let rejected = matches!(
+            &result,
+            Err(remzar::utility::alpha_002_error_detection_system::ErrorDetection::SignatureVerificationFailed { .. })
         );
+        prop_assert!(rejected, "unexpected verification error for changed signature: {:?}", result);
     }
 
     // 03/25
@@ -152,6 +161,8 @@ proptest! {
 
         let signature = MlDsa65BatchSignature::sign_batch(&signing_key, &refs)
             .expect("signing original batch should succeed");
+        let baseline = MlDsa65BatchSignature::verify_batch(&verifying_key, &refs, &signature);
+        prop_assert!(baseline.is_ok(), "original signature failed before mutation: {:?}", baseline);
 
         let mut tampered_batch = batch.clone();
         let tx_index = tx_index_seed % tampered_batch.len();
@@ -166,10 +177,16 @@ proptest! {
 
         let tampered_refs = batch_refs(&tampered_batch);
 
-        prop_assert!(
-            MlDsa65BatchSignature::verify_batch(&verifying_key, &tampered_refs, &signature).is_err(),
-            "verification must reject changed transaction contents"
+        let result = MlDsa65BatchSignature::verify_batch(&verifying_key, &tampered_refs, &signature);
+        if result.is_ok() {
+            let same_root = test_batch_merkle_root(&batch) == test_batch_merkle_root(&tampered_batch);
+            prop_assert!(false, "changed transaction accepted, same Merkle root = {}", same_root);
+        }
+        let rejected = matches!(
+            &result,
+            Err(remzar::utility::alpha_002_error_detection_system::ErrorDetection::SignatureVerificationFailed { .. })
         );
+        prop_assert!(rejected, "unexpected verification error for changed transaction: {:?}", result);
     }
 
     // 04/25
@@ -220,6 +237,8 @@ proptest! {
 
         let signature = MlDsa65BatchSignature::sign_batch(&signing_key, &refs)
             .expect("signing original batch should succeed");
+        let baseline = MlDsa65BatchSignature::verify_batch(&verifying_key, &refs, &signature);
+        prop_assert!(baseline.is_ok(), "original signature failed before mutation: {:?}", baseline);
 
         let mut modified_batch = batch.clone();
         let remove_index = remove_index_seed % modified_batch.len();
@@ -227,10 +246,16 @@ proptest! {
 
         let modified_refs = batch_refs(&modified_batch);
 
-        prop_assert!(
-            MlDsa65BatchSignature::verify_batch(&verifying_key, &modified_refs, &signature).is_err(),
-            "verification must reject a batch with a removed transaction"
+        let result = MlDsa65BatchSignature::verify_batch(&verifying_key, &modified_refs, &signature);
+        if result.is_ok() {
+            let same_root = test_batch_merkle_root(&batch) == test_batch_merkle_root(&modified_batch);
+            prop_assert!(false, "removed transaction accepted, same Merkle root = {}", same_root);
+        }
+        let rejected = matches!(
+            &result,
+            Err(remzar::utility::alpha_002_error_detection_system::ErrorDetection::SignatureVerificationFailed { .. })
         );
+        prop_assert!(rejected, "unexpected verification error for removed transaction: {:?}", result);
     }
 
     // 06/25

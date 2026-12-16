@@ -738,8 +738,15 @@ impl CommandManager {
         };
 
         // Defensive: cap log message size.
+        // Cap log message size safely at a UTF-8 character boundary.
         if message.len() > MAX_LOG_MESSAGE_BYTES {
-            message.truncate(MAX_LOG_MESSAGE_BYTES);
+            let mut end = MAX_LOG_MESSAGE_BYTES;
+
+            while !message.is_char_boundary(end) {
+                end = end.saturating_sub(1);
+            }
+
+            message.truncate(end);
         }
 
         let record = serde_json::json!({
@@ -755,7 +762,7 @@ impl CommandManager {
         };
 
         if let Err(e) = writeln!(file, "{}", line) {
-            tracing::warn!(
+            tracing::debug!(
                 "[CHAT] failed to append outgoing chat to {}: {}",
                 file_path.display(),
                 e

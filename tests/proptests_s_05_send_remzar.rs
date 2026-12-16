@@ -12,6 +12,16 @@ use remzar::utility::helper::{
 
 use std::collections::HashSet;
 
+fn test_signer(label: &[u8]) -> (String, fips204::ml_dsa_65::PrivateKey) {
+    use fips204::traits::{KeyGen, SerDes};
+    let seed = blake3::hash(label);
+    let (public, secret) = fips204::ml_dsa_65::KG::keygen_from_seed(seed.as_bytes());
+    (
+        remzar::utility::helper::derive_wallet_id_from_pubkey_bytes(&public.into_bytes()),
+        secret,
+    )
+}
+
 fn wallet_address(prefix: char, tail: &str) -> String {
     format!("r{prefix}{tail}")
 }
@@ -51,7 +61,7 @@ fn tx_hash_for_send_path(tx: &Transaction) -> [u8; 64] {
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]
@@ -246,10 +256,10 @@ proptest! {
         recipient_tail in "[0-9a-f]{127}",
         amount_each in 1u64..=1_000_000_000_000u64,
     ) {
-        let sender = wallet_address('0', &sender_tail);
+        let (sender, key) = test_signer(sender_tail.as_bytes());
         let recipient = wallet_address('1', &recipient_tail);
 
-        let tx = Transaction::new(sender.clone(), recipient.clone(), amount_each)
+        let tx = Transaction::new(sender.clone(), recipient.clone(), amount_each, 0, &key)
             .expect("valid send-remzar sender, recipient, and amount should create tx");
 
         prop_assert!(
@@ -298,7 +308,7 @@ proptest! {
         amount_each in 1u64..=1_000_000_000_000u64,
         recipient_count in 2usize..=10usize,
     ) {
-        let sender = wallet_address('f', &shared_tail);
+        let (sender, key) = test_signer(shared_tail.as_bytes());
         let mut recipients = Vec::with_capacity(recipient_count);
 
         for i in 0..recipient_count {
@@ -349,8 +359,8 @@ proptest! {
 
         let mut tx_hashes = HashSet::with_capacity(recipients.len());
 
-        for recipient in recipients {
-            let tx = Transaction::new(sender.clone(), recipient.clone(), amount_each)
+        for (sequence, recipient) in recipients.into_iter().enumerate() {
+            let tx = Transaction::new(sender.clone(), recipient.clone(), amount_each, sequence as u64, &key)
                 .expect("each generated batch transfer should construct");
 
             prop_assert!(

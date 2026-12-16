@@ -213,13 +213,19 @@ pub fn build_pdf(
         0
     } else {
         let denom = u64::try_from(total).unwrap_or(u64::MAX);
-        report
+
+        let total_size = report
             .blocks
             .iter()
-            .map(|b| b.size)
-            .sum::<u64>()
-            .checked_div(denom)
-            .unwrap_or(0)
+            .try_fold(0u64, |sum, block| sum.checked_add(block.size))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Audit block-size total exceeds u64::MAX.",
+                )
+            })?;
+
+        total_size.checked_div(denom).unwrap_or(0)
     };
 
     write_line(
@@ -331,6 +337,39 @@ pub fn build_pdf(
                     write_line(&mut content, &format!("{prefix}{seg}"), MARGIN_L, y);
                     y -= LEADING;
                     lines_used = lines_used.saturating_add(1);
+                }
+            }
+        }
+        for tx in &blk.transactions {
+            if let (Some(pk), Some(sig)) = (&tx.public_key, &tx.signature) {
+                let lines = [
+                    format!("Transfer sender: {}", tx.sender.as_deref().unwrap_or("")),
+                    format!("ML-DSA-65 public key (preview): {}", preview_32_32(pk)),
+                    format!("ML-DSA-65 signature (preview): {}", preview_32_32(sig)),
+                    format!(
+                        "Sequence: {:?}; complete authorization bytes are in the JSON export.",
+                        tx.sequence
+                    ),
+                ];
+                for line in &lines {
+                    for segment in wrap(line) {
+                        if lines_used >= lines_per_page {
+                            flush_page(
+                                &mut pdf,
+                                content,
+                                &mut page_refs,
+                                pages_id,
+                                font_id,
+                                &mut next_id,
+                            );
+                            content = Content::new();
+                            y = PAGE_H - MARGIN_T;
+                            lines_used = 0;
+                        }
+                        write_line(&mut content, segment, MARGIN_L, y);
+                        y -= LEADING;
+                        lines_used = lines_used.saturating_add(1);
+                    }
                 }
             }
         }

@@ -1682,6 +1682,45 @@ impl RockDBManager {
     // 20) REMOVALS
     //---------------------------------------------------------------
 
+    /// Remove only legacy canonical block/batch projections in an inclusive range.
+    /// The caller must preserve detached evidence by hash first and serialize
+    /// canonical writers. Hash indexes, fork metadata and tip markers are untouched.
+    /// Both projection families are deleted in one synchronous RocksDB write.
+    /// Reorg callers bound this range by the validated maximum reorg depth.
+    pub(crate) fn remove_canonical_projection_range(
+        &self,
+        from_height: u64,
+        to_height: u64,
+    ) -> Result<(), ErrorDetection> {
+        if from_height > to_height {
+            return Ok(());
+        }
+        let db = self.open_db_blockchain()?;
+        let blocks = db
+            .cf_handle(GlobalConfiguration::BLOCKMINT_DATA_COLUMN_NAME)
+            .ok_or_else(|| ErrorDetection::DatabaseError {
+                details: "Canonical block column not found".to_string(),
+            })?;
+        let batches = db
+            .cf_handle(GlobalConfiguration::TRANSACTION_BATCH_COLUMN_NAME)
+            .ok_or_else(|| ErrorDetection::DatabaseError {
+                details: "Canonical batch column not found".to_string(),
+            })?;
+        let mut write = WriteBatch::default();
+        // Exact keys avoid assumptions about decimal-key lexicographic ordering
+        // and avoid an exclusive upper-bound overflow at u64::MAX.
+        for height in from_height..=to_height {
+            write.delete_cf(blocks, format!("block_{height:010}").as_bytes());
+            write.delete_cf(batches, format!("tx_batch_{height:010}").as_bytes());
+        }
+        db.write_opt(&write, &Self::sync_write_options())
+            .map_err(|e| ErrorDetection::StorageError {
+                message: format!(
+                    "Failed to remove canonical projections {from_height}..={to_height}: {e}"
+                ),
+            })
+    }
+
     fn delete_block_by_index(&self, idx: u64) -> Result<(), ErrorDetection> {
         let db = self.open_db_blockchain()?;
         let cf = db

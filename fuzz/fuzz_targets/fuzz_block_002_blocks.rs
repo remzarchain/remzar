@@ -4,31 +4,24 @@ use fips204::ml_dsa_65;
 use libfuzzer_sys::fuzz_target;
 use std::sync::OnceLock;
 
+#[path = "../../src/utility/alpha_001_global_configuration.rs"]
+mod real_global_configuration;
+#[path = "../../src/utility/time_policy.rs"]
+mod real_time_policy;
+#[path = "../../src/utility/hash_system_remzarhash.rs"]
+mod real_remzarhash;
+#[path = "../../src/consensus/por_001_consensus_config.rs"]
+mod real_por_config;
+#[path = "../../src/consensus/por_002_puzzle_engine.rs"]
+mod real_por_engine;
+#[path = "../../src/consensus/por_003_puzzle_pool.rs"]
+mod real_por_pool;
+#[path = "../../src/consensus/por_004_puzzle_proof.rs"]
+mod real_por_proof;
+
 mod utility {
     pub mod alpha_001_global_configuration {
-        pub struct GlobalConfiguration;
-
-        impl GlobalConfiguration {
-            pub const MAX_BLOCK_SIZE: u64 = 2 * 1024 * 1024;
-            pub const MIN_BLOCK_SIZE: u64 = 64;
-
-            pub const MAX_METADATA_DECOMPRESSED_BYTES: usize = 8 * 1024;
-            pub const MIN_TIMESTAMP_SECS: u64 = 946_684_800;
-            pub const MAX_FUTURE_DRIFT_SECS: u64 = 3600 * 24 * 365 * 10;
-            pub const MAX_FUTURE_SKEW_SECS: u64 = Self::MAX_FUTURE_DRIFT_SECS;
-            pub const BLOCK_CREATION_INTERVAL_SECS: u64 = 30;
-            pub const SLOT_GATE_DRIFT_SECS: u64 = 2;
-
-            pub const GUARDIAN_SIG_LEN: usize = fips204::ml_dsa_65::SIG_LEN;
-
-            pub const DOMAIN_SEPARATION_ON: bool = false;
-            pub const DOMAIN_TAG: &'static [u8] = b"remzar_guardian_domain";
-
-            pub const MAX_BATCH_ITEMS: usize = 64;
-            pub const MAX_ITEM_BYTES: usize = 4096;
-            pub const MAX_TOTAL_BATCH_BYTES: usize =
-                Self::MAX_BATCH_ITEMS * Self::MAX_ITEM_BYTES;
-        }
+        pub use crate::real_global_configuration::*;
     }
 
     pub mod alpha_002_error_detection_system {
@@ -76,6 +69,15 @@ mod utility {
     }
 
     pub mod helper {
+        #[derive(Debug, Copy, Clone, serde::Serialize, serde::Deserialize)]
+        #[serde(transparent)]
+        pub struct Hash64(#[serde(with = "serde_u8_array_64")] pub [u8; 64]);
+        impl Hash64 {
+            pub fn from_bytes(bytes: [u8; 64]) -> Self { Self(bytes) }
+            pub fn as_bytes(&self) -> &[u8; 64] { &self.0 }
+        }
+
+        pub const UNIT_DIVISOR: u64 = 100_000_000;
         use crate::utility::alpha_002_error_detection_system::ErrorDetection;
         use serde::de::{Error as DeError, SeqAccess, Visitor};
         use serde::ser::SerializeTuple;
@@ -176,563 +178,30 @@ mod utility {
     }
 
     pub mod time_policy {
-        use crate::utility::alpha_001_global_configuration::GlobalConfiguration;
-        use crate::utility::alpha_002_error_detection_system::ErrorDetection;
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        /// 2000-01-01T00:00:00Z.
-        pub const UNIX_2000_SECS: u64 = 946_684_800;
-
-        /// 9999-12-31T23:59:59Z.
-        pub const UNIX_9999_SECS: u64 = 253_402_300_799;
-
-        pub const UNIX_2000_MILLIS: u64 = UNIX_2000_SECS * 1_000;
-        pub const UNIX_9999_MILLIS: u64 = UNIX_9999_SECS * 1_000;
-        pub const MAX_SLOT_GATE_DRIFT_SECS: u64 = 24 * 60 * 60;
-        pub const MAX_BLOCK_INTERVAL_SECS: u64 = 24 * 60 * 60;
-
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub struct ChainTimePolicyConfig {
-            pub genesis_time_unix: u64,
-            pub block_interval_secs: u64,
-            pub slot_gate_drift_secs: u64,
-        }
-
-        impl ChainTimePolicyConfig {
-            #[must_use]
-            pub fn new(
-                genesis_time_unix: u64,
-                block_interval_secs: u64,
-                slot_gate_drift_secs: u64,
-            ) -> Self {
-                Self {
-                    genesis_time_unix,
-                    block_interval_secs,
-                    slot_gate_drift_secs,
-                }
-            }
-
-            #[must_use]
-            pub fn from_genesis_and_globals(genesis_time_unix: u64) -> Self {
-                Self::new(
-                    genesis_time_unix,
-                    GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS,
-                    GlobalConfiguration::SLOT_GATE_DRIFT_SECS,
-                )
-            }
-
-            pub fn validate(&self) -> Result<(), ErrorDetection> {
-                TimePolicy::validate_unix_secs_structural("genesis_time_unix", self.genesis_time_unix)?;
-
-                if self.block_interval_secs == 0 {
-                    return Err(TimePolicy::validation_err(
-                        "ChainTimePolicyConfig invalid: block_interval_secs must be >= 1",
-                    ));
-                }
-
-                if self.block_interval_secs > MAX_BLOCK_INTERVAL_SECS {
-                    return Err(TimePolicy::validation_err(format!(
-                        "ChainTimePolicyConfig invalid: block_interval_secs={} exceeds max {}",
-                        self.block_interval_secs, MAX_BLOCK_INTERVAL_SECS
-                    )));
-                }
-
-                if self.slot_gate_drift_secs > MAX_SLOT_GATE_DRIFT_SECS {
-                    return Err(TimePolicy::validation_err(format!(
-                        "ChainTimePolicyConfig invalid: slot_gate_drift_secs={} exceeds max {}",
-                        self.slot_gate_drift_secs, MAX_SLOT_GATE_DRIFT_SECS
-                    )));
-                }
-
-                Ok(())
-            }
-
-            pub fn slot_start_unix_checked(&self, slot: u64) -> Result<u64, ErrorDetection> {
-                self.validate()?;
-                let offset = slot.checked_mul(self.block_interval_secs).ok_or_else(|| {
-                    TimePolicy::validation_err(format!(
-                        "slot_start_unix overflow while multiplying slot={} by block_interval_secs={}",
-                        slot, self.block_interval_secs
-                    ))
-                })?;
-                let start = self.genesis_time_unix.checked_add(offset).ok_or_else(|| {
-                    TimePolicy::validation_err(format!(
-                        "slot_start_unix overflow while adding genesis={} offset={}",
-                        self.genesis_time_unix, offset
-                    ))
-                })?;
-                TimePolicy::validate_unix_secs_structural("slot_start_unix", start)?;
-                Ok(start)
-            }
-
-            #[must_use]
-            pub fn slot_start_unix_saturating(&self, slot: u64) -> u64 {
-                self.genesis_time_unix
-                    .saturating_add(slot.saturating_mul(self.block_interval_secs.max(1)))
-            }
-
-            pub fn slot_for_timestamp_checked(&self, ts_unix: u64) -> Result<u64, ErrorDetection> {
-                self.validate()?;
-                TimePolicy::validate_unix_secs_structural("timestamp", ts_unix)?;
-
-                if ts_unix < self.genesis_time_unix.saturating_sub(self.slot_gate_drift_secs) {
-                    return Err(TimePolicy::validation_err(format!(
-                        "timestamp before genesis window: ts={} genesis={} drift={}s",
-                        ts_unix, self.genesis_time_unix, self.slot_gate_drift_secs
-                    )));
-                }
-
-                Ok(ts_unix
-                    .saturating_sub(self.genesis_time_unix)
-                    .div_euclid(self.block_interval_secs))
-            }
-
-            pub fn secs_into_slot_checked(
-                &self,
-                slot: u64,
-                ts_unix: u64,
-            ) -> Result<u64, ErrorDetection> {
-                self.validate()?;
-                TimePolicy::validate_unix_secs_structural("timestamp", ts_unix)?;
-                let slot_start = self.slot_start_unix_checked(slot)?;
-                Ok(ts_unix.saturating_sub(slot_start))
-            }
-        }
-
-        pub struct TimePolicy;
-
-        impl TimePolicy {
-            #[inline]
-            pub fn now_unix_secs_runtime() -> Result<u64, ErrorDetection> {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|e| ErrorDetection::TimestampError {
-                        message: "Timestamp error".into(),
-                        details: e.to_string(),
-                        source: None,
-                    })?
-                    .as_secs();
-
-                Self::validate_unix_secs_structural("runtime_now_unix_secs", now)?;
-                Ok(now)
-            }
-
-            #[inline]
-            pub fn now_unix_millis_runtime() -> Result<u64, ErrorDetection> {
-                let millis = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|e| ErrorDetection::TimestampError {
-                        message: "Timestamp error".into(),
-                        details: e.to_string(),
-                        source: None,
-                    })?
-                    .as_millis();
-
-                let now = u64::try_from(millis).map_err(|_| ErrorDetection::TimestampError {
-                    message: "Timestamp error".into(),
-                    details: "runtime UNIX milliseconds overflowed u64".into(),
-                    source: None,
-                })?;
-
-                Self::validate_unix_millis_structural("runtime_now_unix_millis", now)?;
-                Ok(now)
-            }
-
-            pub fn validate_unix_secs_structural(
-                label: &'static str,
-                ts: u64,
-            ) -> Result<(), ErrorDetection> {
-                if ts < UNIX_2000_SECS {
-                    return Err(Self::validation_err(format!(
-                        "{label}: timestamp below UNIX_2000_SECS: {ts}"
-                    )));
-                }
-
-                if ts > UNIX_9999_SECS {
-                    return Err(Self::validation_err(format!(
-                        "{label}: timestamp above UNIX_9999_SECS: {ts}"
-                    )));
-                }
-
-                Ok(())
-            }
-
-            pub fn validate_unix_millis_structural(
-                label: &'static str,
-                ts_ms: u64,
-            ) -> Result<(), ErrorDetection> {
-                if ts_ms < UNIX_2000_MILLIS {
-                    return Err(Self::validation_err(format!(
-                        "{label}: timestamp_ms below UNIX_2000_MILLIS: {ts_ms}"
-                    )));
-                }
-
-                if ts_ms > UNIX_9999_MILLIS {
-                    return Err(Self::validation_err(format!(
-                        "{label}: timestamp_ms above UNIX_9999_MILLIS: {ts_ms}"
-                    )));
-                }
-
-                Ok(())
-            }
-
-            pub fn validate_runtime_future_skew_secs(
-                label: &'static str,
-                ts: u64,
-                now_unix: u64,
-                max_future_skew_secs: u64,
-            ) -> Result<(), ErrorDetection> {
-                Self::validate_unix_secs_structural(label, ts)?;
-                Self::validate_unix_secs_structural("now_unix", now_unix)?;
-
-                let max_allowed = now_unix.checked_add(max_future_skew_secs).ok_or_else(|| {
-                    Self::validation_err(format!(
-                        "{label}: overflow computing future skew: now={now_unix} max_future_skew_secs={max_future_skew_secs}"
-                    ))
-                })?;
-
-                Self::validate_unix_secs_structural("runtime_future_skew_max_allowed", max_allowed)?;
-
-                if ts > max_allowed {
-                    return Err(Self::validation_err(format!(
-                        "{label}: timestamp too far in future: ts={ts} now={now_unix} max_future_skew_secs={max_future_skew_secs}"
-                    )));
-                }
-
-                Ok(())
-            }
-
-            pub fn validate_runtime_future_skew_secs_default(
-                label: &'static str,
-                ts: u64,
-                now_unix: u64,
-            ) -> Result<(), ErrorDetection> {
-                Self::validate_runtime_future_skew_secs(
-                    label,
-                    ts,
-                    now_unix,
-                    GlobalConfiguration::MAX_FUTURE_SKEW_SECS,
-                )
-            }
-
-            pub fn validate_block_timestamp_against_parent(
-                block_ts: u64,
-                parent_ts: u64,
-                min_delta_secs: u64,
-            ) -> Result<(), ErrorDetection> {
-                Self::validate_unix_secs_structural("block.timestamp", block_ts)?;
-                Self::validate_unix_secs_structural("parent_block.timestamp", parent_ts)?;
-
-                let min_allowed = parent_ts.checked_add(min_delta_secs).ok_or_else(|| {
-                    Self::validation_err(format!(
-                        "block.timestamp parent delta overflow: parent_ts={parent_ts} min_delta_secs={min_delta_secs}"
-                    ))
-                })?;
-
-                Self::validate_unix_secs_structural("block.min_allowed_timestamp", min_allowed)?;
-
-                if block_ts < min_allowed {
-                    return Err(Self::validation_err(format!(
-                        "block.timestamp too early: block_ts={block_ts} parent_ts={parent_ts} min_delta_secs={min_delta_secs}"
-                    )));
-                }
-
-                Ok(())
-            }
-
-            pub fn validate_block_timestamp_for_declared_slot(
-                cfg: ChainTimePolicyConfig,
-                declared_slot: u64,
-                block_ts: u64,
-            ) -> Result<(), ErrorDetection> {
-                cfg.validate()?;
-                Self::validate_unix_secs_structural("block.timestamp", block_ts)?;
-
-                let slot_start = cfg.slot_start_unix_checked(declared_slot)?;
-                let drift = cfg.slot_gate_drift_secs;
-                let earliest = slot_start.saturating_sub(drift);
-                let latest = slot_start
-                    .checked_add(cfg.block_interval_secs)
-                    .and_then(|v| v.checked_add(drift))
-                    .ok_or_else(|| {
-                        Self::validation_err(format!(
-                            "declared slot window overflow: slot={} slot_start={} block_interval={} drift={}",
-                            declared_slot, slot_start, cfg.block_interval_secs, drift
-                        ))
-                    })?;
-
-                Self::validate_unix_secs_structural("declared_slot.latest", latest)?;
-
-                if block_ts < earliest || block_ts > latest {
-                    return Err(Self::validation_err(format!(
-                        "block.timestamp outside declared slot window: slot={declared_slot} ts={block_ts} earliest={earliest} latest={latest} drift={drift}"
-                    )));
-                }
-
-                Ok(())
-            }
-
-            pub fn derive_slot_from_block_timestamp(
-                cfg: ChainTimePolicyConfig,
-                block_ts: u64,
-            ) -> Result<(u64, u64), ErrorDetection> {
-                cfg.validate()?;
-                Self::validate_unix_secs_structural("block.timestamp", block_ts)?;
-                let slot = cfg.slot_for_timestamp_checked(block_ts)?;
-                let secs_into_slot = cfg.secs_into_slot_checked(slot, block_ts)?;
-                Ok((slot, secs_into_slot))
-            }
-
-            pub fn canonical_event_timestamp_from_block(
-                label: &'static str,
-                containing_block_ts: u64,
-            ) -> Result<u64, ErrorDetection> {
-                Self::validate_unix_secs_structural(label, containing_block_ts)?;
-                Ok(containing_block_ts)
-            }
-
-            pub fn validate_tx_timestamp_within_block_window(
-                label: &'static str,
-                tx_ts: u64,
-                block_ts: u64,
-                allowed_delta_secs: u64,
-            ) -> Result<(), ErrorDetection> {
-                Self::validate_unix_secs_structural(label, tx_ts)?;
-                Self::validate_unix_secs_structural("block.timestamp", block_ts)?;
-
-                let earliest = block_ts.saturating_sub(allowed_delta_secs);
-                let latest = block_ts
-                    .checked_add(allowed_delta_secs)
-                    .ok_or_else(|| {
-                        Self::validation_err(format!(
-                            "{label}: overflow computing tx/block timestamp window: block_ts={block_ts} allowed_delta_secs={allowed_delta_secs}"
-                        ))
-                    })?;
-
-                Self::validate_unix_secs_structural("tx_block_window.latest", latest)?;
-
-                if tx_ts < earliest || tx_ts > latest {
-                    return Err(Self::validation_err(format!(
-                        "{label}: tx timestamp outside containing block window: tx_ts={tx_ts} block_ts={block_ts} allowed_delta_secs={allowed_delta_secs}"
-                    )));
-                }
-
-                Ok(())
-            }
-
-            pub fn validate_offchain_timestamp_ms(
-                label: &'static str,
-                ts_ms: u64,
-                now_ms: u64,
-                max_future_skew_ms: u64,
-                max_past_age_ms: Option<u64>,
-            ) -> Result<(), ErrorDetection> {
-                Self::validate_unix_millis_structural(label, ts_ms)?;
-                Self::validate_unix_millis_structural("now_ms", now_ms)?;
-
-                let max_allowed = now_ms.checked_add(max_future_skew_ms).ok_or_else(|| {
-                    Self::validation_err(format!(
-                        "{label}: overflow computing future skew ms: now_ms={now_ms} max_future_skew_ms={max_future_skew_ms}"
-                    ))
-                })?;
-
-                Self::validate_unix_millis_structural("offchain_future_skew_max_allowed", max_allowed)?;
-
-                if ts_ms > max_allowed {
-                    return Err(Self::validation_err(format!(
-                        "{label}: timestamp_ms too far in future: ts_ms={ts_ms} now_ms={now_ms} max_future_skew_ms={max_future_skew_ms}"
-                    )));
-                }
-
-                if let Some(max_past) = max_past_age_ms {
-                    let min_allowed = now_ms.saturating_sub(max_past);
-                    if ts_ms < min_allowed {
-                        return Err(Self::validation_err(format!(
-                            "{label}: timestamp_ms too old: ts_ms={ts_ms} now_ms={now_ms} max_past_age_ms={max_past}"
-                        )));
-                    }
-                }
-
-                Ok(())
-            }
-
-            #[inline]
-            pub(crate) fn validation_err(message: impl Into<String>) -> ErrorDetection {
-                ErrorDetection::ValidationError {
-                    message: message.into(),
-                    tx_id: None,
-                }
-            }
-        }
+        pub use crate::real_time_policy::*;
     }
 
     pub mod hash_system_remzarhash {
-        use crate::utility::alpha_002_error_detection_system::ErrorDetection;
-        use blake3::Hasher;
-        use postcard::to_allocvec;
-        use serde::Serialize;
-
-        pub struct RemzarHash;
-
-        impl RemzarHash {
-            const MAX_SERIALIZED_BYTES: usize = 4 * 1024 * 1024;
-
-            #[inline]
-            fn ensure_size_limit(len: usize, context: &'static str) -> Result<(), ErrorDetection> {
-                if len > Self::MAX_SERIALIZED_BYTES {
-                    return Err(ErrorDetection::ValidationError {
-                        message: format!(
-                            "{context} serialized size {len} exceeds MAX_SERIALIZED_BYTES {}",
-                            Self::MAX_SERIALIZED_BYTES
-                        ),
-                        tx_id: None,
-                    });
-                }
-
-                Ok(())
-            }
-
-            #[inline]
-            pub fn compute_bytes_hash(bytes: &[u8]) -> [u8; 64] {
-                let mut h = Hasher::new();
-                h.update(bytes);
-
-                let mut out = [0u8; 64];
-                h.finalize_xof().fill(&mut out);
-                out
-            }
-
-            #[inline]
-            pub fn compute_bytes_hash_hex(bytes: &[u8]) -> String {
-                hex::encode(Self::compute_bytes_hash(bytes))
-            }
-
-            pub fn compute_data_hash<T: Serialize + ?Sized>(
-                data: &T,
-            ) -> Result<String, ErrorDetection> {
-                let bytes = to_allocvec(data).map_err(|e| ErrorDetection::SerializationError {
-                    details: e.to_string(),
-                })?;
-
-                Self::ensure_size_limit(bytes.len(), "compute_data_hash")?;
-                Ok(Self::compute_bytes_hash_hex(&bytes))
-            }
-
-            pub fn compute_merkle_root<T: Serialize + Send + Sync>(
-                transactions: &[T],
-            ) -> Result<String, ErrorDetection> {
-                let mut h = Hasher::new();
-
-                if transactions.is_empty() {
-                    h.update(b"EMPTY_MERKLE_ROOT");
-                } else {
-                    for tx in transactions {
-                        let bytes =
-                            to_allocvec(tx).map_err(|e| ErrorDetection::SerializationError {
-                                details: e.to_string(),
-                            })?;
-
-                        Self::ensure_size_limit(bytes.len(), "compute_merkle_root(tx)")?;
-                        h.update(&bytes);
-                    }
-                }
-
-                let mut out = [0u8; 64];
-                h.finalize_xof().fill(&mut out);
-                Ok(hex::encode(out))
-            }
-
-            pub fn compute_dummy_hash() -> String {
-                Self::compute_bytes_hash_hex(b"remzar_empty_block_mint")
-            }
-        }
+        pub use crate::real_remzarhash::*;
     }
 }
 
 mod consensus {
-    pub mod por_002_puzzle_engine {
-        #[derive(Debug, Default)]
-        pub struct PorPuzzleEngine;
-    }
-
-    pub mod por_004_puzzle_proof {
-        use crate::consensus::por_002_puzzle_engine::PorPuzzleEngine;
-        use crate::utility::alpha_002_error_detection_system::ErrorDetection;
-
-        #[derive(Debug, Clone, PartialEq, Eq)]
-        pub struct PorPuzzleProof {
-            pub height: u64,
-            pub validator: String,
-            pub prev_block_hash: [u8; 64],
-            pub output: u128,
-        }
-
-        impl PorPuzzleProof {
-            pub fn verify_with_engine_checked(
-                &self,
-                _engine: &PorPuzzleEngine,
-            ) -> Result<bool, ErrorDetection> {
-                Ok(self.output != 0)
-            }
-        }
-    }
+    pub mod por_001_consensus_config { pub use crate::real_por_config::*; }
+    pub mod por_002_puzzle_engine { pub use crate::real_por_engine::*; }
+    pub mod por_003_puzzle_pool { pub use crate::real_por_pool::*; }
+    pub mod por_004_puzzle_proof { pub use crate::real_por_proof::*; }
 }
 
 #[path = "../../src/cryptography/ml_dsa_65_004_guardian_signature.rs"]
 mod real_guardian_signature;
 
+#[path = "../../src/cryptography/ml_dsa_65_002_merkleproof.rs"]
+mod real_merkleproof;
+
 mod cryptography {
     pub mod ml_dsa_65_002_merkleproof {
-        use crate::utility::alpha_001_global_configuration::GlobalConfiguration;
-        use crate::utility::alpha_002_error_detection_system::ErrorDetection;
-
-        pub fn compute_merkle_root(
-            hashes: &[[u8; 64]],
-        ) -> Result<([u8; 64], Vec<Vec<[u8; 64]>>), ErrorDetection> {
-            if hashes.len() > GlobalConfiguration::MAX_BATCH_ITEMS {
-                return Err(ErrorDetection::MerkleProofGenerationError {
-                    reason: format!(
-                        "hash count {} exceeds MAX_BATCH_ITEMS {}",
-                        hashes.len(),
-                        GlobalConfiguration::MAX_BATCH_ITEMS
-                    ),
-                });
-            }
-
-            let mut current = if hashes.is_empty() {
-                vec![crate::utility::hash_system_remzarhash::RemzarHash::compute_bytes_hash(
-                    b"EMPTY_GUARDIAN_BATCH",
-                )]
-            } else {
-                hashes.to_vec()
-            };
-
-            let mut levels = vec![current.clone()];
-
-            while current.len() > 1 {
-                let mut next = Vec::with_capacity((current.len() + 1) / 2);
-
-                for pair in current.chunks(2) {
-                    let left = pair[0];
-                    let right = if pair.len() == 2 { pair[1] } else { pair[0] };
-
-                    let mut buf = Vec::with_capacity(128);
-                    buf.extend_from_slice(&left);
-                    buf.extend_from_slice(&right);
-
-                    next.push(
-                        crate::utility::hash_system_remzarhash::RemzarHash::compute_bytes_hash(
-                            &buf,
-                        ),
-                    );
-                }
-
-                current = next;
-                levels.push(current.clone());
-            }
-
-            Ok((current[0], levels))
-        }
+        pub use crate::real_merkleproof::*;
     }
 
     pub mod ml_dsa_65_004_guardian_signature {
@@ -1393,12 +862,8 @@ fn exercise_time_policy(data: &[u8]) {
             cfg, slot, block_ts,
         ));
 
-        let parent_ts = block_ts.saturating_sub(block_interval);
-        let _ = touch_result(TimePolicy::validate_block_timestamp_against_parent(
-            block_ts,
-            parent_ts,
-            block_interval,
-        ));
+        let parent_ts = block_ts.saturating_sub(1);
+        let _ = touch_result(TimePolicy::validate_parent_timestamp_order(block_ts, parent_ts));
 
         let now = block_ts.saturating_add(read_u64(data, 1224) % 100_000);
         let _ = touch_result(TimePolicy::validate_runtime_future_skew_secs_default(
@@ -1412,7 +877,41 @@ fn exercise_time_policy(data: &[u8]) {
     let _ = touch_result(TimePolicy::now_unix_millis_runtime());
 }
 
+fn exercise_parent_context(data: &[u8]) {
+    let mut parent = Block::new(make_genesis_metadata(data), None, canonical_wallet(data, 901), 0)
+        .expect("valid parent fixture");
+    parent.metadata.timestamp = GlobalConfiguration::MIN_TIMESTAMP_SECS + 1000;
+    parent.block_hash = hex::decode(parent.compute_block_hash().expect("parent hash"))
+        .expect("parent hex").try_into().expect("64-byte parent hash");
+    assert!(parent.validate_structural().is_ok());
+    let mut metadata = make_valid_metadata(data, false);
+    metadata.index = 1;
+    metadata.previous_hash = parent.block_hash;
+    metadata.merkle_root = different_nonzero_hash(data, 902, &parent.block_hash);
+    metadata.timestamp = parent.metadata.timestamp + 1;
+    let child = Block::new(metadata, None, canonical_wallet(data, 903), 0)
+        .expect("valid child fixture");
+    assert!(child.validate_with_parent(&parent).is_ok());
+    for timestamp in [parent.metadata.timestamp, parent.metadata.timestamp - 1] {
+        let mut metadata = child.metadata.clone();
+        metadata.timestamp = timestamp;
+        let bad = Block::new(metadata, None, child.miner_wallet().to_string(), 0)
+            .expect("structurally valid but contextually invalid child");
+        assert!(bad.validate_with_parent(&parent).is_err());
+    }
+    let mut metadata = child.metadata.clone();
+    metadata.index = 2;
+    let bad = Block::new(metadata, None, child.miner_wallet().to_string(), 0).expect("height fixture");
+    assert!(bad.validate_with_parent(&parent).is_err());
+    let mut metadata = child.metadata.clone();
+    metadata.previous_hash = different_nonzero_hash(data, 904, &metadata.merkle_root);
+    if metadata.previous_hash == parent.block_hash { metadata.previous_hash[0] ^= 1; }
+    let bad = Block::new(metadata, None, child.miner_wallet().to_string(), 0).expect("parent hash fixture");
+    assert!(bad.validate_with_parent(&parent).is_err());
+}
+
 fuzz_target!(|data: &[u8]| {
+    exercise_parent_context(data);
     exercise_time_policy(data);
     exercise_constructors(data);
     exercise_raw_deserialize(data);

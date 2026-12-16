@@ -50,7 +50,7 @@ impl S06ReceiveRemzar {
         Self::flush_stdout(json_logger, "ReceiveRemzarFlushStdoutFailed")?;
 
         let mut s = String::new();
-        io::stdin().read_line(&mut s).map_err(|e| {
+        let bytes_read = io::stdin().read_line(&mut s).map_err(|e| {
             let msg = format!("Failed to read input: {}", e);
             json_logger.log_error_event("rx", log_code, &msg).ok();
             ErrorDetection::IoError {
@@ -59,6 +59,18 @@ impl S06ReceiveRemzar {
                 source: Some(Box::new(e)),
             }
         })?;
+
+        // EOF is not an invalid answer: stop instead of retrying the prompt.
+        if bytes_read == 0 {
+            return Err(ErrorDetection::IoError {
+                message: "Input ended; receive operation canceled.".to_string(),
+                code: None,
+                source: Some(Box::new(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Standard input reached EOF.",
+                ))),
+            });
+        }
 
         if s.len() > cap {
             let msg = format!("Input too long (max {} chars)", cap);

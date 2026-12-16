@@ -2,6 +2,8 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config, FileFailurePersistence};
 
 use fips204::ml_dsa_65;
+use fips204::traits::{KeyGen, SerDes};
+use remzar::utility::helper::derive_wallet_id_from_pubkey_bytes;
 
 use remzar::blockchain::block_001_metadata::BlockMetadata;
 use remzar::blockchain::block_002_blocks::Block;
@@ -17,9 +19,11 @@ use remzar::storage::rocksdb_005_manager::RockDBManager;
 use remzar::utility::alpha_001_global_configuration::GlobalConfiguration;
 use remzar::utility::alpha_003_detection_system::DetectionSystem;
 
+use remzar::utility::alpha_002_error_detection_system::ErrorDetection;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -27,8 +31,72 @@ struct BuilderCtx {
     builder: BlockchainBuilder,
     db: Arc<RockDBManager>,
     mempool: Arc<MemPool>,
+    tm: Arc<TimeManager>,
     wallet: String,
     _root: PathBuf,
+}
+
+static MINT_LOCK: Mutex<()> = Mutex::new(());
+
+// Use the same TimeManager as the builder. The runtime clock is real: a
+// successful integration mint must wait for an admitted proposal window.
+// Only pre-puzzle admission races are retried; other errors fail immediately.
+fn scheduled_mint(ctx: &mut BuilderCtx) -> Block {
+    let _guard = MINT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let started = Instant::now();
+    let timeout = Duration::from_secs(180);
+    let parent_height = ctx.db.get_tip_height().expect("read mint parent height");
+    let parent_hash = ctx
+        .db
+        .get_latest_block_hash()
+        .expect("read mint parent hash");
+    let height = parent_height.checked_add(1).expect("mint height overflow");
+
+    loop {
+        assert!(
+            started.elapsed() < timeout,
+            "timed out waiting for local mint admission at height {height}"
+        );
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before UNIX epoch");
+        let budget = ctx
+            .tm
+            .local_proposal_budget(height, wall.as_secs())
+            .expect("invalid local proposal timing configuration");
+        // Start near the beginning of an admitted second, leaving room for
+        // preflight before the consensus code samples the wall clock again.
+        if budget.is_none() || wall.subsec_millis() >= 150 {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        match ctx.builder.create_new_block(true) {
+            Ok(block) => return block,
+            Err(ErrorDetection::ValidationError { message, .. })
+                if message.starts_with("too late in round to start puzzle safely")
+                    || message
+                        == "Insufficient puzzle time before proposal or round boundary after assembly reserve" =>
+            {
+                // These errors precede puzzle execution and persistence.
+                assert_eq!(
+                    ctx.db
+                        .get_tip_height()
+                        .expect("read tip after admission race"),
+                    parent_height
+                );
+                assert_eq!(
+                    ctx.db
+                        .get_latest_block_hash()
+                        .expect("read hash after admission race"),
+                    parent_hash
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => panic!("create_new_block failed at height {height}: {err:?}"),
+        }
+    }
 }
 
 fn err_text<E: core::fmt::Debug>(err: E) -> String {
@@ -117,7 +185,7 @@ fn new_builder_ctx_with_wallet(label: &str, wallet: String) -> BuilderCtx {
         Arc::clone(&db),
         Arc::clone(&mempool),
         wallet.clone(),
-        tm,
+        Arc::clone(&tm),
         signing_key,
     )
     .expect("BlockchainBuilder::new should succeed for valid wallet");
@@ -126,6 +194,7 @@ fn new_builder_ctx_with_wallet(label: &str, wallet: String) -> BuilderCtx {
         builder,
         db,
         mempool,
+        tm,
         wallet,
         _root: root,
     }
@@ -207,19 +276,54 @@ fn prop_assert_can_live(ctx: &BuilderCtx) {
 fn make_transfer(seed: u64, index: usize, amount: u64) -> Transaction {
     let i = u64::try_from(index).expect("test index should fit u64");
 
-    let sender = wallet_u64(seed.wrapping_add(i).wrapping_add(10_000));
+    let seed_bytes = seed.wrapping_add(i).wrapping_add(10_000).to_le_bytes();
+    let (public, key) = ml_dsa_65::KG::keygen_from_seed(blake3::hash(&seed_bytes).as_bytes());
+    let sender = derive_wallet_id_from_pubkey_bytes(&public.into_bytes());
     let receiver = wallet_u64(seed.wrapping_add(i).wrapping_add(20_000));
 
-    Transaction::new(sender, receiver, amount.max(1))
+    Transaction::new(sender, receiver, amount.max(1), 0, &key)
         .expect("generated transfer should be structurally valid")
 }
 
 fn add_transfers_to_mempool(ctx: &BuilderCtx, seed: u64, count: usize, amount: u64) {
-    for index in 0..count {
-        let tx = make_transfer(seed, index, amount);
+    if count == 0 {
+        return;
+    }
+    let transfers: Vec<_> = (0..count).map(|i| make_transfer(seed, i, amount)).collect();
+    let mut state = ctx.db.load_state().expect("load fresh test account state");
+    assert!(
+        state.get_balances().is_empty(),
+        "fixture needs a fresh ledger"
+    );
+    assert_eq!(state.total_issued_micro(), 0);
 
+    // Persist the whole initial allocation before the loader derives opening issuance.
+    let mut opening_supply = 0_u64;
+    for tx in &transfers {
+        let sender = std::str::from_utf8(&tx.sender).expect("canonical test sender");
+        assert_eq!(
+            state.get_balance(sender),
+            0,
+            "fixture senders must be distinct"
+        );
+        state.set_balance(sender, tx.amount);
+        opening_supply = opening_supply
+            .checked_add(tx.amount)
+            .expect("fixture supply fits");
+    }
+    ctx.db
+        .store_state(&state)
+        .expect("store initial sender balances");
+    let funded = ctx.db.load_state().expect("load funded opening ledger");
+    assert_eq!(funded.total_issued_micro(), opening_supply);
+    assert_eq!(
+        funded.get_balances().values().copied().sum::<u64>(),
+        opening_supply
+    );
+
+    for tx in &transfers {
         ctx.mempool
-            .add_transaction(&tx)
+            .add_transaction(tx)
             .expect("generated transfer should add to mempool");
     }
 }
@@ -664,10 +768,7 @@ proptest! {
         let _parent = store_genesis_parent(&ctx);
         seed_founder(&mut ctx);
 
-        let block = ctx
-            .builder
-            .create_new_block(true)
-            .expect("seeded founder should mint block 1");
+        let block = scheduled_mint(&mut ctx);
 
         prop_assert_eq!(
             block.metadata.index,
@@ -703,10 +804,7 @@ proptest! {
         let parent = store_genesis_parent(&ctx);
         seed_founder(&mut ctx);
 
-        let block = ctx
-            .builder
-            .create_new_block(true)
-            .expect("seeded founder should mint block 1");
+        let block = scheduled_mint(&mut ctx);
 
         prop_assert_eq!(
             block.metadata.previous_hash,
@@ -736,10 +834,7 @@ proptest! {
         let _parent = store_genesis_parent(&ctx);
         seed_founder(&mut ctx);
 
-        let block = ctx
-            .builder
-            .create_new_block(true)
-            .expect("seeded founder should mint block 1");
+        let block = scheduled_mint(&mut ctx);
 
         prop_assert_ne!(
             block.metadata.guardian_signature,
@@ -756,25 +851,23 @@ proptest! {
 
     // 019/25
     #[test]
-    fn test_019_committed_puzzle_proof_if_present_is_aligned_to_block_metadata(
+    fn test_019_committed_puzzle_proof_is_present_and_aligned_to_block_metadata(
         seed in any::<u64>(),
     ) {
         let wallet = wallet_u64(seed);
 
         let mut ctx = new_builder_ctx_with_wallet(
-            "committed_puzzle_proof_if_present_is_aligned_to_block_metadata",
+            "committed_puzzle_proof_is_present_and_aligned_to_block_metadata",
             wallet.clone(),
         );
 
         let _parent = store_genesis_parent(&ctx);
         seed_founder(&mut ctx);
 
-        let block = ctx
-            .builder
-            .create_new_block(true)
-            .expect("seeded founder should mint block 1");
+        let block = scheduled_mint(&mut ctx);
 
-        if let Some(proof) = block.metadata.puzzle_proof.as_ref() {
+        {
+            let proof = block.metadata.puzzle_proof.as_ref().expect("minted block must commit its mandatory puzzle proof");
             prop_assert_eq!(
                 proof.height,
                 block.metadata.index,
@@ -809,10 +902,7 @@ proptest! {
         let _parent = store_genesis_parent(&ctx);
         seed_founder(&mut ctx);
 
-        let block = ctx
-            .builder
-            .create_new_block(true)
-            .expect("seeded founder should mint block 1");
+        let block = scheduled_mint(&mut ctx);
 
         let by_index = ctx
             .db
@@ -853,10 +943,7 @@ proptest! {
         let _parent = store_genesis_parent(&ctx);
         seed_founder(&mut ctx);
 
-        let _block = ctx
-            .builder
-            .create_new_block(true)
-            .expect("seeded founder should mint block 1");
+        let _block = scheduled_mint(&mut ctx);
 
         let batch = batch_for_height(&ctx, 1);
 
@@ -887,10 +974,7 @@ proptest! {
         let _parent = store_genesis_parent(&ctx);
         seed_founder(&mut ctx);
 
-        let _block = ctx
-            .builder
-            .create_new_block(true)
-            .expect("seeded founder should mint block 1");
+        let _block = scheduled_mint(&mut ctx);
 
         let block_bytes = block_bytes_for_height(&ctx, 1);
 
@@ -932,10 +1016,7 @@ proptest! {
             "test should start with one user transaction in mempool"
         );
 
-        let _block = ctx
-            .builder
-            .create_new_block(true)
-            .expect("seeded founder should mint block 1 with transfer");
+        let _block = scheduled_mint(&mut ctx);
 
         let batch = batch_for_height(&ctx, 1);
 
@@ -977,10 +1058,7 @@ proptest! {
             "test should start with generated transfers in mempool"
         );
 
-        let _block = ctx
-            .builder
-            .create_new_block(true)
-            .expect("seeded founder should mint block 1 with small transfer set");
+        let _block = scheduled_mint(&mut ctx);
 
         let batch = batch_for_height(&ctx, 1);
 
@@ -1016,10 +1094,7 @@ proptest! {
 
         add_transfers_to_mempool(&ctx, seed, count, amount);
 
-        let block = ctx
-            .builder
-            .create_new_block(true)
-            .expect("seeded founder should mint block 1");
+        let block = scheduled_mint(&mut ctx);
 
         block
             .metadata

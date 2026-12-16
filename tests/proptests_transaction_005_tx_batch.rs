@@ -13,15 +13,28 @@ use remzar::cryptography::ml_dsa_65_001_keypairs::MlDsa65Keypair;
 use remzar::network::p2p_006_reqresp::Hash;
 use remzar::utility::alpha_001_global_configuration::GlobalConfiguration;
 
+fn test_signer(label: &[u8]) -> (String, fips204::ml_dsa_65::PrivateKey) {
+    use fips204::traits::{KeyGen, SerDes};
+    let seed = blake3::hash(label);
+    let (public, secret) = fips204::ml_dsa_65::KG::keygen_from_seed(seed.as_bytes());
+    (
+        remzar::utility::helper::derive_wallet_id_from_pubkey_bytes(&public.into_bytes()),
+        secret,
+    )
+}
+
 fn wallet(tag: u8, seed: u64) -> String {
     format!("r{tag:02x}{seed:0126x}")
 }
 
 fn transfer_tx(seed: u64, amount: u64) -> Transaction {
+    let (sender, key) = test_signer(&seed.to_be_bytes());
     Transaction::new(
-        wallet(0x10, seed),
+        sender,
         wallet(0x20, seed.saturating_add(1)),
         amount.max(1),
+        0,
+        &key,
     )
     .expect("generated transfer transaction should be valid")
 }
@@ -112,7 +125,7 @@ fn serialized_kind_len(kind: &TxKind) -> usize {
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]

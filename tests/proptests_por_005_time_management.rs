@@ -61,15 +61,13 @@ proptest! {
 
     // 01/25
     #[test]
-    fn test_001_time_config_from_genesis_ts_clamps_and_derives_safe_values(
-        genesis_ts in any::<u64>(),
+    fn test_001_time_config_from_genesis_ts_preserves_input_and_derives_network_values(
+        genesis_ts in prop_oneof![Just(0u64), Just(946_684_800u64), Just(253_402_300_799u64), Just(253_402_300_800u64), 946_684_800u64..=253_402_300_799u64, any::<u64>()],
     ) {
         let cfg = TimeConfig::from_genesis_ts(genesis_ts);
 
-        prop_assert!(
-            cfg.genesis_time_unix >= 1,
-            "genesis timestamp must be clamped to at least 1"
-        );
+        prop_assert_eq!(cfg.genesis_time_unix, genesis_ts, "constructor must preserve input");
+        prop_assert_eq!(cfg.validate().is_ok(), (946_684_800..=253_402_300_799).contains(&genesis_ts));
 
         prop_assert!(
             cfg.block_interval_secs >= 1,
@@ -137,9 +135,9 @@ proptest! {
         );
 
         prop_assert_eq!(
-            manager.height_start_unix(slot),
+            manager.height_start_unix(slot + 1),
             slot_start,
-            "height_start_unix must alias slot_start_unix"
+            "height h starts at slot h - 1"
         );
 
         prop_assert_eq!(
@@ -149,7 +147,7 @@ proptest! {
         );
 
         prop_assert_eq!(
-            manager.secs_since_height_start(slot, now),
+            manager.secs_since_height_start(slot + 1, now),
             offset,
             "secs_since_height_start must return offset from deterministic height start"
         );
@@ -186,9 +184,9 @@ proptest! {
 
     // 04/25
     #[test]
-    fn test_004_round_for_height_at_time_matches_elapsed_divided_by_failover_window(
+    fn test_004_round_for_height_at_time_counts_usable_windows_in_elapsed_slots(
         genesis_seed in any::<u64>(),
-        height in 0u64..=1_000_000u64,
+        height in 1u64..=1_000_000u64,
         since in 0u64..=10_000u64,
     ) {
         let manager = manager_from_seed(genesis_seed);
@@ -201,10 +199,14 @@ proptest! {
         let now = start.saturating_add(since);
         let tau = manager.failover_window_secs().max(1);
 
+        let rounds_per_slot = manager.failover_max_rounds();
+        let within = ((since % bi) / tau).min(rounds_per_slot - 1);
+        let expected_round = (since / bi) * rounds_per_slot + within;
+
         prop_assert_eq!(
             manager.round_for_height_at_time(height, now),
-            since / tau,
-            "round_for_height_at_time must be elapsed seconds divided by failover window"
+            expected_round,
+            "round_for_height_at_time must count usable windows across slots"
         );
 
         let (round_from_ts, since_from_ts) = manager
@@ -219,8 +221,8 @@ proptest! {
 
         prop_assert_eq!(
             round_from_ts,
-            since / tau,
-            "timestamp-derived round must match elapsed / failover window"
+            expected_round,
+            "timestamp-derived round must match the usable-window schedule"
         );
     }
 
@@ -291,44 +293,24 @@ proptest! {
 
         prop_assert_eq!(
             derived_round,
-            offset / tau,
-            "timestamp-derived round must equal offset / failover window"
+            (offset / tau).min(manager.failover_max_rounds() - 1),
+            "the tail must stay in the last usable round"
         );
     }
 
     // 07/25
     #[test]
-    fn test_007_timestamp_gating_accepts_height_start_and_drift_before_height_start(
+    fn test_007_timestamp_gating_accepts_nominal_start_and_rejects_early_timestamps(
         genesis_seed in any::<u64>(),
-        height in 0u64..=1_000_000u64,
+        height in 1u64..=1_000_000u64,
         back_seed in any::<u64>(),
     ) {
         let manager = manager_from_seed(genesis_seed);
-        let bi = manager.block_interval_secs();
-
-        prop_assume!(height <= safe_slot_bound(&manager));
-        prop_assume!(height <= u64::MAX.saturating_sub(manager.cfg().genesis_time_unix) / bi);
-
         let start = manager.height_start_unix(height);
-        let drift = manager.slot_gate_drift_secs();
-        let back = if drift == 0 { 0 } else { back_seed % drift.saturating_add(1) };
-        let ts = start.saturating_sub(back);
-
-        let (round, since) = manager
-            .round_for_height_from_block_timestamp(height, ts)
-            .expect("timestamp within drift before height start should be accepted");
-
-        prop_assert_eq!(
-            round,
-            0,
-            "timestamp before height start but within drift must resolve to round 0"
-        );
-
-        prop_assert_eq!(
-            since,
-            0,
-            "timestamp before height start but within drift must resolve to since=0"
-        );
+        prop_assert_eq!(manager.round_for_height_from_block_timestamp(height, start).unwrap(), (0, 0));
+        let back = 1 + back_seed % manager.slot_gate_drift_secs().max(1);
+        prop_assert!(manager.round_for_height_from_block_timestamp(height, start - back).is_err());
+        prop_assert!(manager.round_for_height_from_block_timestamp(0, start).is_err());
     }
 
     // 08/25
@@ -552,16 +534,16 @@ proptest! {
 
     // 14/25
     #[test]
-    fn test_014_height_start_unix_exactly_aliases_slot_start_for_all_heights(
+    fn test_014_height_start_unix_maps_height_to_preceding_slot(
         genesis_seed in any::<u64>(),
-        height in any::<u64>(),
+        height in prop_oneof![0u64..=1_000_000u64, any::<u64>()],
     ) {
         let manager = manager_from_seed(genesis_seed);
 
         prop_assert_eq!(
             manager.height_start_unix(height),
-            manager.slot_start_unix(height),
-            "height_start_unix must remain a pure alias of slot_start_unix"
+            manager.slot_start_unix(height.saturating_sub(1)),
+            "height_start_unix must map height h to slot h.saturating_sub(1)"
         );
     }
 

@@ -9,7 +9,6 @@ use remzar::utility::alpha_002_error_detection_system::ErrorDetection;
 use serde_json::json;
 use std::error::Error;
 use std::io;
-use std::time::Duration;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -41,9 +40,9 @@ fn prev_hash(seed: u64) -> [u8; 64] {
     out
 }
 
-fn zero_delay_engine(kind: PorPuzzleKind) -> PorPuzzleEngine {
+fn network_duration_engine(kind: PorPuzzleKind) -> PorPuzzleEngine {
     PorPuzzleEngine::new(PorConsensusConfig {
-        target_block_time: Duration::ZERO,
+        target_block_time: PorConsensusConfig::from_globals().target_block_time,
         puzzle_kind: kind,
         max_local_puzzle_ms: 1,
     })
@@ -62,15 +61,39 @@ fn validation_message<T>(result: Result<T, ErrorDetection>) -> TestResult<String
     }
 }
 
+// Independent Fibonacci reference for proof fixtures. Production verification
+// is still exercised; these tests do not need the local solver's real delay.
+fn fibonacci_output(n: u32) -> u128 {
+    let (mut a, mut b) = (0_u128, 1_u128);
+    for _ in 0..n {
+        (a, b) = (b, a.saturating_add(b));
+    }
+    a
+}
+
+fn fibonacci_solution(header: &PorPuzzleHeader) -> PorPuzzleSolution {
+    assert_eq!(header.kind, PorPuzzleKind::FibonacciDelayDev);
+    PorPuzzleSolution {
+        header: header.clone(),
+        output: fibonacci_output(header.param),
+        solved_in_ms: 0,
+    }
+}
+
+fn expected_fibonacci_verification(engine: &PorPuzzleEngine, proof: &PorPuzzleProof) -> bool {
+    let header = engine.derive_puzzle(proof.height, &proof.validator, proof.prev_block_hash);
+    proof.output == fibonacci_output(header.param)
+}
+
 fn valid_fibonacci_solution(
     height: u64,
     seed: u64,
 ) -> TestResult<(PorPuzzleEngine, PorPuzzleSolution)> {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(seed);
     let hash = prev_hash(seed);
     let header = engine.derive_puzzle(height, &validator, hash);
-    let solution = engine.solve_locally_checked(&header)?;
+    let solution = fibonacci_solution(&header);
 
     Ok((engine, solution))
 }
@@ -103,8 +126,8 @@ fn packed_factor_solution(n: u64, p: u64) -> u128 {
     (u128::from(n) << 64) | u128::from(p)
 }
 
-fn valid_factorization_proof() -> TestResult<(PorPuzzleEngine, PorPuzzleProof, u64)> {
-    let engine = zero_delay_engine(PorPuzzleKind::FactorizationDelayDev);
+fn bounded_non_network_factorization_proof() -> TestResult<(PorPuzzleEngine, PorPuzzleProof, u64)> {
+    let engine = network_duration_engine(PorPuzzleKind::FactorizationDelayDev);
     let validator = wallet(9_000);
 
     for seed in 0_u64..1_000_000_u64 {
@@ -284,7 +307,7 @@ fn test_15_structural_accepts_height_upper_bound_exactly() -> TestResult {
     let validator = proof.validator.clone();
     let hash = proof.prev_block_hash;
     let header = engine.derive_puzzle(10_000_000, &validator, hash);
-    let solution = engine.solve_locally_checked(&header)?;
+    let solution = fibonacci_solution(&header);
 
     proof.output = solution.output;
 
@@ -499,7 +522,7 @@ fn test_31_json_prev_block_hash_wrong_length_is_rejected() -> TestResult {
 #[test]
 fn test_32_verify_with_wrong_engine_kind_returns_false() -> TestResult {
     let (_fib_engine, proof) = valid_fibonacci_proof(32, 32)?;
-    let fact_engine = zero_delay_engine(PorPuzzleKind::FactorizationDelayDev);
+    let fact_engine = network_duration_engine(PorPuzzleKind::FactorizationDelayDev);
 
     assert!(!proof.verify_with_engine_checked(&fact_engine)?);
     assert!(!proof.verify_with_engine(&fact_engine));
@@ -510,7 +533,7 @@ fn test_32_verify_with_wrong_engine_kind_returns_false() -> TestResult {
 fn test_33_verify_and_record_with_wrong_engine_kind_returns_false_without_recording() -> TestResult
 {
     let (_fib_engine, proof) = valid_fibonacci_proof(33, 33)?;
-    let fact_engine = zero_delay_engine(PorPuzzleKind::FactorizationDelayDev);
+    let fact_engine = network_duration_engine(PorPuzzleKind::FactorizationDelayDev);
     let mut pool = PorPuzzlePool::new();
 
     assert!(!proof.verify_and_record_checked(&fact_engine, &mut pool)?);
@@ -520,12 +543,15 @@ fn test_33_verify_and_record_with_wrong_engine_kind_returns_false_without_record
 }
 
 #[test]
-fn test_34_verify_rejects_mutated_height_with_recomputed_structural_validity() -> TestResult {
+fn test_34_verify_mutated_height_matches_rederived_output() -> TestResult {
     let (engine, mut proof) = valid_fibonacci_proof(34, 34)?;
     proof.height = 35;
 
     assert!(proof.validate_structural().is_ok());
-    assert!(!proof.verify_with_engine_checked(&engine)?);
+    assert_eq!(
+        proof.verify_with_engine_checked(&engine)?,
+        expected_fibonacci_verification(&engine, &proof)
+    );
     Ok(())
 }
 
@@ -557,28 +583,28 @@ fn test_36_verify_rejects_mutated_output_to_nonzero_wrong_value() -> TestResult 
 }
 
 #[test]
-fn test_37_factorization_valid_proof_verifies() -> TestResult {
-    let (engine, proof, _n) = valid_factorization_proof()?;
+fn test_37_factorization_non_network_proof_is_rejected() -> TestResult {
+    let (engine, proof, _n) = bounded_non_network_factorization_proof()?;
 
     proof.validate_structural()?;
-    assert!(proof.verify_with_engine_checked(&engine)?);
+    assert!(!proof.verify_with_engine_checked(&engine)?);
     Ok(())
 }
 
 #[test]
-fn test_38_factorization_valid_proof_records_to_pool() -> TestResult {
-    let (engine, proof, _n) = valid_factorization_proof()?;
+fn test_38_factorization_non_network_proof_does_not_record() -> TestResult {
+    let (engine, proof, _n) = bounded_non_network_factorization_proof()?;
     let mut pool = PorPuzzlePool::new();
 
-    assert!(proof.verify_and_record_checked(&engine, &mut pool)?);
-    assert_eq!(pool.winners_for_height(proof.height), vec![proof.validator]);
-    assert!(pool.entropy_for_height(proof.height).is_some());
+    assert!(!proof.verify_and_record_checked(&engine, &mut pool)?);
+    assert!(pool.winners_for_height(proof.height).is_empty());
+    assert!(pool.entropy_for_height(proof.height).is_none());
     Ok(())
 }
 
 #[test]
 fn test_39_factorization_wrong_output_returns_false_not_error() -> TestResult {
-    let (engine, mut proof, _n) = valid_factorization_proof()?;
+    let (engine, mut proof, _n) = bounded_non_network_factorization_proof()?;
 
     proof.output = proof.output.saturating_add(1);
 
@@ -589,7 +615,7 @@ fn test_39_factorization_wrong_output_returns_false_not_error() -> TestResult {
 
 #[test]
 fn test_40_load_many_valid_fibonacci_proofs_verify_and_record() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let mut pool = PorPuzzlePool::new();
 
     for seed in 0_u64..64_u64 {
@@ -597,7 +623,7 @@ fn test_40_load_many_valid_fibonacci_proofs_verify_and_record() -> TestResult {
         let hash = prev_hash(seed);
         let height = seed;
         let header = engine.derive_puzzle(height, &validator, hash);
-        let solution = engine.solve_locally_checked(&header)?;
+        let solution = fibonacci_solution(&header);
         let proof = PorPuzzleProof::from_solution(&solution);
 
         assert!(proof.verify_and_record_checked(&engine, &mut pool)?);
@@ -712,13 +738,13 @@ fn test_48_all_ff_prev_hash_boolean_wrappers_return_false() -> TestResult {
 
 #[test]
 fn test_49_near_zero_prev_hash_is_not_sentinel_and_verifies() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(49);
     let mut hash = [0_u8; 64];
     hash[0] = 1;
 
     let header = engine.derive_puzzle(49, &validator, hash);
-    let solution = engine.solve_locally_checked(&header)?;
+    let solution = fibonacci_solution(&header);
     let proof = PorPuzzleProof::from_solution(&solution);
 
     proof.validate_structural()?;
@@ -728,13 +754,13 @@ fn test_49_near_zero_prev_hash_is_not_sentinel_and_verifies() -> TestResult {
 
 #[test]
 fn test_50_near_ff_prev_hash_is_not_sentinel_and_verifies() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(50);
     let mut hash = [0xFF_u8; 64];
     hash[63] = 0xFE;
 
     let header = engine.derive_puzzle(50, &validator, hash);
-    let solution = engine.solve_locally_checked(&header)?;
+    let solution = fibonacci_solution(&header);
     let proof = PorPuzzleProof::from_solution(&solution);
 
     proof.validate_structural()?;
@@ -846,7 +872,7 @@ fn test_57_json_uppercase_validator_deserializes_then_structural_validation_reje
 
 #[test]
 fn test_58_factorization_from_solution_copies_core_fields() -> TestResult {
-    let (engine, proof, n) = valid_factorization_proof()?;
+    let (engine, proof, n) = bounded_non_network_factorization_proof()?;
     let header = engine.derive_puzzle(proof.height, &proof.validator, proof.prev_block_hash);
     let solution = PorPuzzleSolution {
         header,
@@ -863,23 +889,20 @@ fn test_58_factorization_from_solution_copies_core_fields() -> TestResult {
 }
 
 #[test]
-fn test_59_factorization_boolean_record_wrapper_records_valid_proof() -> TestResult {
-    let (engine, proof, _n) = valid_factorization_proof()?;
+fn test_59_factorization_boolean_record_wrapper_rejects_non_network_proof() -> TestResult {
+    let (engine, proof, _n) = bounded_non_network_factorization_proof()?;
     let mut pool = PorPuzzlePool::new();
 
-    assert!(proof.verify_and_record(&engine, &mut pool));
-    assert_eq!(
-        pool.winners_for_height(proof.height),
-        vec![proof.validator.clone()]
-    );
-    assert!(pool.entropy_for_height(proof.height).is_some());
+    assert!(!proof.verify_and_record(&engine, &mut pool));
+    assert!(pool.winners_for_height(proof.height).is_empty());
+    assert!(pool.entropy_for_height(proof.height).is_none());
     Ok(())
 }
 
 #[test]
 fn test_60_factorization_wrong_output_record_checked_returns_false_without_pool_mutation()
 -> TestResult {
-    let (engine, mut proof, _n) = valid_factorization_proof()?;
+    let (engine, mut proof, _n) = bounded_non_network_factorization_proof()?;
     let mut pool = PorPuzzlePool::new();
 
     proof.output = proof.output.saturating_add(2);
@@ -892,7 +915,7 @@ fn test_60_factorization_wrong_output_record_checked_returns_false_without_pool_
 
 #[test]
 fn test_61_factorization_zero_output_boolean_wrappers_return_false() -> TestResult {
-    let (engine, mut proof, _n) = valid_factorization_proof()?;
+    let (engine, mut proof, _n) = bounded_non_network_factorization_proof()?;
     let mut pool = PorPuzzlePool::new();
 
     proof.output = 0;
@@ -972,7 +995,7 @@ fn test_65_invalid_nonzero_output_after_valid_record_does_not_overwrite_pool_ent
 
 #[test]
 fn test_66_two_valid_proofs_same_height_record_two_sorted_winners() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let mut pool = PorPuzzlePool::new();
     let height = 66_u64;
 
@@ -982,7 +1005,7 @@ fn test_66_two_valid_proofs_same_height_record_two_sorted_winners() -> TestResul
         let validator = wallet(seed);
         let hash = prev_hash(seed);
         let header = engine.derive_puzzle(height, &validator, hash);
-        let solution = engine.solve_locally_checked(&header)?;
+        let solution = fibonacci_solution(&header);
         let proof = PorPuzzleProof::from_solution(&solution);
 
         assert!(proof.verify_and_record_checked(&engine, &mut pool)?);
@@ -998,7 +1021,7 @@ fn test_66_two_valid_proofs_same_height_record_two_sorted_winners() -> TestResul
 
 #[test]
 fn test_67_reverse_order_valid_proofs_same_height_produce_same_pool_winners() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let height = 67_u64;
     let seeds = [70_u64, 71_u64, 72_u64, 73_u64];
     let mut forward = PorPuzzlePool::new();
@@ -1009,7 +1032,7 @@ fn test_67_reverse_order_valid_proofs_same_height_produce_same_pool_winners() ->
         let validator = wallet(seed);
         let hash = prev_hash(seed);
         let header = engine.derive_puzzle(height, &validator, hash);
-        let solution = engine.solve_locally_checked(&header)?;
+        let solution = fibonacci_solution(&header);
         proofs.push(PorPuzzleProof::from_solution(&solution));
     }
 
@@ -1100,7 +1123,7 @@ fn test_72_validator_error_precedes_output_error() -> TestResult {
 #[test]
 fn test_73_wrong_engine_kind_checked_record_returns_false_without_error() -> TestResult {
     let (_engine, proof) = valid_fibonacci_proof(73, 73)?;
-    let wrong_engine = zero_delay_engine(PorPuzzleKind::FactorizationDelayDev);
+    let wrong_engine = network_duration_engine(PorPuzzleKind::FactorizationDelayDev);
     let mut pool = PorPuzzlePool::new();
 
     assert!(!proof.verify_and_record_checked(&wrong_engine, &mut pool)?);
@@ -1109,13 +1132,16 @@ fn test_73_wrong_engine_kind_checked_record_returns_false_without_error() -> Tes
 }
 
 #[test]
-fn test_74_mutated_canonical_validator_returns_false_without_structural_error() -> TestResult {
+fn test_74_mutated_canonical_validator_matches_rederived_output() -> TestResult {
     let (engine, mut proof) = valid_fibonacci_proof(74, 74)?;
 
     proof.validator = wallet(75);
 
     proof.validate_structural()?;
-    assert!(!proof.verify_with_engine_checked(&engine)?);
+    assert_eq!(
+        proof.verify_with_engine_checked(&engine)?,
+        expected_fibonacci_verification(&engine, &proof)
+    );
     Ok(())
 }
 
@@ -1123,7 +1149,13 @@ fn test_74_mutated_canonical_validator_returns_false_without_structural_error() 
 fn test_75_mutated_canonical_validator_does_not_record_old_or_new_wallet() -> TestResult {
     let (engine, mut proof) = valid_fibonacci_proof(75, 75)?;
     let original_validator = proof.validator.clone();
-    let mutated_validator = wallet(76);
+    let mutated_validator = (76_u64..1_076)
+        .map(wallet)
+        .find(|candidate| {
+            let header = engine.derive_puzzle(proof.height, candidate, proof.prev_block_hash);
+            fibonacci_output(header.param) != proof.output
+        })
+        .ok_or_else(|| test_error("no different-output validator fixture found"))?;
     let mut pool = PorPuzzlePool::new();
 
     proof.validator = mutated_validator.clone();
@@ -1136,15 +1168,18 @@ fn test_75_mutated_canonical_validator_does_not_record_old_or_new_wallet() -> Te
 }
 
 #[test]
-fn test_76_mutated_validator_to_all_zero_wallet_is_structurally_valid_but_fails_proof() -> TestResult
-{
+fn test_76_mutated_validator_to_all_zero_wallet_is_structurally_valid_and_matches_rederived_output()
+-> TestResult {
     let (engine, mut proof) = valid_fibonacci_proof(76, 76)?;
     let all_zero_wallet = format!("r{}", "0".repeat(128));
 
     proof.validator = all_zero_wallet;
 
     proof.validate_structural()?;
-    assert!(!proof.verify_with_engine_checked(&engine)?);
+    assert_eq!(
+        proof.verify_with_engine_checked(&engine)?,
+        expected_fibonacci_verification(&engine, &proof)
+    );
     Ok(())
 }
 
@@ -1229,27 +1264,34 @@ fn test_81_edge_u128_max_output_is_structurally_valid_but_fails_fibonacci_verify
 }
 
 #[test]
-fn test_82_vector_all_zero_validator_is_structurally_valid_but_fails_original_proof() -> TestResult
-{
+fn test_82_vector_all_zero_validator_is_structurally_valid_and_matches_rederived_output()
+-> TestResult {
     let (engine, mut proof) = valid_fibonacci_proof(82, 82)?;
     let all_zero_validator = format!("r{}", "0".repeat(128));
 
     proof.validator = all_zero_validator;
 
     proof.validate_structural()?;
-    assert!(!proof.verify_with_engine_checked(&engine)?);
+    assert_eq!(
+        proof.verify_with_engine_checked(&engine)?,
+        expected_fibonacci_verification(&engine, &proof)
+    );
     Ok(())
 }
 
 #[test]
-fn test_83_vector_all_f_validator_is_structurally_valid_but_fails_original_proof() -> TestResult {
+fn test_83_vector_all_f_validator_is_structurally_valid_and_matches_rederived_output() -> TestResult
+{
     let (engine, mut proof) = valid_fibonacci_proof(83, 83)?;
     let all_f_validator = format!("r{}", "f".repeat(128));
 
     proof.validator = all_f_validator;
 
     proof.validate_structural()?;
-    assert!(!proof.verify_with_engine_checked(&engine)?);
+    assert_eq!(
+        proof.verify_with_engine_checked(&engine)?,
+        expected_fibonacci_verification(&engine, &proof)
+    );
     Ok(())
 }
 
@@ -1333,7 +1375,7 @@ fn test_88_vector_one_byte_prev_hash_changes_are_structurally_valid_and_determin
 }
 
 #[test]
-fn test_89_vector_height_mutations_within_bounds_are_structurally_valid_but_fail_verify()
+fn test_89_vector_height_mutations_within_bounds_are_structurally_valid_and_match_rederived_outputs()
 -> TestResult {
     let (engine, proof) = valid_fibonacci_proof(89, 89)?;
 
@@ -1346,7 +1388,10 @@ fn test_89_vector_height_mutations_within_bounds_are_structurally_valid_but_fail
         mutated.height = mutated_height;
 
         mutated.validate_structural()?;
-        assert!(!mutated.verify_with_engine_checked(&engine)?);
+        assert_eq!(
+            mutated.verify_with_engine_checked(&engine)?,
+            expected_fibonacci_verification(&engine, &mutated)
+        );
     }
 
     Ok(())
@@ -1381,17 +1426,22 @@ fn test_90_vector_nonzero_wrong_outputs_are_structurally_valid_but_fail_verify()
 #[test]
 fn test_91_edge_verify_and_record_overwrites_same_height_same_validator_when_second_valid()
 -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(91);
     let height = 91_u64;
     let mut pool = PorPuzzlePool::new();
 
     let first_header = engine.derive_puzzle(height, &validator, prev_hash(910));
-    let first_solution = engine.solve_locally_checked(&first_header)?;
+    let first_solution = fibonacci_solution(&first_header);
     let first_proof = PorPuzzleProof::from_solution(&first_solution);
 
-    let second_header = engine.derive_puzzle(height, &validator, prev_hash(911));
-    let second_solution = engine.solve_locally_checked(&second_header)?;
+    // Select a different Fibonacci output so this is an actual overwrite,
+    // rather than another context that happens to derive the same parameter.
+    let second_header = (911_u64..1_911)
+        .map(|seed| engine.derive_puzzle(height, &validator, prev_hash(seed)))
+        .find(|header| fibonacci_output(header.param) != first_proof.output)
+        .ok_or_else(|| test_error("no distinct-output overwrite fixture found"))?;
+    let second_solution = fibonacci_solution(&second_header);
     let second_proof = PorPuzzleProof::from_solution(&second_solution);
 
     assert!(first_proof.verify_and_record_checked(&engine, &mut pool)?);
@@ -1424,7 +1474,7 @@ fn test_92_edge_verify_and_record_same_validator_same_output_keeps_pool_entropy_
 
 #[test]
 fn test_93_vector_multiple_valid_proofs_same_height_have_sorted_pool_winners() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let height = 93_u64;
     let mut pool = PorPuzzlePool::new();
     let seeds = [99_u64, 96, 98, 97];
@@ -1433,7 +1483,7 @@ fn test_93_vector_multiple_valid_proofs_same_height_have_sorted_pool_winners() -
     for seed in seeds {
         let validator = wallet(seed);
         let header = engine.derive_puzzle(height, &validator, prev_hash(seed));
-        let solution = engine.solve_locally_checked(&header)?;
+        let solution = fibonacci_solution(&header);
         let proof = PorPuzzleProof::from_solution(&solution);
 
         assert!(proof.verify_and_record_checked(&engine, &mut pool)?);
@@ -1476,26 +1526,28 @@ fn test_95_vector_postcard_encoding_differs_when_validator_changes() -> TestResu
 }
 
 #[test]
-fn test_96_vector_json_round_trip_factorization_proof_still_verifies() -> TestResult {
-    let (engine, proof, _n) = valid_factorization_proof()?;
+fn test_96_vector_json_round_trip_factorization_proof_still_rejected_by_network_policy()
+-> TestResult {
+    let (engine, proof, _n) = bounded_non_network_factorization_proof()?;
 
     let encoded = serde_json::to_string(&proof)?;
     let decoded = serde_json::from_str::<PorPuzzleProof>(&encoded)?;
 
     decoded.validate_structural()?;
-    assert!(decoded.verify_with_engine_checked(&engine)?);
+    assert!(!decoded.verify_with_engine_checked(&engine)?);
     Ok(())
 }
 
 #[test]
-fn test_97_vector_postcard_round_trip_factorization_proof_still_verifies() -> TestResult {
-    let (engine, proof, _n) = valid_factorization_proof()?;
+fn test_97_vector_postcard_round_trip_factorization_proof_still_rejected_by_network_policy()
+-> TestResult {
+    let (engine, proof, _n) = bounded_non_network_factorization_proof()?;
 
     let encoded = postcard::to_allocvec(&proof)?;
     let decoded = postcard::from_bytes::<PorPuzzleProof>(&encoded)?;
 
     decoded.validate_structural()?;
-    assert!(decoded.verify_with_engine_checked(&engine)?);
+    assert!(!decoded.verify_with_engine_checked(&engine)?);
     Ok(())
 }
 

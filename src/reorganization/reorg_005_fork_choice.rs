@@ -107,6 +107,12 @@ enum BranchPathBuild {
     },
 }
 
+/// Exact replacement bytes validated before any canonical mutation.
+struct PreparedReorgBlock {
+    step: ReorgStep,
+    bytes: Vec<u8>,
+}
+
 /// Central fork-choice + reorg planner.
 pub struct ReFork {
     db: Arc<RockDBManager>,
@@ -208,6 +214,7 @@ impl ReFork {
         if new_block.metadata.previous_hash == old_hash
             && new_height == old_height.saturating_add(1)
         {
+            new_block.validate_with_parent(&canonical_tip_block)?;
             tracing::debug!(
                 "{} [FORK] new block extends current tip ({} -> {}), no reorg needed.",
                 Self::runtime_log_timestamp(),
@@ -373,7 +380,17 @@ impl ReFork {
         );
     }
 
+    /// Read-only parent/timestamp preflight for integration callers.
+    /// Missing blocks and invalid plans return before any canonical writes.
+    /// This is not full batch/signature/proposer authentication. apply_reorg
+    /// repeats preflight and retains the exact validated replacement bytes.
+    pub fn validate_reorg_plan(&self, plan: &ReorgPlan) -> Result<(), ErrorDetection> {
+        self.prepare_reorg_blocks(plan).map(|_| ())
+    }
+
     /// Apply a previously computed reorg plan.
+    /// All replacement blocks are checked before callbacks or canonical writes.
+    /// The existing write sequence is not an atomic database transaction.
     pub fn apply_reorg<FRevert, FApply>(
         &self,
         plan: &ReorgPlan,
@@ -392,6 +409,11 @@ impl ReFork {
             return Ok(());
         }
 
+        let prepared = self.prepare_reorg_blocks(plan)?;
+        // Reject a plan whose canonical tip changed while preflight was running.
+        // Writer synchronization is still required to exclude concurrent commits.
+        self.validate_plan_tip(plan)?;
+
         tracing::debug!(
             "{} [FORK][APPLY] starting reorg: old_tip={} new_tip={} common={}",
             Self::runtime_log_timestamp(),
@@ -399,6 +421,28 @@ impl ReFork {
             plan.new_tip_height,
             plan.common_ancestor_height
         );
+
+        // Preserve all detached evidence before callbacks or canonical mutation.
+        // A shorter replacement will remove legacy height projections, so failed
+        // archival writes must propagate rather than silently losing the branch.
+        for step in &plan.detach {
+            let block = self.db.get_block_by_index(step.height)?.ok_or_else(|| {
+                ErrorDetection::NotFound {
+                    resource: format!("canonical detach block at height {}", step.height),
+                }
+            })?;
+            if block.block_hash != step.hash || block.metadata.index != step.height {
+                return Err(Self::reorg_validation_error(
+                    "Canonical detach block changed after prevalidation".to_string(),
+                ));
+            }
+            self.block_index.put_block(&block)?;
+            if self.db.get_batch_by_block_hash(&step.hash)?.is_none()
+                && let Some(bytes) = self.db.get_batch_bytes_by_index(step.height)?
+            {
+                self.db.store_batch_by_block_hash(&step.hash, &bytes)?;
+            }
+        }
 
         // 1) Detach old canonical steps.
         for step in &plan.detach {
@@ -409,18 +453,8 @@ impl ReFork {
                 Self::short_hash(&step.hash)
             );
 
-            // Preserve old canonical block in hash index if needed.
-            if let Some(old_block) = self.db.get_block_by_index(step.height)? {
-                let old_hash = old_block.block_hash;
-                if !self.block_index.has_block(&old_hash)
-                    && let Ok(bytes) = old_block.serialize_for_storage()
-                {
-                    drop(self.block_index.put_block_bytes(&old_hash, &bytes));
-                }
-            }
-
-            if let Ok(true) = self.block_index.has_meta(&step.hash) {
-                drop(self.block_index.mark_side_branch(&step.hash));
+            if self.block_index.has_meta(&step.hash)? {
+                self.block_index.mark_side_branch(&step.hash)?;
             }
 
             revert_step(step.height, step.hash)?;
@@ -433,7 +467,8 @@ impl ReFork {
         )?;
 
         // 3) Attach new canonical branch.
-        for step in &plan.attach {
+        for replacement in &prepared {
+            let step = &replacement.step;
             tracing::debug!(
                 "{} [FORK][APPLY] ATTACH height={} hash_short={}",
                 Self::runtime_log_timestamp(),
@@ -441,31 +476,10 @@ impl ReFork {
                 Self::short_hash(&step.hash)
             );
 
-            let block = self.block_index.get_block(&step.hash)?.ok_or_else(|| {
-                ErrorDetection::NotFound {
-                    resource: format!(
-                        "block_by_hash({}) while attaching height {}",
-                        hex::encode(step.hash),
-                        step.height
-                    ),
-                }
-            })?;
+            let bytes = &replacement.bytes;
 
-            if block.metadata.index != step.height {
-                return Err(ErrorDetection::BlockchainError {
-                    details: format!(
-                        "reorg attach height mismatch: plan_height={} block.index={} hash={}",
-                        step.height,
-                        block.metadata.index,
-                        hex::encode(step.hash)
-                    ),
-                });
-            }
-
-            let bytes = block.serialize_for_storage()?;
-
-            self.block_index.put_block_bytes(&step.hash, &bytes)?;
-            self.db.store_latest_block(&bytes, step.height)?;
+            self.block_index.put_block_bytes(&step.hash, bytes)?;
+            self.db.store_latest_block(bytes, step.height)?;
             self.chain_view
                 .set_hash_at_height(step.height, &step.hash)?;
 
@@ -474,6 +488,16 @@ impl ReFork {
             }
 
             apply_step(step.height, step.hash)?;
+        }
+
+        // A shorter branch must not leave detached blocks/batches visible to
+        // legacy height-based readers (including get_latest_block_hash).
+        // Hash-keyed evidence was preserved above for later branch switches.
+        if plan.new_tip_height < plan.old_tip_height {
+            self.db.remove_canonical_projection_range(
+                plan.new_tip_height.saturating_add(1),
+                plan.old_tip_height,
+            )?;
         }
 
         // 4) Update canonical tip view.
@@ -493,6 +517,142 @@ impl ReFork {
     // ─────────────────────────────────────────────────────────────
     // Internal helpers
     // ─────────────────────────────────────────────────────────────
+
+    fn reorg_validation_error(details: String) -> ErrorDetection {
+        ErrorDetection::BlockchainError { details }
+    }
+
+    fn validate_plan_tip(&self, plan: &ReorgPlan) -> Result<(), ErrorDetection> {
+        let (height, hash, block) = self.load_canonical_tip_block()?;
+        if height != plan.old_tip_height
+            || hash != plan.old_tip_hash
+            || block.metadata.index != height
+            || block.block_hash != hash
+        {
+            return Err(Self::reorg_validation_error(
+                "Reorg plan no longer matches the canonical tip".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_detach_path(&self, plan: &ReorgPlan) -> Result<(), ErrorDetection> {
+        // Validate every detach entry against the current canonical branch.
+        let mut expected_height = plan.old_tip_height;
+        let mut expected_hash = plan.old_tip_hash;
+        for step in &plan.detach {
+            if step.height != expected_height || step.hash != expected_hash {
+                return Err(Self::reorg_validation_error(
+                    "Reorg detach path is not contiguous from the old tip".to_string(),
+                ));
+            }
+            let block = self.db.get_block_by_index(step.height)?.ok_or_else(|| {
+                ErrorDetection::NotFound {
+                    resource: format!("canonical detach block at height {}", step.height),
+                }
+            })?;
+            if block.metadata.index != step.height || block.block_hash != step.hash {
+                return Err(Self::reorg_validation_error(format!(
+                    "Reorg detach block differs from canonical storage at height {}",
+                    step.height
+                )));
+            }
+            block.validate_structural()?;
+            expected_hash = block.metadata.previous_hash;
+            expected_height = expected_height.checked_sub(1).ok_or_else(|| {
+                Self::reorg_validation_error("Reorg cannot detach genesis".to_string())
+            })?;
+        }
+        if expected_height != plan.common_ancestor_height
+            || expected_hash != plan.common_ancestor_hash
+        {
+            return Err(Self::reorg_validation_error(
+                "Reorg detach path does not end at the common ancestor".to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Validate the complete replacement path from the canonical ancestor and
+    /// serialize it before detach callbacks or canonical writes can run.
+    fn prepare_reorg_blocks(
+        &self,
+        plan: &ReorgPlan,
+    ) -> Result<Vec<PreparedReorgBlock>, ErrorDetection> {
+        self.validate_plan_tip(plan)?;
+        let detach_len = u64::try_from(plan.detach.len()).map_err(|_| {
+            Self::reorg_validation_error("Reorg detach length exceeds u64".to_string())
+        })?;
+        let attach_len = u64::try_from(plan.attach.len()).map_err(|_| {
+            Self::reorg_validation_error("Reorg attach length exceeds u64".to_string())
+        })?;
+        if detach_len > self.cfg.max_reorg_depth || attach_len > self.cfg.max_reorg_depth {
+            return Err(Self::reorg_validation_error(
+                "Reorg plan exceeds configured depth limit".to_string(),
+            ));
+        }
+        if plan.old_tip_height.checked_sub(plan.common_ancestor_height) != Some(detach_len)
+            || plan.new_tip_height.checked_sub(plan.common_ancestor_height) != Some(attach_len)
+        {
+            return Err(Self::reorg_validation_error(
+                "Reorg plan lengths do not match its ancestor and tips".to_string(),
+            ));
+        }
+
+        self.validate_detach_path(plan)?;
+
+        let mut parent = self
+            .db
+            .get_block_by_index(plan.common_ancestor_height)?
+            .ok_or_else(|| ErrorDetection::NotFound {
+                resource: format!(
+                    "canonical reorg ancestor at height {}",
+                    plan.common_ancestor_height
+                ),
+            })?;
+        if parent.metadata.index != plan.common_ancestor_height
+            || parent.block_hash != plan.common_ancestor_hash
+        {
+            return Err(Self::reorg_validation_error(
+                "Reorg ancestor does not match canonical storage".to_string(),
+            ));
+        }
+        parent.validate_structural()?;
+
+        let mut prepared = Vec::with_capacity(plan.attach.len());
+        for step in &plan.attach {
+            let block = self.block_index.get_block(&step.hash)?.ok_or_else(|| {
+                ErrorDetection::NotFound {
+                    resource: format!(
+                        "replacement block {} at height {}",
+                        hex::encode(step.hash),
+                        step.height
+                    ),
+                }
+            })?;
+            if block.metadata.index != step.height || block.block_hash != step.hash {
+                return Err(Self::reorg_validation_error(format!(
+                    "Reorg replacement identity mismatch at height {}",
+                    step.height
+                )));
+            }
+            // The first parent is the common ancestor. Every later parent is
+            // the preceding replacement, never the old block at that height.
+            block.validate_with_parent(&parent)?;
+            prepared.push(PreparedReorgBlock {
+                step: *step,
+                bytes: block.serialize_for_storage()?,
+            });
+            parent = block;
+        }
+        if parent.metadata.index != plan.new_tip_height || parent.block_hash != plan.new_tip_hash {
+            return Err(Self::reorg_validation_error(
+                "Reorg replacement path does not end at the declared new tip".to_string(),
+            ));
+        }
+        Ok(prepared)
+    }
 
     /// Load canonical tip from canonical chain view first,
     /// then fall back to legacy tip_height + block_{height}.

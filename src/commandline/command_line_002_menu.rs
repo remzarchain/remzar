@@ -24,6 +24,7 @@ impl Menu {
     }
 
     /// Mainnet menu system — June 26, 2026
+    /// Mainnet Version 2 menu system — Dec 12, 2026
     pub fn display(&self) {
         println!();
 

@@ -99,10 +99,17 @@ fn make_node_opts(root: &Path) -> NodeOpts {
     }
 }
 
-fn fresh_manager() -> RockDBManager {
-    let root = test_root_path();
+struct FixtureRoot(PathBuf);
+
+impl Drop for FixtureRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fresh_manager(root: &Path) -> RockDBManager {
     let db_path = root.join(GlobalConfiguration::BLOCKCHAIN_DATABASE_DIR);
-    let opts = make_node_opts(&root);
+    let opts = make_node_opts(root);
 
     RockDBManager::new_blockchain(
         &opts,
@@ -113,13 +120,27 @@ fn fresh_manager() -> RockDBManager {
     .expect("fresh temporary RocksDB manager should open")
 }
 
-fn fresh_state() -> ValidatorState {
-    ValidatorState::with_manager(fresh_manager())
+fn fresh_state(root: &Path) -> ValidatorState {
+    ValidatorState::with_manager(fresh_manager(root))
+}
+
+// Hold one OS lock for the entire generated case, including fixture teardown.
+// Independent Cargo test processes on this machine use the same lock file.
+fn db_case_guard() -> std::fs::File {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(std::env::temp_dir().join("remzar-proptest-rocksdb-case-v1.lock"))
+        .expect("open shared RocksDB test lock");
+    file.lock().expect("acquire shared RocksDB test lock");
+    file
 }
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]
@@ -129,7 +150,9 @@ proptest! {
     fn test_001_new_validator_state_starts_empty_and_unknown_wallets_are_not_known(
         wallet_seed in any::<u64>(),
     ) {
-        let state = fresh_state();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let state = fresh_state(&root.0);
         let wallet = wallet(wallet_seed);
 
         prop_assert!(
@@ -172,7 +195,9 @@ proptest! {
     fn test_002_load_state_on_empty_database_returns_not_found_without_creating_state(
         _case in any::<u8>(),
     ) {
-        let manager = fresh_manager();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let manager = fresh_manager(&root.0);
 
         prop_assert!(
             ValidatorState::load_state(manager).is_err(),
@@ -185,7 +210,9 @@ proptest! {
     fn test_003_load_or_new_on_empty_database_returns_empty_state_and_false_multi_validator_latch(
         _case in any::<u8>(),
     ) {
-        let manager = fresh_manager();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let manager = fresh_manager(&root.0);
 
         let state = ValidatorState::load_or_new(manager)
             .expect("load_or_new should create empty ValidatorState when snapshot is missing");
@@ -207,7 +234,9 @@ proptest! {
         founder_seed in any::<u64>(),
         timestamp_seed in any::<u64>(),
     ) {
-        let mut state = fresh_state();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let mut state = fresh_state(&root.0);
         let founder = wallet(founder_seed);
         let timestamp = valid_timestamp(timestamp_seed);
 
@@ -248,7 +277,9 @@ proptest! {
         tail in "[0-9A-F]{128}",
         timestamp_seed in any::<u64>(),
     ) {
-        let mut state = fresh_state();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let mut state = fresh_state(&root.0);
         let raw = format!(" \n\tR{tail}\r\n ");
         let expected = format!("r{}", tail.to_ascii_lowercase());
 
@@ -281,7 +312,9 @@ proptest! {
         bad_tail in "[0-9a-f]{0,127}",
         timestamp_seed in any::<u64>(),
     ) {
-        let mut state = fresh_state();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let mut state = fresh_state(&root.0);
         let invalid = format!("r{bad_tail}");
 
         prop_assert!(
@@ -306,7 +339,9 @@ proptest! {
         founder_seed in any::<u64>(),
         old_timestamp in 0u64..UNIX_2000,
     ) {
-        let mut state = fresh_state();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let mut state = fresh_state(&root.0);
         let founder = wallet(founder_seed);
 
         prop_assert!(
@@ -328,7 +363,9 @@ proptest! {
         first_ts_seed in any::<u64>(),
         second_ts_seed in any::<u64>(),
     ) {
-        let mut state = fresh_state();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let mut state = fresh_state(&root.0);
         let founder = wallet(founder_seed);
         let first_ts = valid_timestamp(first_ts_seed);
         let second_ts = valid_timestamp(second_ts_seed);
@@ -368,7 +405,9 @@ proptest! {
         founder_seed in any::<u64>(),
         timestamp_seed in any::<u64>(),
     ) {
-        let manager = fresh_manager();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let manager = fresh_manager(&root.0);
         let founder = wallet(founder_seed);
         let timestamp = valid_timestamp(timestamp_seed);
 
@@ -398,7 +437,9 @@ proptest! {
         founder_seed in any::<u64>(),
         timestamp_seed in any::<u64>(),
     ) {
-        let mut state = fresh_state();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let mut state = fresh_state(&root.0);
 
         state
             .seed_genesis_founder(&wallet(founder_seed), valid_timestamp(timestamp_seed))
@@ -422,11 +463,13 @@ proptest! {
         timestamp_seed in any::<u64>(),
         height_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
         let (founder, validator) = distinct_wallets(founder_seed, validator_seed);
         let timestamp = valid_timestamp(timestamp_seed);
         let join_height = valid_join_height(height_seed);
 
-        let manager = fresh_manager();
+        let manager = fresh_manager(&root.0);
         let mut state = ValidatorState::with_manager(manager.clone());
 
         state
@@ -465,7 +508,9 @@ proptest! {
         timestamp_seed in any::<u64>(),
         height_seed in any::<u64>(),
     ) {
-        let mut state = fresh_state();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let mut state = fresh_state(&root.0);
         let validator = wallet(validator_seed);
         let timestamp = valid_timestamp(timestamp_seed);
         let join_height = valid_join_height(height_seed);
@@ -494,7 +539,9 @@ proptest! {
         upper_tail in "[0-9A-F]{128}",
         height_seed in any::<u64>(),
     ) {
-        let mut state = fresh_state();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let mut state = fresh_state(&root.0);
         let raw_wallet = format!("R{upper_tail}");
         let expected = format!("r{}", upper_tail.to_ascii_lowercase());
 
@@ -531,7 +578,9 @@ proptest! {
         timestamp_seed in any::<u64>(),
         height_seed in any::<u64>(),
     ) {
-        let mut state = fresh_state();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let mut state = fresh_state(&root.0);
         let validator = wallet(validator_seed);
         let timestamp = valid_timestamp(timestamp_seed);
         let height = valid_join_height(height_seed);
@@ -567,7 +616,9 @@ proptest! {
         height_seed in any::<u64>(),
         renew_gap in 1u64..=1000u64,
     ) {
-        let mut state = fresh_state();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let mut state = fresh_state(&root.0);
         let validator = wallet(validator_seed);
         let first_ts = valid_timestamp(timestamp_seed);
         let second_ts = first_ts.saturating_add(1);
@@ -614,7 +665,9 @@ proptest! {
         height_seed in any::<u64>(),
         renew_gap in 2u64..=1000u64,
     ) {
-        let mut state = fresh_state();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let mut state = fresh_state(&root.0);
         let validator = wallet(validator_seed);
         let first_ts = valid_timestamp(timestamp_seed);
         let join_height = valid_join_height(height_seed);
@@ -662,11 +715,13 @@ proptest! {
         timestamp_seed in any::<u64>(),
         height_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
         let (wallet_a, wallet_b) = distinct_wallets(seed_a, seed_b);
         let timestamp = valid_timestamp(timestamp_seed);
         let join_height = valid_join_height(height_seed);
 
-        let mut state = fresh_state();
+        let mut state = fresh_state(&root.0);
 
         let reg_b = manual_register(&wallet_b, timestamp);
         apply_register_at_block_time(&mut state, join_height, &reg_b)
@@ -709,7 +764,9 @@ proptest! {
         timestamp_seed in any::<u64>(),
         height_seed in any::<u64>(),
     ) {
-        let mut state = fresh_state();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let mut state = fresh_state(&root.0);
         let validator = wallet(validator_seed);
         let join_height = valid_join_height(height_seed);
         let timestamp = valid_timestamp(timestamp_seed);
@@ -744,7 +801,9 @@ proptest! {
         bad_tail in "[0-9a-f]{0,127}",
         query_height in any::<u64>(),
     ) {
-        let state = fresh_state();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let state = fresh_state(&root.0);
         let invalid_wallet = format!("r{bad_tail}");
 
         prop_assert!(
@@ -783,7 +842,9 @@ proptest! {
         height_seed in any::<u64>(),
         delay in 0u64..=GlobalConfiguration::CANONICAL_LEASE_BLOCKS,
     ) {
-        let mut state = fresh_state();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let mut state = fresh_state(&root.0);
         let validator = wallet(validator_seed);
         let join_height = valid_join_height(height_seed);
         let timestamp = valid_timestamp(timestamp_seed);
@@ -816,7 +877,9 @@ proptest! {
         timestamp_seed in any::<u64>(),
         delay in 1u64..=10_000u64,
     ) {
-        let mut state = fresh_state();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let mut state = fresh_state(&root.0);
         let founder = wallet(founder_seed);
 
         state
@@ -841,7 +904,9 @@ proptest! {
         timestamp_seed in any::<u64>(),
         height_seed in any::<u64>(),
     ) {
-        let mut state = fresh_state();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let mut state = fresh_state(&root.0);
         let validator = wallet(validator_seed);
         let join_height = valid_join_height(height_seed);
         let timestamp = valid_timestamp(timestamp_seed);
@@ -874,7 +939,9 @@ proptest! {
         height_seed in any::<u64>(),
         exit_gap in 1u64..=GlobalConfiguration::CANONICAL_LEASE_BLOCKS,
     ) {
-        let mut state = fresh_state();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let mut state = fresh_state(&root.0);
         let validator = wallet(validator_seed);
         let join_height = valid_join_height(height_seed);
         let exit_height = join_height.saturating_add(exit_gap);
@@ -911,7 +978,9 @@ proptest! {
         unknown_seed in any::<u64>(),
         exit_height in 1u64..=100_000u64,
     ) {
-        let mut state = fresh_state();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let mut state = fresh_state(&root.0);
         let unknown = wallet(unknown_seed);
 
         state
@@ -940,7 +1009,9 @@ proptest! {
         exit_gap in 1u64..=1000u64,
         reactivate_gap in 1u64..=1000u64,
     ) {
-        let mut state = fresh_state();
+        let _db_case = db_case_guard();
+        let root = FixtureRoot(test_root_path());
+        let mut state = fresh_state(&root.0);
         let validator = wallet(validator_seed);
         let first_ts = valid_timestamp(timestamp_seed);
         let second_ts = first_ts.saturating_add(1);

@@ -221,7 +221,7 @@ fn expected_first_ip_from_components(components: &[AddrComponent]) -> Option<IpA
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         ..Config::default()
     })]

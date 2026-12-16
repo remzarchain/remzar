@@ -3,6 +3,8 @@
 use proptest::prelude::*;
 use proptest::test_runner::{Config, FileFailurePersistence};
 
+use fips204::ml_dsa_65;
+use fips204::traits::{KeyGen, SerDes};
 use remzar::blockchain::mempool::MemPool;
 use remzar::blockchain::transaction_001_tx::Transaction;
 use remzar::blockchain::transaction_002_tx_register::RegisterNodeTx;
@@ -16,6 +18,7 @@ use remzar::utility::alpha_001_global_configuration::GlobalConfiguration;
 use remzar::utility::alpha_002_error_detection_system::ErrorDetection;
 use remzar::utility::alpha_003_detection_system::DetectionSystem;
 use remzar::utility::hash_system_remzarhash::RemzarHash;
+use remzar::utility::helper::derive_wallet_id_from_pubkey_bytes;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,7 +31,8 @@ const MEMPOOL_BYTES_KEY_FOR_TEST: &[u8] = b"__mempool_bytes_used_v1";
 struct TestMempool {
     mempool: Option<MemPool>,
     manager: Arc<RockDBManager>,
-    root: PathBuf,
+    // Fields drop in declaration order. Close both handles before directory cleanup.
+    _directory: TestDirectory,
 }
 
 impl TestMempool {
@@ -47,12 +51,12 @@ impl TestMempool {
     }
 }
 
-impl Drop for TestMempool {
-    fn drop(&mut self) {
-        drop(self.mempool.take());
+struct TestDirectory(PathBuf);
 
-        if std::fs::remove_dir_all(&self.root).is_err() {
-            // Best-effort cleanup only.
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        if let Err(err) = std::fs::remove_dir_all(&self.0) {
+            eprintln!("Could not clean up {}: {err}", self.0.display());
         }
     }
 }
@@ -70,20 +74,20 @@ fn make_node_opts(data_dir: &Path) -> NodeOpts {
 }
 
 fn make_test_mempool(label: &str) -> TestMempool {
-    let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
-
-    let root = std::env::temp_dir().join(format!(
-        "remzar_proptest_mempool_{label}_{}_{}",
-        std::process::id(),
-        id
-    ));
-
-    if root.exists() {
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    std::fs::create_dir_all(&root).expect("test root directory should be created");
-
+    let root = loop {
+        let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "remzar_proptest_mempool_{label}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        match std::fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("cannot create {}: {e}", path.display()),
+        }
+    };
+    let directory = TestDirectory(root.clone());
     let opts = make_node_opts(&root);
     let blockchain_path = root.join(GlobalConfiguration::BLOCKCHAIN_DATABASE_DIR);
     let blockchain_path_str = blockchain_path
@@ -101,7 +105,7 @@ fn make_test_mempool(label: &str) -> TestMempool {
     TestMempool {
         mempool: Some(mempool),
         manager,
-        root,
+        _directory: directory,
     }
 }
 
@@ -114,17 +118,24 @@ fn wallet_from_seed(prefix: u8, tail: &[u8]) -> String {
 }
 
 fn make_transaction(
+    manager: &RockDBManager,
     sender_tail: &[u8],
     receiver_tail: &[u8],
     amount: u64,
 ) -> Result<Transaction, ErrorDetection> {
-    let sender = wallet_from_seed(0x11, sender_tail);
+    let (public, key) = ml_dsa_65::KG::keygen_from_seed(blake3::hash(sender_tail).as_bytes());
+    let sender = derive_wallet_id_from_pubkey_bytes(&public.into_bytes());
     let receiver = wallet_from_seed(0xA7, receiver_tail);
 
-    Transaction::new(sender, receiver, amount.max(1))
+    let tx = Transaction::new(sender.clone(), receiver, amount.max(1), 0, &key)?;
+    let mut state = manager.load_state()?;
+    state.set_balance(&sender, tx.amount);
+    manager.store_state(&state)?;
+    Ok(tx)
 }
 
 fn make_indexed_transaction(
+    manager: &RockDBManager,
     seed_tail: &[u8],
     index: usize,
     base_amount: u64,
@@ -140,6 +151,7 @@ fn make_indexed_transaction(
     receiver_tail.extend_from_slice(seed_tail);
 
     make_transaction(
+        manager,
         &sender_tail,
         &receiver_tail,
         base_amount.saturating_add(index as u64).max(1),
@@ -212,9 +224,22 @@ fn fetched_contains_kind(fetched: &[(Vec<u8>, TxKind)], wanted: &TxKind) -> bool
     fetched.iter().any(|(_key, kind)| kind == wanted)
 }
 
+// Share the account-tree guard suite's lock across processes, through fixture teardown.
+fn db_case_guard() -> std::fs::File {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(std::env::temp_dir().join("remzar-proptest-rocksdb-case-v1.lock"))
+        .expect("open shared RocksDB test lock");
+    file.lock().expect("acquire shared RocksDB test lock");
+    file
+}
+
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]
@@ -226,10 +251,11 @@ proptest! {
         receiver_tail in proptest::collection::vec(any::<u8>(), 0..64),
         amount in 1u64..=1_000_000_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("add_fetch");
         let mempool = test.mempool();
 
-        let tx = make_transaction(&sender_tail, &receiver_tail, amount)
+        let tx = make_transaction(&test.manager, &sender_tail, &receiver_tail, amount)
             .expect("generated valid transaction should construct");
 
         prop_assert_eq!(
@@ -283,10 +309,11 @@ proptest! {
         receiver_tail in proptest::collection::vec(any::<u8>(), 0..64),
         amount in 1u64..=1_000_000_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("duplicate");
         let mempool = test.mempool();
 
-        let tx = make_transaction(&sender_tail, &receiver_tail, amount)
+        let tx = make_transaction(&test.manager, &sender_tail, &receiver_tail, amount)
             .expect("generated valid transaction should construct");
 
         mempool
@@ -312,10 +339,11 @@ proptest! {
         receiver_tail in proptest::collection::vec(any::<u8>(), 0..64),
         amount in 1u64..=1_000_000_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("get_by_hash");
         let mempool = test.mempool();
 
-        let tx = make_transaction(&sender_tail, &receiver_tail, amount)
+        let tx = make_transaction(&test.manager, &sender_tail, &receiver_tail, amount)
             .expect("generated valid transaction should construct");
 
         let hash = tx_hash_for_mempool_lookup(&tx);
@@ -340,6 +368,7 @@ proptest! {
     fn test_004_get_transaction_returns_none_for_unknown_hash(
         hash in any::<[u8; 64]>(),
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("unknown_hash");
         let mempool = test.mempool();
 
@@ -360,10 +389,11 @@ proptest! {
         receiver_tail in proptest::collection::vec(any::<u8>(), 0..64),
         amount in 1u64..=1_000_000_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("remove_keys");
         let mempool = test.mempool();
 
-        let tx = make_transaction(&sender_tail, &receiver_tail, amount)
+        let tx = make_transaction(&test.manager, &sender_tail, &receiver_tail, amount)
             .expect("generated valid transaction should construct");
 
         let hash = tx_hash_for_mempool_lookup(&tx);
@@ -415,13 +445,14 @@ proptest! {
         ),
         base_amount in 1u64..=1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("small_batch");
         let mempool = test.mempool();
 
         let mut inserted = Vec::with_capacity(seed_tails.len());
 
         for (index, tail) in seed_tails.iter().enumerate() {
-            let tx = make_indexed_transaction(tail, index, base_amount)
+            let tx = make_indexed_transaction(&test.manager, tail, index, base_amount)
                 .expect("generated transaction should construct");
 
             mempool
@@ -463,10 +494,11 @@ proptest! {
         amount in 1u64..=1_000_000_000_000u64,
         unknown_key in proptest::collection::vec(any::<u8>(), 1..64),
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("remove_unknown");
         let mempool = test.mempool();
 
-        let tx = make_transaction(&sender_tail, &receiver_tail, amount)
+        let tx = make_transaction(&test.manager, &sender_tail, &receiver_tail, amount)
             .expect("generated valid transaction should construct");
 
         mempool
@@ -491,10 +523,11 @@ proptest! {
         receiver_tail in proptest::collection::vec(any::<u8>(), 0..64),
         amount in 1u64..=1_000_000_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("canonical_hash_not_raw_tx");
         let mempool = test.mempool();
 
-        let tx = make_transaction(&sender_tail, &receiver_tail, amount)
+        let tx = make_transaction(&test.manager, &sender_tail, &receiver_tail, amount)
             .expect("generated valid transaction should construct");
 
         let canonical_hash = tx_hash_for_mempool_lookup(&tx);
@@ -532,13 +565,14 @@ proptest! {
         seed_tail in proptest::collection::vec(any::<u8>(), 0..64),
         base_amount in 1u64..=1_000_000_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("two_distinct_transfers");
         let mempool = test.mempool();
 
-        let tx_a = make_indexed_transaction(&seed_tail, 0, base_amount)
+        let tx_a = make_indexed_transaction(&test.manager, &seed_tail, 0, base_amount)
             .expect("first generated transaction should construct");
 
-        let tx_b = make_indexed_transaction(&seed_tail, 1, base_amount)
+        let tx_b = make_indexed_transaction(&test.manager, &seed_tail, 1, base_amount)
             .expect("second generated transaction should construct");
 
         let hash_a = tx_hash_for_mempool_lookup(&tx_a);
@@ -581,10 +615,11 @@ proptest! {
         receiver_tail in proptest::collection::vec(any::<u8>(), 0..64),
         amount in 1u64..=1_000_000_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("fetch_read_only_duplicate");
         let mempool = test.mempool();
 
-        let tx = make_transaction(&sender_tail, &receiver_tail, amount)
+        let tx = make_transaction(&test.manager, &sender_tail, &receiver_tail, amount)
             .expect("generated valid transaction should construct");
 
         mempool.add_transaction(&tx).expect("first tx should add");
@@ -621,13 +656,14 @@ proptest! {
         seed_tail in proptest::collection::vec(any::<u8>(), 0..64),
         base_amount in 1u64..=1_000_000_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("remove_one_leave_other");
         let mempool = test.mempool();
 
-        let tx_a = make_indexed_transaction(&seed_tail, 0, base_amount)
+        let tx_a = make_indexed_transaction(&test.manager, &seed_tail, 0, base_amount)
             .expect("first generated transaction should construct");
 
-        let tx_b = make_indexed_transaction(&seed_tail, 1, base_amount)
+        let tx_b = make_indexed_transaction(&test.manager, &seed_tail, 1, base_amount)
             .expect("second generated transaction should construct");
 
         let hash_a = tx_hash_for_mempool_lookup(&tx_a);
@@ -685,10 +721,11 @@ proptest! {
         receiver_tail in proptest::collection::vec(any::<u8>(), 0..64),
         amount in 1u64..=1_000_000_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("remove_empty_noop");
         let mempool = test.mempool();
 
-        let tx = make_transaction(&sender_tail, &receiver_tail, amount)
+        let tx = make_transaction(&test.manager, &sender_tail, &receiver_tail, amount)
             .expect("generated valid transaction should construct");
 
         let hash = tx_hash_for_mempool_lookup(&tx);
@@ -723,10 +760,11 @@ proptest! {
         receiver_tail in proptest::collection::vec(any::<u8>(), 0..64),
         amount in 1u64..=1_000_000_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("remove_same_key_twice");
         let mempool = test.mempool();
 
-        let tx = make_transaction(&sender_tail, &receiver_tail, amount)
+        let tx = make_transaction(&test.manager, &sender_tail, &receiver_tail, amount)
             .expect("generated valid transaction should construct");
 
         let hash = tx_hash_for_mempool_lookup(&tx);
@@ -773,10 +811,11 @@ proptest! {
         batch_index in any::<u64>(),
         batch_timestamp in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("empty_batch_noop");
         let mempool = test.mempool();
 
-        let tx = make_transaction(&sender_tail, &receiver_tail, amount)
+        let tx = make_transaction(&test.manager, &sender_tail, &receiver_tail, amount)
             .expect("generated valid transaction should construct");
 
         let hash = tx_hash_for_mempool_lookup(&tx);
@@ -815,13 +854,14 @@ proptest! {
         batch_index in any::<u64>(),
         batch_timestamp in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("batch_prune_transfer_only");
         let mempool = test.mempool();
 
-        let tx_a = make_indexed_transaction(&seed_tail, 0, base_amount)
+        let tx_a = make_indexed_transaction(&test.manager, &seed_tail, 0, base_amount)
             .expect("first generated transaction should construct");
 
-        let tx_b = make_indexed_transaction(&seed_tail, 1, base_amount)
+        let tx_b = make_indexed_transaction(&test.manager, &seed_tail, 1, base_amount)
             .expect("second generated transaction should construct");
 
         let hash_a = tx_hash_for_mempool_lookup(&tx_a);
@@ -874,6 +914,7 @@ proptest! {
         batch_index in any::<u64>(),
         batch_timestamp in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("batch_prune_register");
         let mempool = test.mempool();
 
@@ -921,6 +962,7 @@ proptest! {
     fn test_017_add_tx_kind_accepts_register_node_and_get_transaction_returns_none_for_non_transfer(
         register_tail in proptest::collection::vec(any::<u8>(), 0..64),
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("register_non_transfer_lookup");
         let mempool = test.mempool();
 
@@ -962,6 +1004,7 @@ proptest! {
     fn test_018_add_tx_kind_rejects_duplicate_non_transfer_by_canonical_hash(
         register_tail in proptest::collection::vec(any::<u8>(), 0..64),
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("duplicate_register_hash");
         let mempool = test.mempool();
 
@@ -990,10 +1033,11 @@ proptest! {
         register_tail in proptest::collection::vec(any::<u8>(), 0..64),
         amount in 1u64..=1_000_000_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("mixed_transfer_register");
         let mempool = test.mempool();
 
-        let tx = make_transaction(&seed_tail, &[0xAA, 0xBB, 0xCC], amount)
+        let tx = make_transaction(&test.manager, &seed_tail, &[0xAA, 0xBB, 0xCC], amount)
             .expect("generated transfer should construct");
 
         let transfer_kind = TxKind::Transfer(tx.clone());
@@ -1036,10 +1080,11 @@ proptest! {
         receiver_tail in proptest::collection::vec(any::<u8>(), 0..64),
         amount in 1u64..=1_000_000_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("persistent_second_handle");
         let first = test.mempool();
 
-        let tx = make_transaction(&sender_tail, &receiver_tail, amount)
+        let tx = make_transaction(&test.manager, &sender_tail, &receiver_tail, amount)
             .expect("generated valid transaction should construct");
 
         let hash = tx_hash_for_mempool_lookup(&tx);
@@ -1082,6 +1127,7 @@ proptest! {
         receiver_tail in proptest::collection::vec(any::<u8>(), 0..64),
         amount in 1u64..=1_000_000_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("malformed_tx_cf");
         let mempool = test.mempool();
 
@@ -1105,7 +1151,7 @@ proptest! {
             "malformed transaction-column entry must not be returned as batchable TxKind"
         );
 
-        let tx = make_transaction(&sender_tail, &receiver_tail, amount)
+        let tx = make_transaction(&test.manager, &sender_tail, &receiver_tail, amount)
             .expect("generated valid transaction should construct");
 
         mempool
@@ -1128,6 +1174,7 @@ proptest! {
         hash_seed in any::<[u8; 64]>(),
         payload in proptest::collection::vec(0x80u8..=0xFFu8, 1..64),
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("malformed_hash_index");
         let mempool = test.mempool();
 
@@ -1152,6 +1199,7 @@ proptest! {
         receiver_tail in proptest::collection::vec(any::<u8>(), 0..64),
         amount in 1u64..=1_000_000_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("corrupt_counter");
         let mempool = test.mempool();
 
@@ -1163,7 +1211,7 @@ proptest! {
             )
             .expect("test should write corrupt mempool bytes counter");
 
-        let tx = make_transaction(&sender_tail, &receiver_tail, amount)
+        let tx = make_transaction(&test.manager, &sender_tail, &receiver_tail, amount)
             .expect("generated valid transaction should construct");
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1193,6 +1241,7 @@ proptest! {
         seed_tail in proptest::collection::vec(any::<u8>(), 0..64),
         extra_len in 1usize..4096usize,
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("oversized_nft_mint");
         let mempool = test.mempool();
 
@@ -1241,6 +1290,7 @@ proptest! {
         lookup_hash in any::<[u8; 64]>(),
         arbitrary_key in proptest::collection::vec(any::<u8>(), 0..128),
     ) {
+        let _db_case = db_case_guard();
         let test = make_test_mempool("public_no_panic");
         let mempool = test.mempool();
 
@@ -1250,7 +1300,7 @@ proptest! {
             let _ = mempool.remove_transactions(&[arbitrary_key]);
             let _ = mempool.fetch_transactions_for_block();
 
-            if let Ok(tx) = make_transaction(&sender_tail, &receiver_tail, amount.max(1)) {
+            if let Ok(tx) = make_transaction(&test.manager, &sender_tail, &receiver_tail, amount.max(1)) {
                 let _ = mempool.add_transaction(&tx);
                 let _ = mempool.fetch_transactions_for_block();
                 let _ = mempool.get_transaction(&tx_hash_for_mempool_lookup(&tx));

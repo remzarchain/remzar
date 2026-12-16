@@ -8,14 +8,44 @@ use remzar::utility::helper::REMZAR_WALLET_LEN;
 
 const UNIX_2000: u64 = 946_684_800;
 
+fn test_signer(label: &[u8]) -> (String, fips204::ml_dsa_65::PrivateKey) {
+    use fips204::traits::{KeyGen, SerDes};
+    let seed = blake3::hash(label);
+    let (public, secret) = fips204::ml_dsa_65::KG::keygen_from_seed(seed.as_bytes());
+    (
+        remzar::utility::helper::derive_wallet_id_from_pubkey_bytes(&public.into_bytes()),
+        secret,
+    )
+}
+
+fn sign_fixture_fields(tx: &mut Transaction, key: &fips204::ml_dsa_65::PrivateKey) {
+    use remzar::blockchain::transaction_007_authorization::{
+        TransferSigningPayload, sign_transfer,
+    };
+    let payload = TransferSigningPayload {
+        version: tx.version,
+        genesis_hash: &tx.genesis_hash,
+        sender: std::str::from_utf8(&tx.sender).expect("fixture sender"),
+        receiver: std::str::from_utf8(&tx.receiver).expect("fixture receiver"),
+        amount_atomic: tx.amount,
+        sequence: tx.sequence,
+        timestamp: tx.timestamp,
+    };
+    *tx.authorization =
+        sign_transfer(&payload, &tx.genesis_hash, key).expect("sign fixture fields");
+}
+
 fn wallet_address(prefix: char, tail: &str) -> String {
     format!("r{prefix}{tail}")
 }
 
-fn wallet_pair(left_tail: &str, right_tail: &str) -> (String, String) {
-    let sender = wallet_address('0', left_tail);
+fn wallet_pair(
+    left_tail: &str,
+    right_tail: &str,
+) -> (String, String, fips204::ml_dsa_65::PrivateKey) {
+    let (sender, key) = test_signer(left_tail.as_bytes());
     let receiver = wallet_address('1', right_tail);
-    (sender, receiver)
+    (sender, receiver, key)
 }
 
 fn tx_sender_string(tx: &Transaction) -> String {
@@ -45,7 +75,7 @@ fn raw_wire_bytes(tx: &Transaction) -> Vec<u8> {
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]
@@ -57,9 +87,9 @@ proptest! {
         right_tail in "[0-9a-f]{127}",
         amount in 1u64..=1_000_000_000_000u64,
     ) {
-        let (sender, receiver) = wallet_pair(&left_tail, &right_tail);
+        let (sender, receiver, key) = wallet_pair(&left_tail, &right_tail);
 
-        let tx = Transaction::new(sender.clone(), receiver.clone(), amount)
+        let tx = Transaction::new(sender.clone(), receiver.clone(), amount, 0, &key)
             .expect("valid distinct canonical wallet addresses and positive amount should create tx");
 
         prop_assert!(
@@ -109,10 +139,10 @@ proptest! {
         left_tail in "[0-9a-f]{127}",
         right_tail in "[0-9a-f]{127}",
     ) {
-        let (sender, receiver) = wallet_pair(&left_tail, &right_tail);
+        let (sender, receiver, key) = wallet_pair(&left_tail, &right_tail);
 
         prop_assert!(
-            Transaction::new(sender, receiver, 0).is_err(),
+            Transaction::new(sender, receiver, 0, 0, &key).is_err(),
             "transaction constructor must reject zero amount"
         );
     }
@@ -123,10 +153,10 @@ proptest! {
         tail in "[0-9a-f]{127}",
         amount in 1u64..=1_000_000_000_000u64,
     ) {
-        let address = wallet_address('0', &tail);
+        let (address, key) = test_signer(tail.as_bytes());
 
         prop_assert!(
-            Transaction::new(address.clone(), address, amount).is_err(),
+            Transaction::new(address.clone(), address, amount, 0, &key).is_err(),
             "transaction constructor must reject same sender and receiver"
         );
     }
@@ -138,11 +168,12 @@ proptest! {
         valid_tail in "[0-9a-f]{127}",
         amount in 1u64..=1_000_000_000_000u64,
     ) {
+        let (_, key) = test_signer(valid_tail.as_bytes());
         let short_sender = wallet_address('0', &short_tail);
         let valid_receiver = wallet_address('1', &valid_tail);
 
         prop_assert!(
-            Transaction::new(short_sender, valid_receiver.clone(), amount).is_err(),
+            Transaction::new(short_sender, valid_receiver.clone(), amount, 0, &key).is_err(),
             "transaction constructor must reject short sender address"
         );
 
@@ -155,7 +186,7 @@ proptest! {
         );
 
         prop_assert!(
-            Transaction::new(malformed_sender, valid_receiver, amount).is_err(),
+            Transaction::new(malformed_sender, valid_receiver, amount, 0, &key).is_err(),
             "transaction constructor must reject malformed non-hex wallet address"
         );
     }
@@ -167,10 +198,10 @@ proptest! {
         right_tail in "[0-9a-f]{127}",
         micros in 1u64..=10_000_000_000u64,
     ) {
-        let (sender, receiver) = wallet_pair(&left_tail, &right_tail);
+        let (sender, receiver, key) = wallet_pair(&left_tail, &right_tail);
         let amount_remzar = micros as f64 / 100_000_000.0;
 
-        let tx = Transaction::new_from_remzar(sender, receiver, amount_remzar)
+        let tx = Transaction::new_from_remzar(sender, receiver, amount_remzar, 0, &key)
             .expect("bounded positive REMZAR amount should create tx");
 
         prop_assert_eq!(
@@ -192,25 +223,25 @@ proptest! {
         right_tail in "[0-9a-f]{127}",
         negative in -1_000_000.0f64..0.0f64,
     ) {
-        let (sender, receiver) = wallet_pair(&left_tail, &right_tail);
+        let (sender, receiver, key) = wallet_pair(&left_tail, &right_tail);
 
         prop_assert!(
-            Transaction::new_from_remzar(sender.clone(), receiver.clone(), 0.0).is_err(),
+            Transaction::new_from_remzar(sender.clone(), receiver.clone(), 0.0, 0, &key).is_err(),
             "new_from_remzar must reject zero"
         );
 
         prop_assert!(
-            Transaction::new_from_remzar(sender.clone(), receiver.clone(), negative).is_err(),
+            Transaction::new_from_remzar(sender.clone(), receiver.clone(), negative, 0, &key).is_err(),
             "new_from_remzar must reject negative amounts"
         );
 
         prop_assert!(
-            Transaction::new_from_remzar(sender.clone(), receiver.clone(), f64::NAN).is_err(),
+            Transaction::new_from_remzar(sender.clone(), receiver.clone(), f64::NAN, 0, &key).is_err(),
             "new_from_remzar must reject NaN"
         );
 
         prop_assert!(
-            Transaction::new_from_remzar(sender, receiver, f64::INFINITY).is_err(),
+            Transaction::new_from_remzar(sender, receiver, f64::INFINITY, 0, &key).is_err(),
             "new_from_remzar must reject infinity"
         );
     }
@@ -222,9 +253,9 @@ proptest! {
         right_tail in "[0-9a-f]{127}",
         amount in 1u64..=1_000_000_000_000u64,
     ) {
-        let (sender, receiver) = wallet_pair(&left_tail, &right_tail);
+        let (sender, receiver, key) = wallet_pair(&left_tail, &right_tail);
 
-        let tx = Transaction::new(sender, receiver, amount)
+        let tx = Transaction::new(sender, receiver, amount, 0, &key)
             .expect("valid transaction should construct");
 
         let encoded = tx.serialize()
@@ -253,9 +284,9 @@ proptest! {
         amount in 1u64..=1_000_000_000_000u64,
         keep_seed in any::<usize>(),
     ) {
-        let (sender, receiver) = wallet_pair(&left_tail, &right_tail);
+        let (sender, receiver, key) = wallet_pair(&left_tail, &right_tail);
 
-        let tx = Transaction::new(sender, receiver, amount)
+        let tx = Transaction::new(sender, receiver, amount, 0, &key)
             .expect("valid transaction should construct");
 
         let encoded = tx.serialize()
@@ -279,9 +310,9 @@ proptest! {
         right_tail in "[0-9a-f]{127}",
         amount in 1u64..=1_000_000_000_000u64,
     ) {
-        let (sender, receiver) = wallet_pair(&left_tail, &right_tail);
+        let (sender, receiver, key) = wallet_pair(&left_tail, &right_tail);
 
-        let mut tx = Transaction::new(sender, receiver, amount)
+        let mut tx = Transaction::new(sender, receiver, amount, 0, &key)
             .expect("valid transaction should construct");
 
         tx.amount = 0;
@@ -306,9 +337,9 @@ proptest! {
         right_tail in "[0-9a-f]{127}",
         amount in 1u64..=1_000_000_000_000u64,
     ) {
-        let (sender, receiver) = wallet_pair(&left_tail, &right_tail);
+        let (sender, receiver, key) = wallet_pair(&left_tail, &right_tail);
 
-        let mut tx = Transaction::new(sender, receiver, amount)
+        let mut tx = Transaction::new(sender, receiver, amount, 0, &key)
             .expect("valid transaction should construct");
 
         tx.receiver = tx.sender;
@@ -333,9 +364,9 @@ proptest! {
         right_tail in "[0-9a-f]{127}",
         amount in 1u64..=1_000_000_000_000u64,
     ) {
-        let (sender, receiver) = wallet_pair(&left_tail, &right_tail);
+        let (sender, receiver, key) = wallet_pair(&left_tail, &right_tail);
 
-        let tx = Transaction::new(sender, receiver, amount)
+        let tx = Transaction::new(sender, receiver, amount, 0, &key)
             .expect("valid transaction should construct");
 
         let id_a = tx.id()
@@ -352,12 +383,14 @@ proptest! {
 
         prop_assert_eq!(
             id_a.len(),
-            64,
-            "transaction id uses default BLAKE3 hex length of 64 chars"
+            128,
+            "transaction id encodes the 64-byte Remzar hash"
         );
 
         let mut changed = tx.clone();
         changed.amount = changed.amount.saturating_add(1);
+        prop_assert!(changed.validate().is_err());
+        sign_fixture_fields(&mut changed, &key);
 
         let changed_id = changed.id()
             .expect("changed transaction id should compute");
@@ -376,13 +409,13 @@ proptest! {
         right_tail in "[0-9a-f]{127}",
         amount in 1u64..=1_000_000_000_000u64,
     ) {
-        let canonical_sender = wallet_address('0', &left_tail);
+        let (canonical_sender, key) = test_signer(left_tail.as_bytes());
         let canonical_receiver = wallet_address('1', &right_tail);
 
         let messy_sender = format!(" \t{}\n", canonical_sender.to_ascii_uppercase());
         let messy_receiver = format!("\n{}\t ", canonical_receiver.to_ascii_uppercase());
 
-        let tx = Transaction::new(messy_sender, messy_receiver, amount)
+        let tx = Transaction::new(messy_sender, messy_receiver, amount, 0, &key)
             .expect("constructor should canonicalize uppercase/whitespace wallet inputs");
 
         prop_assert_eq!(
@@ -409,11 +442,11 @@ proptest! {
         tail in "[0-9a-f]{127}",
         amount in 1u64..=1_000_000_000_000u64,
     ) {
-        let canonical = wallet_address('0', &tail);
+        let (canonical, key) = test_signer(tail.as_bytes());
         let uppercase_same = canonical.to_ascii_uppercase();
 
         prop_assert!(
-            Transaction::new(canonical, uppercase_same, amount).is_err(),
+            Transaction::new(canonical, uppercase_same, amount, 0, &key).is_err(),
             "constructor must reject same sender/receiver even when one side needs canonicalization"
         );
     }
@@ -426,6 +459,7 @@ proptest! {
         wrong_prefix in "[A-QS-Z0-9]",
         amount in 1u64..=1_000_000_000_000u64,
     ) {
+        let (_, key) = test_signer(valid_tail.as_bytes());
         let sender = format!("{wrong_prefix}{body}");
         let receiver = wallet_address('1', &valid_tail);
 
@@ -436,7 +470,7 @@ proptest! {
         );
 
         prop_assert!(
-            Transaction::new(sender, receiver, amount).is_err(),
+            Transaction::new(sender, receiver, amount, 0, &key).is_err(),
             "constructor must reject wallet address with wrong prefix"
         );
     }
@@ -448,6 +482,7 @@ proptest! {
         extra in "[0-9a-f]{1,32}",
         amount in 1u64..=1_000_000_000_000u64,
     ) {
+        let (_, key) = test_signer(valid_tail.as_bytes());
         let sender = format!("r0{valid_tail}{extra}");
         let receiver = wallet_address('1', &valid_tail);
 
@@ -457,7 +492,7 @@ proptest! {
         );
 
         prop_assert!(
-            Transaction::new(sender, receiver, amount).is_err(),
+            Transaction::new(sender, receiver, amount, 0, &key).is_err(),
             "constructor must reject overlong wallet address"
         );
     }
@@ -469,17 +504,18 @@ proptest! {
         right_tail in "[0-9a-f]{127}",
         micros in 1u64..=10_000_000_000u64,
     ) {
-        let (sender, receiver) = wallet_pair(&left_tail, &right_tail);
+        let (sender, receiver, key) = wallet_pair(&left_tail, &right_tail);
         let amount_remzar = micros as f64 / 100_000_000.0;
 
         let from_remzar = Transaction::new_from_remzar(
             sender.clone(),
             receiver.clone(),
             amount_remzar,
+            0, &key,
         )
         .expect("new_from_remzar should accept bounded amount");
 
-        let from_aos = Transaction::new_from_aos(sender, receiver, amount_remzar)
+        let from_aos = Transaction::new_from_aos(sender, receiver, amount_remzar, 0, &key)
             .expect("new_from_aos alias should accept bounded amount");
 
         prop_assert_eq!(
@@ -502,9 +538,9 @@ proptest! {
         right_tail in "[0-9a-f]{127}",
         micros in 1u64..=10_000_000_000u64,
     ) {
-        let (sender, receiver) = wallet_pair(&left_tail, &right_tail);
+        let (sender, receiver, key) = wallet_pair(&left_tail, &right_tail);
 
-        let tx = Transaction::new(sender, receiver, micros)
+        let tx = Transaction::new(sender, receiver, micros, 0, &key)
             .expect("valid transaction should construct");
 
         prop_assert_eq!(
@@ -526,9 +562,9 @@ proptest! {
         right_tail in "[0-9a-f]{127}",
         amount in 1u64..=1_000_000_000_000u64,
     ) {
-        let (sender, receiver) = wallet_pair(&left_tail, &right_tail);
+        let (sender, receiver, key) = wallet_pair(&left_tail, &right_tail);
 
-        let tx = Transaction::new(sender, receiver, amount)
+        let tx = Transaction::new(sender, receiver, amount, 0, &key)
             .expect("valid transaction should construct");
 
         let encoded_a = tx.serialize()
@@ -557,9 +593,9 @@ proptest! {
         amount in 1u64..=1_000_000_000_000u64,
         extra in proptest::collection::vec(any::<u8>(), 1..64),
     ) {
-        let (sender, receiver) = wallet_pair(&left_tail, &right_tail);
+        let (sender, receiver, key) = wallet_pair(&left_tail, &right_tail);
 
-        let tx = Transaction::new(sender, receiver, amount)
+        let tx = Transaction::new(sender, receiver, amount, 0, &key)
             .expect("valid transaction should construct");
 
         let mut encoded = tx.serialize()
@@ -580,9 +616,9 @@ proptest! {
         right_tail in "[0-9a-f]{127}",
         amount in 1u64..=1_000_000_000_000u64,
     ) {
-        let (sender, receiver) = wallet_pair(&left_tail, &right_tail);
+        let (sender, receiver, key) = wallet_pair(&left_tail, &right_tail);
 
-        let mut tx = Transaction::new(sender, receiver, amount)
+        let mut tx = Transaction::new(sender, receiver, amount, 0, &key)
             .expect("valid transaction should construct");
 
         tx.sender[0] = b'R';
@@ -608,9 +644,9 @@ proptest! {
         amount in 1u64..=1_000_000_000_000u64,
         index in 0usize..REMZAR_WALLET_LEN,
     ) {
-        let (sender, receiver) = wallet_pair(&left_tail, &right_tail);
+        let (sender, receiver, key) = wallet_pair(&left_tail, &right_tail);
 
-        let mut tx = Transaction::new(sender, receiver, amount)
+        let mut tx = Transaction::new(sender, receiver, amount, 0, &key)
             .expect("valid transaction should construct");
 
         tx.receiver[index] = 0;
@@ -635,9 +671,9 @@ proptest! {
         right_tail in "[0-9a-f]{127}",
         amount in 1u64..=1_000_000_000_000u64,
     ) {
-        let (sender, receiver) = wallet_pair(&left_tail, &right_tail);
+        let (sender, receiver, key) = wallet_pair(&left_tail, &right_tail);
 
-        let tx = Transaction::new(sender, receiver, amount)
+        let tx = Transaction::new(sender, receiver, amount, 0, &key)
             .expect("valid transaction should construct");
 
         let id_before = tx.id()
@@ -645,6 +681,8 @@ proptest! {
 
         let mut changed = tx.clone();
         changed.timestamp = changed.timestamp.saturating_add(1);
+        prop_assert!(changed.validate().is_err());
+        sign_fixture_fields(&mut changed, &key);
 
         let id_after = changed.id()
             .expect("changed timestamp transaction id should compute");
@@ -663,17 +701,19 @@ proptest! {
         right_tail in "[0-9a-f]{127}",
         amount in 1u64..=1_000_000_000_000u64,
     ) {
-        let (sender, receiver) = wallet_pair(&left_tail, &right_tail);
+        let (sender, receiver, key) = wallet_pair(&left_tail, &right_tail);
 
-        let tx = Transaction::new(sender, receiver, amount)
+        let tx = Transaction::new(sender, receiver, amount, 0, &key)
             .expect("valid transaction should construct");
 
         let id_before = tx.id()
             .expect("transaction id should compute");
 
         let mut changed = tx.clone();
-        let alternate_sender = wallet_address('2', &left_tail);
+        let (alternate_sender, alternate_key) = test_signer(format!("alternate-{left_tail}").as_bytes());
         changed.sender = address_array(&alternate_sender);
+        prop_assert!(changed.validate().is_err());
+        sign_fixture_fields(&mut changed, &alternate_key);
 
         prop_assert!(
             changed.validate().is_ok(),
@@ -712,14 +752,11 @@ proptest! {
         right_tail in "[0-9a-f]{127}",
         amount in 1u64..=1_000_000_000_000u64,
     ) {
-        let (sender, receiver) = wallet_pair(&left_tail, &right_tail);
+        let (sender, receiver, key) = wallet_pair(&left_tail, &right_tail);
 
-        let tx = Transaction {
-            sender: address_array(&sender),
-            receiver: address_array(&receiver),
-            amount,
-            timestamp: UNIX_2000,
-        };
+        let mut tx = Transaction::new(sender, receiver, amount, 0, &key).expect("signed fixture");
+        tx.timestamp = UNIX_2000;
+        sign_fixture_fields(&mut tx, &key);
 
         prop_assert!(
             tx.validate().is_ok(),

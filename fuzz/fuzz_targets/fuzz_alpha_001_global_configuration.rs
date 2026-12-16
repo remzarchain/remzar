@@ -139,7 +139,8 @@ fn assert_nonempty_name(label: &str, s: &str) {
 
 fn ceil_div_model(a: u64, b: u64) -> u64 {
     assert!(b > 0);
-    a.div_ceil(b)
+    // Independent quotient/remainder oracle; avoid repeating the implementation.
+    a / b + u64::from(a % b != 0)
 }
 
 fn sum_reward_sequence() -> u128 {
@@ -266,8 +267,12 @@ fn assert_reward_economic_invariants() {
         expected_prefix_offset
     );
 
-    let expected_effective = u128::from(G::CUMULATIVE_REWARD_SEQUENCE)
-        .saturating_sub(u128::from(G::REWARDLESS_PREFIX_NOMINAL_ISSUANCE));
+    // The configured prefix deduction uses the tier-0 reward. It is valid
+    // only while the entire rewardless prefix lies within that first tier.
+    assert!(G::REWARDLESS_PREFIX_BLOCKS <= G::HALVING_INTERVAL_BLOCKS);
+    let expected_effective = expected_cumulative
+        .checked_sub(expected_prefix_offset)
+        .expect("rewardless prefix must not exceed nominal ladder issuance");
 
     assert_eq!(
         u128::from(G::EFFECTIVE_CUMULATIVE_REWARD_SEQUENCE),
@@ -277,19 +282,50 @@ fn assert_reward_economic_invariants() {
     assert!(u128::from(G::EFFECTIVE_CUMULATIVE_REWARD_SEQUENCE) <= u128::from(G::MAX_REWARD_SUPPLY));
 
     let remaining_after_ladder = G::MAX_REWARD_SUPPLY
-        .saturating_sub(G::EFFECTIVE_CUMULATIVE_REWARD_SEQUENCE);
+        .checked_sub(G::EFFECTIVE_CUMULATIVE_REWARD_SEQUENCE)
+        .expect("ladder issuance must not exceed the reward supply cap");
 
     let expected_tail_blocks = ceil_div_model(remaining_after_ladder, G::STABILIZED_BLOCK_REWARD);
 
     assert_eq!(G::BLOCKS_FOR_STABILIZED_REWARD, expected_tail_blocks);
 
-    let seq_len_u64 = u64::try_from(G::REWARD_REDUCTION_SEQUENCE.len()).unwrap_or(u64::MAX);
+    let seq_len_u64 = u64::try_from(G::REWARD_REDUCTION_SEQUENCE.len())
+        .expect("reward sequence length must fit u64");
+    let ladder_end = seq_len_u64
+        .checked_mul(G::HALVING_INTERVAL_BLOCKS)
+        .expect("reward ladder end must fit u64");
 
-    let expected_total_reward_blocks = G::REWARDLESS_PREFIX_BLOCKS
-        .saturating_add(seq_len_u64.saturating_mul(G::HALVING_INTERVAL_BLOCKS))
-        .saturating_add(G::BLOCKS_FOR_STABILIZED_REWARD);
+    // Tiers are indexed by absolute block height, starting at height 0.
+    // Genesis is already inside the ladder; its skipped issuance is accounted
+    // for above. Adding REWARDLESS_PREFIX_BLOCKS here counts it twice.
+    let expected_total_reward_blocks = ladder_end
+        .checked_add(expected_tail_blocks)
+        .expect("exclusive reward end must fit u64");
 
-    assert_eq!(G::TOTAL_REWARD_BLOCKS, expected_total_reward_blocks);
+    assert_eq!(
+        G::TOTAL_REWARD_BLOCKS,
+        expected_total_reward_blocks,
+        "exclusive reward end must not count the rewardless prefix twice"
+    );
+
+    // The tail must reach the cap, and one fewer tail block must not reach it.
+    // A partial final reward is allowed when the remaining supply is not an
+    // exact multiple of STABILIZED_BLOCK_REWARD.
+    let tail_capacity = u128::from(expected_tail_blocks)
+        * u128::from(G::STABILIZED_BLOCK_REWARD);
+    assert!(tail_capacity >= u128::from(remaining_after_ladder));
+    if expected_tail_blocks > 0 {
+        let before_final = u128::from(expected_tail_blocks - 1)
+            * u128::from(G::STABILIZED_BLOCK_REWARD);
+        assert!(before_final < u128::from(remaining_after_ladder));
+        let final_reward = u128::from(remaining_after_ladder) - before_final;
+        assert!(final_reward > 0);
+        assert!(final_reward <= u128::from(G::STABILIZED_BLOCK_REWARD));
+        assert_eq!(
+            expected_effective + before_final + final_reward,
+            u128::from(G::MAX_REWARD_SUPPLY)
+        );
+    }
     assert!(G::TOTAL_REWARD_BLOCKS >= G::REWARDLESS_PREFIX_BLOCKS);
 }
 
@@ -337,6 +373,15 @@ fn assert_timing_and_failover_invariants() {
         G::BLOCK_CREATION_INTERVAL_SECS - G::SLOT_GOSSIP_BUFFER_SECS
     );
 
+    assert!(G::FAILOVER_WINDOW_SECS > 0);
+    assert!(
+        G::FAILOVER_WINDOW_SECS <= G::FAILOVER_PROPOSAL_DEADLINE_SECS,
+        "at least one complete puzzle/build/grace round must fit in the proposal window"
+    );
+    assert!(
+        G::LOCAL_MINT_CLOCK_UNCERTAINTY_SECS < G::FAILOVER_BUILD_SLACK_SECS,
+        "local clock uncertainty must leave a positive assembly budget"
+    );
     let raw_rounds = G::FAILOVER_PROPOSAL_DEADLINE_SECS.div_euclid(G::FAILOVER_WINDOW_SECS);
     let expected_rounds = if raw_rounds == 0 { 1 } else { raw_rounds };
 

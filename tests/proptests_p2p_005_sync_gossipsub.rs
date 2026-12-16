@@ -145,7 +145,7 @@ fn bounded_payload_precheck_never_panics(data: Vec<u8>) -> bool {
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         ..Config::default()
     })]

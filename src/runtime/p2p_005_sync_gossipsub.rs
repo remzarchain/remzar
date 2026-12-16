@@ -660,9 +660,7 @@ pub fn handle_gossipsub_checked(
                 let add_result = catch_unwind(AssertUnwindSafe(|| mempool.add_transaction(&tx)));
 
                 match add_result {
-                    Ok(Ok(())) => {
-                        tracing::debug!("{} [GOSSIP][TX] mempool accepted transaction", ts);
-                    }
+                    Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         tracing::debug!("{} [GOSSIP][TX] mempool add failed: {:?}", ts, e);
                     }
@@ -988,7 +986,7 @@ pub fn handle_gossipsub_checked(
                     return Ok(());
                 }
 
-                // Log-safe validator display only.
+                // Log-safe validator display for diagnostic messages.
                 let validator_id = {
                     let validator = proof.validator.trim();
                     let chars: Vec<char> = validator.chars().collect();
@@ -1006,13 +1004,6 @@ pub fn handle_gossipsub_checked(
                     }
                 };
 
-                tracing::debug!(
-                    "{} [GOSSIP][Por] puzzle proof received h={} validator_id={}",
-                    ts,
-                    proof.height,
-                    validator_id
-                );
-
                 if let Some(m) = block_mint.as_mut() {
                     let accepted =
                         match catch_unwind(AssertUnwindSafe(|| m.on_puzzle_proof(&proof))) {
@@ -1028,14 +1019,7 @@ pub fn handle_gossipsub_checked(
                             }
                         };
 
-                    if accepted {
-                        tracing::debug!(
-                            "{} [GOSSIP][Por] proof accepted into local puzzle pool h={} validator_id={}",
-                            ts,
-                            proof.height,
-                            validator_id
-                        );
-                    } else {
+                    if !accepted {
                         tracing::debug!(
                             "{} [GOSSIP][Por] proof rejected h={} validator_id={} reason=invalid_or_duplicate",
                             ts,

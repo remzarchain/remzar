@@ -9,57 +9,64 @@ mod network {
 }
 
 mod utility {
-    pub mod alpha_001_global_configuration {
-        use crate::utility::helper::UNIT_DIVISOR;
-
-        pub struct GlobalConfiguration;
-
-        impl GlobalConfiguration {
-            pub const ACCOUNT_COLUMN_NAME: &'static str = "wallet_accounts";
-
-            pub const MAX_TX_AMOUNT: u64 = 10_000_000_000_000_000;
-            pub const MAX_BLOCK_REWARD: u64 = 20 * UNIT_DIVISOR;
-            pub const MAX_REWARD_SUPPLY: u64 = 200_000_000 * UNIT_DIVISOR;
-            pub const MAX_SUPPLY: u64 = Self::MAX_REWARD_SUPPLY;
-
-            pub const MAX_TXS_PER_BLOCK: u64 = 7_500;
+    pub mod hash_system_remzarhash {
+        pub struct RemzarHash;
+        impl RemzarHash {
+            pub fn compute_bytes_hash(bytes: &[u8]) -> [u8; 64] {
+                let mut out = [0; 64];
+                blake3::Hasher::new().update(bytes).finalize_xof().fill(&mut out);
+                out
+            }
         }
+    }
+    pub mod alpha_001_global_configuration {
+        include!("../../src/utility/alpha_001_global_configuration.rs");
     }
 
     pub mod alpha_002_error_detection_system {
         use core::fmt;
 
-        #[derive(Debug, Clone)]
+        #[derive(Debug)]
         pub enum ErrorDetection {
+            StorageError { message: String },
+            NotFound { resource: String },
+            CryptographicError { message: String },
+            SignatureVerificationFailed { message: String },
             ValidationError {
                 message: String,
                 tx_id: Option<String>,
             },
+            TimestampError {
+                message: String,
+                details: String,
+                source: Option<std::time::SystemTimeError>,
+            },
             SerializationError {
                 details: String,
-            },
-            StorageError {
-                message: String,
-            },
-            NotFound {
-                resource: String,
             },
         }
 
         impl fmt::Display for ErrorDetection {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 match self {
+                    Self::StorageError { message } => write!(f, "{message}"),
+                    Self::NotFound { resource } => write!(f, "{resource} not found"),
+                    Self::CryptographicError { message } | Self::SignatureVerificationFailed { message } => write!(f, "{message}"),
                     ErrorDetection::ValidationError { message, tx_id } => {
-                        write!(f, "Validation error: {message}, tx_id={tx_id:?}")
+                        write!(f, "Validation error: {message}, Transaction ID: {tx_id:?}")
+                    }
+                    ErrorDetection::TimestampError {
+                        message,
+                        details,
+                        source,
+                    } => {
+                        write!(
+                            f,
+                            "Timestamp error: {message}; {details}; source={source:?}"
+                        )
                     }
                     ErrorDetection::SerializationError { details } => {
                         write!(f, "Serialization error: {details}")
-                    }
-                    ErrorDetection::StorageError { message } => {
-                        write!(f, "Storage error: {message}")
-                    }
-                    ErrorDetection::NotFound { resource } => {
-                        write!(f, "Not found: {resource}")
                     }
                 }
             }
@@ -68,7 +75,49 @@ mod utility {
         impl std::error::Error for ErrorDetection {}
     }
 
+    pub mod time_policy {
+        pub use crate::real_time_policy::*;
+    }
+
     pub mod helper {
+        pub fn decode_hex_to_64(hex_str: &str) -> Result<[u8; 64], ErrorDetection> {
+            let bytes = hex::decode(hex_str).map_err(|e| ErrorDetection::ValidationError {
+                message: format!("Invalid hex in configuration: {:?}", e),
+                tx_id: None,
+            })?;
+        
+            if bytes.len() != 64 {
+                return Err(ErrorDetection::ValidationError {
+                    message: format!(
+                        "Expected a 64-byte value in configuration (128 hex chars), got {} bytes",
+                        bytes.len()
+                    ),
+                    tx_id: None,
+                });
+            }
+        
+            let array: [u8; 64] =
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| ErrorDetection::ValidationError {
+                        message: "Expected a 64-byte value in configuration".to_string(),
+                        tx_id: None,
+                    })?;
+        
+            Ok(array)
+        }
+        pub fn derive_wallet_id_from_pubkey_bytes(pk_bytes: &[u8]) -> String {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(pk_bytes);
+        
+            let mut out = [0u8; 64];
+            hasher.finalize_xof().fill(&mut out);
+        
+            // hex::encode outputs lowercase
+            format!("r{}", hex::encode(out))
+        }
+
         use super::alpha_002_error_detection_system::ErrorDetection;
 
         pub const UNIT_DIVISOR: u64 = 100_000_000;
@@ -87,6 +136,8 @@ mod utility {
                 });
             }
 
+            // Boundary inputs may be uppercase/canonicalizable.
+            // Stored output must be lowercase canonical.
             let lower = s.to_ascii_lowercase();
             let b = lower.as_bytes();
 
@@ -112,6 +163,151 @@ mod utility {
             Ok(lower)
         }
 
+        #[inline]
+        pub fn parse_wallet_address_bytes(bytes: &[u8]) -> Result<&str, ErrorDetection> {
+            if bytes.iter().any(|&b| b == 0) {
+                return Err(ErrorDetection::ValidationError {
+                    message: "Wallet address contains NUL byte".into(),
+                    tx_id: None,
+                });
+            }
+
+            let s = core::str::from_utf8(bytes).map_err(|_| ErrorDetection::ValidationError {
+                message: "Wallet address bytes are not valid UTF-8".into(),
+                tx_id: None,
+            })?;
+
+            // Stored wallet bytes must already be canonical lowercase:
+            // lowercase 'r' + 128 lowercase hex chars.
+            if s.len() != REMZAR_WALLET_LEN {
+                return Err(ErrorDetection::ValidationError {
+                    message: "Wallet address is invalid or incomplete".into(),
+                    tx_id: None,
+                });
+            }
+
+            let b = s.as_bytes();
+
+            if b.first() != Some(&REMZAR_WALLET_PREFIX) {
+                return Err(ErrorDetection::ValidationError {
+                    message: "Wallet address is invalid or incomplete".into(),
+                    tx_id: None,
+                });
+            }
+
+            if !b.get(1..).is_some_and(|body| {
+                body.len() == REMZAR_WALLET_BODY_LEN
+                    && body
+                        .iter()
+                        .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+            }) {
+                return Err(ErrorDetection::ValidationError {
+                    message: "Wallet address is invalid or incomplete".into(),
+                    tx_id: None,
+                });
+            }
+
+            Ok(s)
+        }
+
+        #[inline]
+        pub fn to_micro_units_str(s: &str) -> u64 {
+            const SCALE: u64 = 100_000_000;
+            const MAX_INPUT_LEN: usize = 64;
+
+            let s = s.trim();
+
+            if s.is_empty() || s.len() > MAX_INPUT_LEN {
+                return 0;
+            }
+
+            if s.starts_with('-') || s.starts_with('+') {
+                return 0;
+            }
+
+            if s.as_bytes().iter().any(|b| b.is_ascii_whitespace()) {
+                return 0;
+            }
+
+            if s.contains('e') || s.contains('E') {
+                return 0;
+            }
+
+            let (whole_part, frac_part) = match s.split_once('.') {
+                Some((w, f)) => {
+                    if f.contains('.') {
+                        return 0;
+                    }
+                    (w, f)
+                }
+                None => (s, ""),
+            };
+
+            if whole_part.is_empty() && frac_part.is_empty() {
+                return 0;
+            }
+
+            let whole_str = if whole_part.is_empty() {
+                "0"
+            } else {
+                whole_part
+            };
+
+            if !whole_str.as_bytes().iter().all(|b| b.is_ascii_digit()) {
+                return 0;
+            }
+
+            if !frac_part.as_bytes().iter().all(|b| b.is_ascii_digit()) {
+                return 0;
+            }
+
+            if frac_part.len() > 8 {
+                return 0;
+            }
+
+            let whole = match whole_str.parse::<u64>() {
+                Ok(v) => v,
+                Err(_) => return 0,
+            };
+
+            let mut frac: u64 = 0;
+
+            for &b in frac_part.as_bytes() {
+                let digit = match b.checked_sub(b'0') {
+                    Some(d) => u64::from(d),
+                    None => return 0,
+                };
+
+                frac = match frac.checked_mul(10).and_then(|v| v.checked_add(digit)) {
+                    Some(v) => v,
+                    None => return 0,
+                };
+            }
+
+            for _ in frac_part.len()..8 {
+                frac = match frac.checked_mul(10) {
+                    Some(v) => v,
+                    None => return 0,
+                };
+            }
+
+            let whole_scaled = match whole.checked_mul(SCALE) {
+                Some(v) => v,
+                None => return 0,
+            };
+
+            whole_scaled.checked_add(frac).unwrap_or_default()
+        }
+
+        #[inline]
+        pub fn from_micro_units(amount: u64) -> f64 {
+            let whole = amount / UNIT_DIVISOR;
+            let frac = amount % UNIT_DIVISOR;
+            let s = format!("{whole}.{frac:08}");
+            s.parse::<f64>().unwrap_or(0.0)
+        }
+
+        // Needed by the NFT shim because TxKind serializes NFT variants.
         pub mod serde_u8_array_64 {
             use core::fmt;
             use serde::de::{Error as DeError, SeqAccess, Visitor};
@@ -169,6 +365,10 @@ mod utility {
         }
     }
 }
+
+
+#[path = "../../src/utility/time_policy.rs"]
+mod real_time_policy;
 
 mod storage {
     pub mod rocksdb_005_manager {
@@ -315,83 +515,9 @@ mod blockchain {
         }
     }
 
+    pub mod transaction_007_authorization { pub use crate::real_transaction_authorization::*; }
     pub mod transaction_001_tx {
-        use postcard::to_allocvec;
-        use serde::{Deserialize, Serialize};
-
-        use crate::utility::alpha_002_error_detection_system::ErrorDetection;
-        use crate::utility::helper::{
-            canon_wallet_id_checked, REMZAR_WALLET_LEN,
-        };
-
-        #[repr(C)]
-        #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-        pub struct Transaction {
-            #[serde(with = "serde_big_array::BigArray")]
-            pub sender: [u8; REMZAR_WALLET_LEN],
-
-            #[serde(with = "serde_big_array::BigArray")]
-            pub receiver: [u8; REMZAR_WALLET_LEN],
-
-            pub amount: u64,
-            pub timestamp: u64,
-        }
-
-        impl Transaction {
-            pub fn new(
-                sender: String,
-                receiver: String,
-                amount: u64,
-            ) -> Result<Self, ErrorDetection> {
-                let sender = canon_wallet_id_checked(&sender)?;
-                let receiver = canon_wallet_id_checked(&receiver)?;
-
-                if sender == receiver {
-                    return Err(ErrorDetection::ValidationError {
-                        message: "sender and receiver cannot be same".into(),
-                        tx_id: None,
-                    });
-                }
-
-                if amount == 0 {
-                    return Err(ErrorDetection::ValidationError {
-                        message: "amount cannot be zero".into(),
-                        tx_id: None,
-                    });
-                }
-
-                let mut sender_arr = [0u8; REMZAR_WALLET_LEN];
-                sender_arr.copy_from_slice(sender.as_bytes());
-
-                let mut receiver_arr = [0u8; REMZAR_WALLET_LEN];
-                receiver_arr.copy_from_slice(receiver.as_bytes());
-
-                Ok(Self {
-                    sender: sender_arr,
-                    receiver: receiver_arr,
-                    amount,
-                    timestamp: 1,
-                })
-            }
-
-            pub fn serialize(&self) -> Result<Vec<u8>, ErrorDetection> {
-                to_allocvec(self).map_err(|e| ErrorDetection::SerializationError {
-                    details: e.to_string(),
-                })
-            }
-
-            pub fn id(&self) -> Result<String, ErrorDetection> {
-                let bytes = self.serialize()?;
-
-                let mut hasher = blake3::Hasher::new();
-                hasher.update(&bytes);
-
-                let mut out = [0u8; 64];
-                hasher.finalize_xof().fill(&mut out);
-
-                Ok(hex::encode(out))
-            }
-        }
+        include!("../../src/blockchain/transaction_001_tx.rs");
     }
 
     pub mod transaction_002_tx_register {
@@ -507,6 +633,11 @@ mod blockchain {
         }
 
         impl TransactionBatch {
+            pub fn serialized_len(&self) -> Result<usize, ErrorDetection> {
+                postcard::to_allocvec(self).map(|bytes| bytes.len()).map_err(|e|
+                    ErrorDetection::SerializationError { details: e.to_string() })
+            }
+
             pub fn new(
                 index: u64,
                 timestamp: u64,
@@ -532,6 +663,13 @@ mod blockchain {
         #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
         pub(crate) struct InnerTree {
             pub balances: HashMap<String, u64>,
+            pub sequences: HashMap<String, u64>,
+            pub tip_height: u64,
+            #[serde(with = "serde_big_array::BigArray")]
+            pub tip_hash: [u8; 64],
+            #[serde(with = "serde_big_array::BigArray")]
+            pub prev_tip_hash: [u8; 64],
+            pub has_tip: bool,
             pub blocks: Vec<Block>,
 
             #[serde(default)]
@@ -545,9 +683,24 @@ mod blockchain {
         }
 
         impl InnerTree {
+            pub fn expected_next_height(&self) -> u64 {
+                if self.has_tip { self.tip_height.saturating_add(1) } else { 0 }
+            }
+            // Keep the bounded cache and authoritative compact tip together.
+            pub fn remember_block(&mut self, block: Block) {
+                self.prev_tip_hash = if self.has_tip { self.tip_hash } else { block.metadata.previous_hash };
+                self.tip_height = block.metadata.index;
+                self.tip_hash = block.block_hash;
+                self.has_tip = true;
+                self.blocks.push(block);
+                if self.blocks.len() > 512 { self.blocks.remove(0); }
+            }
+
             pub fn empty() -> Self {
                 Self {
                     balances: HashMap::new(),
+                    sequences: HashMap::new(),
+                    tip_height: 0, tip_hash: [0; 64], prev_tip_hash: [0; 64], has_tip: false,
                     blocks: Vec::new(),
                     total_issued_micro: 0,
                     rewards_issued_micro: 0,
@@ -602,7 +755,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = guard.validate_batch_structure(&batch);
     }
 
-    let sender = wallet_from_input(0xA1, data);
+    let sender = signing_wallet();
     let receiver = wallet_from_input(0xB2, data);
     let reward_receiver = wallet_from_input(0xC3, data);
     let register_wallet = wallet_from_input(0xD4, data);
@@ -682,7 +835,7 @@ fn fuzz_validate_batch_structure(
 ) {
     let guard = AccountGuard::new();
 
-    let transfer = Transaction::new(sender.to_owned(), receiver.to_owned(), transfer_amount)
+    let transfer = Transaction::new(sender.to_owned(), receiver.to_owned(), transfer_amount, 0, signing_key())
         .expect("valid transfer must construct");
 
     let reward = RewardTx::new(reward_receiver.to_owned(), reward_amount, 1)
@@ -786,7 +939,7 @@ fn fuzz_validate_batch_structure(
         );
     }
 
-    let mut zero_amount = Transaction::new(sender.to_owned(), receiver.to_owned(), transfer_amount)
+    let mut zero_amount = Transaction::new(sender.to_owned(), receiver.to_owned(), transfer_amount, 0, signing_key())
         .expect("valid transfer must construct");
 
     zero_amount.amount = 0;
@@ -803,7 +956,7 @@ fn fuzz_validate_batch_structure(
         "zero-amount transfer was accepted"
     );
 
-    let mut too_large = Transaction::new(sender.to_owned(), receiver.to_owned(), transfer_amount)
+    let mut too_large = Transaction::new(sender.to_owned(), receiver.to_owned(), transfer_amount, 0, signing_key())
         .expect("valid transfer must construct");
 
     too_large.amount = GlobalConfiguration::MAX_TX_AMOUNT.saturating_add(1);
@@ -855,12 +1008,12 @@ fn fuzz_apply_valid_batch(
     let block_hash = genesis.block_hash;
 
     let mut state = InnerTree::empty();
-    state.blocks.push(genesis);
+    state.remember_block(genesis);
     state.balances.insert(sender.to_string(), transfer_amount * 2);
     state.total_issued_micro = transfer_amount * 2;
     state.rewards_issued_micro = transfer_amount * 2;
 
-    let transfer = Transaction::new(sender.to_owned(), receiver.to_owned(), transfer_amount)
+    let transfer = Transaction::new(sender.to_owned(), receiver.to_owned(), transfer_amount, 0, signing_key())
         .expect("valid transfer must construct");
 
     let reward = RewardTx::new(reward_receiver.to_owned(), reward_amount, 1)
@@ -938,22 +1091,29 @@ fn fuzz_apply_txkind_direct(
     };
 
     let mut state = InnerTree::empty();
-    state.blocks.push(genesis);
+    state.remember_block(genesis);
     state.balances.insert(sender.to_string(), transfer_amount * 2);
     state.total_issued_micro = transfer_amount * 2;
     state.rewards_issued_micro = transfer_amount * 2;
 
-    let transfer = Transaction::new(sender.to_owned(), receiver.to_owned(), transfer_amount)
+    let transfer = Transaction::new(sender.to_owned(), receiver.to_owned(), transfer_amount, 0, signing_key())
         .expect("valid transfer must construct");
 
     let mut touched = BTreeSet::new();
 
+    let replay = transfer.clone();
     guard
         .apply_txkind_to_state(&mut state, &TxKind::Transfer(transfer), &ctx, &mut touched)
         .expect("direct transfer apply should work");
 
     assert!(touched.contains(sender));
     assert!(touched.contains(receiver));
+    assert_eq!(state.sequences.get(sender), Some(&1));
+    let before_replay = state.clone();
+    let mut replay_touched = BTreeSet::new();
+    assert!(guard.apply_txkind_to_state(&mut state, &TxKind::Transfer(replay), &ctx, &mut replay_touched).is_err());
+    assert_eq!(state, before_replay, "replay rejection must leave state unchanged");
+    assert!(replay_touched.is_empty());
 
     let reward = RewardTx::new(reward_receiver.to_owned(), reward_amount, 1)
         .expect("valid reward must construct");
@@ -965,9 +1125,9 @@ fn fuzz_apply_txkind_direct(
     assert!(touched.contains(reward_receiver));
 
     let mut unfunded = InnerTree::empty();
-    unfunded.blocks = state.blocks.clone();
+    for block in state.blocks.iter().cloned() { unfunded.remember_block(block); }
 
-    let bad_transfer = Transaction::new(sender.to_owned(), receiver.to_owned(), transfer_amount)
+    let bad_transfer = Transaction::new(sender.to_owned(), receiver.to_owned(), transfer_amount, 0, signing_key())
         .expect("valid transfer must construct");
 
     assert!(
@@ -996,7 +1156,7 @@ fn fuzz_reward_supply_cap_rejection(reward_receiver: &str, reward_amount: u64) {
     };
 
     let mut state = InnerTree::empty();
-    state.blocks.push(genesis);
+    state.remember_block(genesis);
 
     // Put issuance close enough to MAX_SUPPLY that applying this otherwise-valid
     // reward must be rejected by the mint-cap guard.
@@ -1031,7 +1191,7 @@ fn fuzz_state_invariants(data: &[u8], sender: &str, receiver: &str, amount: u64)
     let genesis = Block::new_for_fuzz(0, [0u8; 64]);
 
     let mut good = InnerTree::empty();
-    good.blocks.push(genesis.clone());
+    good.remember_block(genesis.clone());
     good.balances.insert(sender.to_string(), amount);
     good.balances.insert(receiver.to_string(), amount);
     good.total_issued_micro = amount * 2;
@@ -1096,40 +1256,35 @@ fn fuzz_state_invariants(data: &[u8], sender: &str, receiver: &str, amount: u64)
     );
 }
 
-fn fuzz_fingerprint(data: &[u8], sender: &str, receiver: &str, amount: u64) {
+fn fuzz_fingerprint(_data: &[u8], sender: &str, receiver: &str, amount: u64) {
     let guard = AccountGuard::new();
-
-    let genesis = Block::new_for_fuzz(0, [0u8; 64]);
-
-    let mut state = InnerTree::empty();
-    state.blocks.push(genesis);
-    state.balances.insert(sender.to_string(), amount);
-    state.balances.insert(receiver.to_string(), amount);
-    state.total_issued_micro = amount * 2;
-    state.rewards_issued_micro = amount * 2;
-
-    let mut touched = BTreeSet::new();
-    touched.insert(sender.to_string());
-    touched.insert(receiver.to_string());
-
-    let height = read_u64(data, 24) % 1_000;
-
-    let fp1 = guard
-        .compute_state_fingerprint(&state, height, &touched)
-        .expect("fingerprint should compute");
-
-    let fp2 = guard
-        .compute_state_fingerprint(&state, height, &touched)
-        .expect("fingerprint should compute deterministically");
-
-    assert_eq!(fp1.hex, fp2.hex);
-    assert_eq!(fp1.height, height);
-    assert_eq!(fp1.total_supply_micro, amount * 2);
-    assert_eq!(fp1.total_issued_micro, amount * 2);
-    assert_eq!(fp1.rewards_issued_micro, amount * 2);
-    assert_eq!(fp1.touched_accounts.len(), 2);
-
-    assert!(!fp1.hex.is_empty());
+    let genesis = Block::new_for_fuzz(0, [0; 64]);
+    let mut first = InnerTree::empty();
+    first.remember_block(genesis.clone());
+    first.balances.insert(sender.to_owned(), amount * 2);
+    first.balances.insert(receiver.to_owned(), amount);
+    first.total_issued_micro = amount * 3;
+    first.rewards_issued_micro = amount * 3;
+    let mut second = first.clone();
+    second.balances.clear();
+    second.balances.insert(receiver.to_owned(), amount);
+    second.balances.insert(sender.to_owned(), amount * 2);
+    let tx = Transaction::new(sender.to_owned(), receiver.to_owned(), amount, 0, signing_key())
+        .expect("signed fingerprint transfer");
+    let batch = TransactionBatch::new(0, current_unix_secs(), vec![TxKind::Transfer(tx)])
+        .expect("fingerprint batch");
+    let ctx = ApplyContext { mode: ApplyMode::Live, block_height: 0,
+        block_hash: genesis.block_hash, previous_hash: [0; 64], allow_duplicate_reward_in_batch: false };
+    // The old standalone fingerprint method is private now. Exercise the public
+    // guard operation that returns it, with identical state in different map order.
+    let a = guard.apply_batch_to_state(&mut first, &batch, &ctx).expect("first fingerprint");
+    let b = guard.apply_batch_to_state(&mut second, &batch, &ctx).expect("second fingerprint");
+    assert_eq!(a.fingerprint_hex, b.fingerprint_hex);
+    assert_eq!(a.touched_accounts, b.touched_accounts);
+    assert_eq!(a.touched_accounts.len(), 2);
+    assert_eq!(a.total_supply_micro, amount * 3);
+    assert_eq!(first, second);
+    assert!(!a.fingerprint_hex.is_empty());
 }
 
 fn fuzz_idempotency_and_dry_run(data: &[u8], sender: &str, receiver: &str, amount: u64) {
@@ -1138,7 +1293,7 @@ fn fuzz_idempotency_and_dry_run(data: &[u8], sender: &str, receiver: &str, amoun
     let genesis = Block::new_for_fuzz(0, [0u8; 64]);
 
     let mut state = InnerTree::empty();
-    state.blocks.push(genesis.clone());
+    state.remember_block(genesis.clone());
     state.balances.insert(sender.to_string(), amount * 2);
     state.total_issued_micro = amount * 2;
     state.rewards_issued_micro = amount * 2;
@@ -1171,22 +1326,28 @@ fn fuzz_idempotency_and_dry_run(data: &[u8], sender: &str, receiver: &str, amoun
         "missing block was incorrectly treated as idempotent"
     );
 
-    let transfer = Transaction::new(sender.to_owned(), receiver.to_owned(), amount)
+    let transfer = Transaction::new(sender.to_owned(), receiver.to_owned(), amount, 0, signing_key())
         .expect("dry-run transfer must construct");
 
     let batch = TransactionBatch::new(
-        0,
+        1,
         current_unix_secs(),
         vec![TxKind::Transfer(transfer)],
     )
     .expect("dry-run batch must construct");
 
-    let mut tentative = state.clone();
-
-    let outcome = guard
-        .dry_run_block_and_batch(&mut tentative, &genesis, &batch)
+    let original = state.clone();
+    let (tentative, outcome) = guard
+        .dry_run_block_and_batch(state.clone(), &missing, &batch)
         .expect("dry-run funded batch should work");
 
+    assert_eq!(state, original, "dry run must preserve caller state");
+    assert_eq!(tentative.tip_height, 1);
+    assert_eq!(tentative.tip_hash, missing.block_hash);
+    assert_eq!(tentative.prev_tip_hash, genesis.block_hash);
+    assert_eq!(tentative.sequences.get(sender), Some(&1));
+    assert_eq!(tentative.balances.get(sender), Some(&amount));
+    assert_eq!(tentative.balances.get(receiver), Some(&amount));
     assert!(outcome.touched_accounts.contains(sender));
     assert!(outcome.touched_accounts.contains(receiver));
 }
@@ -1289,4 +1450,17 @@ fn read_u64(data: &[u8], offset: usize) -> u64 {
     }
 
     u64::from_le_bytes(out)
+}
+#[path = "../../src/blockchain/transaction_007_authorization.rs"]
+mod real_transaction_authorization;
+// Reproducible test identity only. Production authorization and transaction
+// verification remain real; no authorization-success stub is used.
+fn signing_key() -> &'static fips204::ml_dsa_65::PrivateKey {
+    use fips204::traits::KeyGen;
+    static KEY: std::sync::OnceLock<fips204::ml_dsa_65::PrivateKey> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| fips204::ml_dsa_65::KG::keygen_from_seed(&[0x51; 32]).1)
+}
+fn signing_wallet() -> String {
+    use fips204::traits::{Signer, SerDes};
+    utility::helper::derive_wallet_id_from_pubkey_bytes(&signing_key().get_public_key().into_bytes())
 }

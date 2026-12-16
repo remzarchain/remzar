@@ -61,6 +61,90 @@ impl Drop for TestDb {
     }
 }
 
+thread_local! {
+    static FIXTURE_SEEDS: std::cell::RefCell<std::collections::HashMap<String, [u8; 32]>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn fixture_wallet(label: &str) -> String {
+    use fips204::traits::{KeyGen, SerDes};
+    let seed = *blake3::hash(label.as_bytes()).as_bytes();
+    let (public, _) = fips204::ml_dsa_65::KG::keygen_from_seed(&seed);
+    let address = remzar::utility::helper::derive_wallet_id_from_pubkey_bytes(&public.into_bytes());
+    FIXTURE_SEEDS.with(|seeds| {
+        seeds.borrow_mut().insert(address.clone(), seed);
+    });
+    address
+}
+
+fn fixture_key(sender: &str) -> fips204::ml_dsa_65::PrivateKey {
+    use fips204::traits::KeyGen;
+    let address = sender.trim().to_ascii_lowercase();
+    // Malformed sender cases still need a key to exercise the constructor.
+    let seed = FIXTURE_SEEDS
+        .with(|seeds| seeds.borrow().get(&address).copied())
+        .unwrap_or([0; 32]);
+    fips204::ml_dsa_65::KG::keygen_from_seed(&seed).1
+}
+
+fn fixture_new(
+    sender: String,
+    receiver: String,
+    amount: u64,
+) -> Result<Transaction, remzar::utility::alpha_002_error_detection_system::ErrorDetection> {
+    let key = fixture_key(&sender);
+    Transaction::new(sender, receiver, amount, 0, &key)
+}
+
+fn fixture_transaction(
+    sender: [u8; REMZAR_WALLET_LEN],
+    receiver: [u8; REMZAR_WALLET_LEN],
+    amount: u64,
+    timestamp: u64,
+) -> Transaction {
+    use remzar::blockchain::transaction_007_authorization::{
+        TRANSFER_AUTH_VERSION, TransferAuthorization, TransferSigningPayload, sign_transfer,
+    };
+    use remzar::utility::alpha_001_global_configuration::GlobalConfiguration;
+    use remzar::utility::helper::{decode_hex_to_64, parse_wallet_address_bytes};
+    let genesis_hash =
+        decode_hex_to_64(GlobalConfiguration::GENESIS_HASH_HEX).expect("genesis hash");
+    let authorization = match (
+        parse_wallet_address_bytes(&sender),
+        parse_wallet_address_bytes(&receiver),
+    ) {
+        (Ok(from), Ok(to))
+            if from != to && (1..=GlobalConfiguration::MAX_TX_AMOUNT).contains(&amount) =>
+        {
+            let payload = TransferSigningPayload {
+                version: TRANSFER_AUTH_VERSION,
+                genesis_hash: &genesis_hash,
+                sender: from,
+                receiver: to,
+                amount_atomic: amount,
+                sequence: 0,
+                timestamp,
+            };
+            sign_transfer(&payload, &genesis_hash, &fixture_key(from)).expect("sign fixture")
+        }
+        // Deliberately malformed fields cannot produce a valid proof.
+        _ => TransferAuthorization {
+            public_key: [0; fips204::ml_dsa_65::PK_LEN],
+            signature: [0; fips204::ml_dsa_65::SIG_LEN],
+        },
+    };
+    Transaction {
+        sender,
+        receiver,
+        amount,
+        timestamp,
+        genesis_hash,
+        sequence: 0,
+        version: TRANSFER_AUTH_VERSION,
+        authorization: Box::new(authorization),
+    }
+}
+
 fn boxed_error(message: &str) -> Box<dyn Error> {
     Box::new(std::io::Error::other(message.to_owned()))
 }
@@ -91,11 +175,10 @@ fn fib_for_test(n: u32) -> u128 {
 }
 
 fn test_por_engine() -> PorPuzzleEngine {
-    PorPuzzleEngine::new(PorConsensusConfig {
-        target_block_time: Duration::from_secs(1),
-        puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
-        max_local_puzzle_ms: 1_000,
-    })
+    let cfg = PorConsensusConfig::from_globals();
+    cfg.validate()
+        .expect("verification fixture must use valid network settings");
+    PorPuzzleEngine::new(cfg)
 }
 
 fn puzzle_output_for_engine(
@@ -182,7 +265,7 @@ fn full_block_candidate(
 }
 
 fn wallet(seed: u64) -> String {
-    format!("r{seed:0128x}")
+    fixture_wallet(&format!("{seed:0128x}"))
 }
 
 fn wallet_arr(seed: u64) -> Result<[u8; REMZAR_WALLET_LEN], Box<dyn Error>> {
@@ -265,12 +348,12 @@ fn direct_genesis(prev_hash: Hash, merkle_root: Hash) -> GenesisBlock {
 }
 
 fn manual_tx(sender: u64, receiver: u64, amount: u64) -> Result<Transaction, Box<dyn Error>> {
-    Ok(Transaction {
-        sender: wallet_arr(sender)?,
-        receiver: wallet_arr(receiver)?,
+    Ok(fixture_transaction(
+        wallet_arr(sender)?,
+        wallet_arr(receiver)?,
         amount,
-        timestamp: now_ts()?,
-    })
+        now_ts()?,
+    ))
 }
 
 fn tx_batch(index: u64, transactions: Vec<TxKind>) -> Result<TransactionBatch, ErrorDetection> {
@@ -370,7 +453,7 @@ fn test_004_validate_genesis_block_rejects_ff_merkle_root() -> TestResult {
 
 #[test]
 fn test_005_validate_transaction_accepts_valid_transfer() -> TestResult {
-    let tx = Transaction::new(wallet(5), wallet(6), 1)?;
+    let tx = fixture_new(wallet(5), wallet(6), 1)?;
 
     BlockchainValidation::validate_transaction(&tx)?;
 
@@ -616,7 +699,7 @@ fn test_026_validate_transaction_batch_accepts_empty_batch_and_finalizes_metadat
 fn test_027_validate_transaction_batch_accepts_single_transfer() -> TestResult {
     let detection = DetectionSystem::new();
     let sk = signing_key()?;
-    let tx = Transaction::new(wallet(27), wallet(28), 10)?;
+    let tx = fixture_new(wallet(27), wallet(28), 10)?;
     let mut batch = tx_batch(27, vec![TxKind::Transfer(tx)])?;
 
     let metadata = BlockchainValidation::validate_transaction_batch(
@@ -653,7 +736,7 @@ fn test_028_validate_transaction_batch_rejects_invalid_transfer() -> TestResult 
 fn test_029_validate_transaction_batch_rejects_duplicate_transfer_id_in_batch() -> TestResult {
     let detection = DetectionSystem::new();
     let sk = signing_key()?;
-    let tx = Transaction::new(wallet(31), wallet(32), 10)?;
+    let tx = fixture_new(wallet(31), wallet(32), 10)?;
     let mut batch = tx_batch(29, vec![TxKind::Transfer(tx.clone()), TxKind::Transfer(tx)])?;
 
     let result = BlockchainValidation::validate_transaction_batch(
@@ -863,7 +946,7 @@ fn test_038_validate_transaction_vector_valid_amounts() -> TestResult {
     let amounts = [1, 2, 10, GlobalConfiguration::MAX_TX_AMOUNT];
 
     for amount in amounts {
-        let tx = Transaction::new(wallet(amount), wallet(amount.saturating_add(1)), amount)?;
+        let tx = fixture_new(wallet(amount), wallet(amount.saturating_add(1)), amount)?;
         BlockchainValidation::validate_transaction(&tx)?;
     }
 
@@ -1010,6 +1093,8 @@ fn test_051_block_puzzle_proof_verify_with_engine_rejects_wrong_output() -> Test
     let validator = wallet(51);
     let previous_hash = fixed_hash(51);
     let output = puzzle_output_for_engine(&engine, 51, &validator, previous_hash)?;
+    let valid = BlockPuzzleProof::new(51, validator.clone(), previous_hash, output)?;
+    assert!(valid.verify_with_engine_checked(&engine)?);
     let proof = BlockPuzzleProof::new(51, validator, previous_hash, output.saturating_add(1))?;
 
     assert!(!proof.verify_with_engine_checked(&engine)?);
@@ -1112,11 +1197,9 @@ fn test_058_por_consensus_config_rejects_zero_target_time() -> TestResult {
 
 #[test]
 fn test_059_por_consensus_config_rejects_zero_soft_cap() -> TestResult {
-    let cfg = PorConsensusConfig {
-        target_block_time: Duration::from_secs(1),
-        puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
-        max_local_puzzle_ms: 0,
-    };
+    let mut cfg = PorConsensusConfig::from_globals();
+    cfg.validate()?;
+    cfg.max_local_puzzle_ms = 0;
 
     assert!(cfg.validate().is_err());
     Ok(())
@@ -1124,11 +1207,9 @@ fn test_059_por_consensus_config_rejects_zero_soft_cap() -> TestResult {
 
 #[test]
 fn test_060_por_consensus_config_rejects_non_mandatory_factorization_puzzle_kind() -> TestResult {
-    let cfg = PorConsensusConfig {
-        target_block_time: Duration::from_secs(1),
-        puzzle_kind: PorPuzzleKind::FactorizationDelayDev,
-        max_local_puzzle_ms: 1_000,
-    };
+    let mut cfg = PorConsensusConfig::from_globals();
+    cfg.validate()?;
+    cfg.puzzle_kind = PorPuzzleKind::FactorizationDelayDev;
 
     let result = cfg.validate();
 
@@ -1184,6 +1265,7 @@ fn test_063_por_engine_verify_checked_rejects_wrong_height() -> TestResult {
         solved_in_ms: 0,
     };
 
+    engine.verify_checked(&solution, 63, &validator, previous_hash)?;
     let result = engine.verify_checked(&solution, 64, &validator, previous_hash);
 
     assert!(result.is_err());
@@ -1203,6 +1285,7 @@ fn test_064_por_engine_verify_checked_rejects_wrong_validator() -> TestResult {
         solved_in_ms: 0,
     };
 
+    engine.verify_checked(&solution, 64, &validator, previous_hash)?;
     let result = engine.verify_checked(&solution, 64, &wallet(65), previous_hash);
 
     assert!(result.is_err());
@@ -1222,6 +1305,7 @@ fn test_065_por_engine_verify_checked_rejects_wrong_previous_hash() -> TestResul
         solved_in_ms: 0,
     };
 
+    engine.verify_checked(&solution, 65, &validator, previous_hash)?;
     let result = engine.verify_checked(&solution, 65, &validator, fixed_hash(66));
 
     assert!(result.is_err());
@@ -1379,7 +1463,7 @@ fn test_077_validate_transaction_batch_vector_transfer_batches_finalize() -> Tes
     let sk = signing_key()?;
 
     for index in 87u64..97u64 {
-        let tx = Transaction::new(wallet(index), wallet(index.saturating_add(10)), 1)?;
+        let tx = fixture_new(wallet(index), wallet(index.saturating_add(10)), 1)?;
         let mut batch = tx_batch(index, vec![TxKind::Transfer(tx)])?;
         let metadata = BlockchainValidation::validate_transaction_batch(
             &mut batch,
@@ -1866,7 +1950,7 @@ fn test_097_validate_transaction_batch_load_test_transfers_finalize() -> TestRes
     let mut txs = Vec::with_capacity(50);
 
     for seed in 970u64..1_020u64 {
-        txs.push(TxKind::Transfer(Transaction::new(
+        txs.push(TxKind::Transfer(fixture_new(
             wallet(seed),
             wallet(seed.saturating_add(10_000)),
             1,

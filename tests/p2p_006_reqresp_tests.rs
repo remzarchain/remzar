@@ -2,8 +2,10 @@
 #![deny(unsafe_code)]
 
 use fips204::ml_dsa_65;
+use fips204::traits::{KeyGen, SerDes};
 use futures::executor::block_on;
 use libp2p::request_response::Codec;
+use remzar::utility::helper::derive_wallet_id_from_pubkey_bytes;
 use remzar::{
     blockchain::{
         block_001_metadata::BlockMetadata, block_002_blocks::Block, transaction_001_tx::Transaction,
@@ -122,8 +124,18 @@ fn wallet(ch: char) -> String {
     format!("r{}", ch.to_string().repeat(128usize))
 }
 
+// One signing identity for all transfers in this test target.
+static TRANSFER_SIGNER: std::sync::LazyLock<(String, ml_dsa_65::PrivateKey)> =
+    std::sync::LazyLock::new(|| {
+        let (public, private) = ml_dsa_65::KG::keygen_from_seed(&[0x31; 32]);
+        (
+            derive_wallet_id_from_pubkey_bytes(&public.into_bytes()),
+            private,
+        )
+    });
+
 fn sender_wallet() -> String {
-    wallet('1')
+    TRANSFER_SIGNER.0.clone()
 }
 
 fn receiver_wallet() -> String {
@@ -135,7 +147,14 @@ fn hash64(byte: u8) -> Hash {
 }
 
 fn make_transaction(amount: u64) -> TestResult<Transaction> {
-    Transaction::new(sender_wallet(), receiver_wallet(), amount).map_err(fmt_err)
+    Transaction::new(
+        sender_wallet(),
+        receiver_wallet(),
+        amount,
+        0,
+        &TRANSFER_SIGNER.1,
+    )
+    .map_err(fmt_err)
 }
 
 fn make_block(index: u64) -> TestResult<Block> {

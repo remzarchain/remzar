@@ -1710,7 +1710,7 @@ fn test_69_same_peer_multiple_connections_only_counts_one_admitted_peer() {
 }
 
 #[test]
-fn test_70_admitted_peer_new_connection_reenters_pending_until_readmitted() {
+fn test_70_admitted_peer_new_connection_stays_out_of_pending() {
     let mut guard = ConnGuard::new(permissive_config());
     let peer = peer_id();
     let addr = addr_v4(10, 70, 0, 1);
@@ -1725,13 +1725,13 @@ fn test_70_admitted_peer_new_connection_reenters_pending_until_readmitted() {
         GuardDecision::Allow
     );
 
-    assert_eq!(guard.pending_len(), 1);
+    assert_eq!(guard.pending_len(), 0);
     assert_eq!(guard.admitted_len(), 1);
     assert!(guard.is_admitted(&peer));
 }
 
 #[test]
-fn test_71_readmitting_already_admitted_peer_clears_duplicate_pending_state() {
+fn test_71_readmitting_already_admitted_peer_is_idempotent() {
     let mut guard = ConnGuard::new(permissive_config());
     let peer = peer_id();
     let addr = addr_v4(10, 71, 0, 1);
@@ -1745,7 +1745,7 @@ fn test_71_readmitting_already_admitted_peer_clears_duplicate_pending_state() {
         connect(&mut guard, peer, &addr, now + Duration::from_millis(1)),
         GuardDecision::Allow
     );
-    assert_eq!(guard.pending_len(), 1);
+    assert_eq!(guard.pending_len(), 0);
 
     assert_eq!(guard.try_admit(peer), GuardDecision::Allow);
 

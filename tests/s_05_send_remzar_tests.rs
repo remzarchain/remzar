@@ -63,6 +63,19 @@ impl Drop for TempTree {
     }
 }
 
+fn signing_key(encrypted: &[u8], passphrase: &str) -> ml_dsa_65::PrivateKey {
+    let mut secret = decrypt_wallet_secret_bytes(encrypted, passphrase);
+    let bytes: [u8; ml_dsa_65::SK_LEN] = secret
+        .as_slice()
+        .try_into()
+        .expect("ML-DSA-65 secret key length");
+    secret.zeroize();
+    assert_ok(
+        ml_dsa_65::PrivateKey::try_from_bytes(bytes),
+        "sender signing key",
+    )
+}
+
 fn make_writable_recursive(path: &Path) {
     let metadata = match fs::symlink_metadata(path) {
         Ok(value) => value,
@@ -146,12 +159,19 @@ fn make_node_opts(data_dir: &Path) -> NodeOpts {
 }
 
 fn make_tx_from_wallets(
+    passphrase: &str,
     sender: &MLDSA65Wallet,
     receiver: &MLDSA65Wallet,
     amount: u64,
 ) -> Transaction {
     assert_ok(
-        Transaction::new(sender.address.clone(), receiver.address.clone(), amount),
+        Transaction::new(
+            sender.address.clone(),
+            receiver.address.clone(),
+            amount,
+            0,
+            &signing_key(&sender.encrypted_secret, passphrase),
+        ),
         "Transaction::new from wallets",
     )
 }
@@ -310,7 +330,13 @@ fn make_transaction(amount: u64) -> Transaction {
     let (sender, receiver) = make_two_wallets();
 
     assert_ok(
-        Transaction::new(sender.address, receiver.address, amount),
+        Transaction::new(
+            sender.address,
+            receiver.address,
+            amount,
+            0,
+            &signing_key(&sender.encrypted_secret, "sender passphrase"),
+        ),
         "Transaction::new",
     )
 }
@@ -524,7 +550,13 @@ fn test_21_transaction_new_rejects_zero_amount() {
     let (sender, receiver) = make_two_wallets();
 
     let err = assert_err(
-        Transaction::new(sender.address, receiver.address, 0),
+        Transaction::new(
+            sender.address,
+            receiver.address,
+            0,
+            0,
+            &signing_key(&sender.encrypted_secret, "sender passphrase"),
+        ),
         "Transaction::new zero amount",
     );
 
@@ -536,7 +568,13 @@ fn test_22_transaction_new_rejects_same_sender_receiver() {
     let sender = make_wallet("test_22_passphrase");
 
     let err = assert_err(
-        Transaction::new(sender.address.clone(), sender.address, 1),
+        Transaction::new(
+            sender.address.clone(),
+            sender.address,
+            1,
+            0,
+            &signing_key(&sender.encrypted_secret, "test_22_passphrase"),
+        ),
         "Transaction::new same sender receiver",
     );
 
@@ -548,7 +586,13 @@ fn test_23_transaction_new_rejects_invalid_sender_address() {
     let (_sender, receiver) = make_two_wallets();
 
     let err = assert_err(
-        Transaction::new("not-a-wallet".to_owned(), receiver.address, 1),
+        Transaction::new(
+            "not-a-wallet".to_owned(),
+            receiver.address,
+            1,
+            0,
+            &signing_key(&_sender.encrypted_secret, "sender passphrase"),
+        ),
         "Transaction::new invalid sender",
     );
 
@@ -560,7 +604,13 @@ fn test_24_transaction_new_rejects_invalid_receiver_address() {
     let (sender, _receiver) = make_two_wallets();
 
     let err = assert_err(
-        Transaction::new(sender.address, "not-a-wallet".to_owned(), 1),
+        Transaction::new(
+            sender.address,
+            "not-a-wallet".to_owned(),
+            1,
+            0,
+            &signing_key(&sender.encrypted_secret, "sender passphrase"),
+        ),
         "Transaction::new invalid receiver",
     );
 
@@ -747,7 +797,13 @@ fn test_38_account_tree_decrement_missing_account_fails() {
 fn test_39_network_channel_try_send_accepts_sendtx_command() {
     let (sender_wallet, receiver_wallet) = make_two_wallets();
     let tx = assert_ok(
-        Transaction::new(sender_wallet.address, receiver_wallet.address, 10),
+        Transaction::new(
+            sender_wallet.address,
+            receiver_wallet.address,
+            10,
+            0,
+            &signing_key(&sender_wallet.encrypted_secret, "sender passphrase"),
+        ),
         "Transaction::new",
     );
 
@@ -790,7 +846,13 @@ fn test_40_final_wallet_file_transaction_txkind_hash_and_balance_flow() {
     assert_eq!(amount, 125_000_000);
 
     let tx = assert_ok(
-        Transaction::new(sender.address.clone(), receiver.address.clone(), amount),
+        Transaction::new(
+            sender.address.clone(),
+            receiver.address.clone(),
+            amount,
+            0,
+            &signing_key(&sender.encrypted_secret, passphrase),
+        ),
         "Transaction::new final",
     );
     assert_tx_valid(&tx);
@@ -1062,7 +1124,13 @@ fn test_71_transaction_rejects_body_flipped_sender_if_receiver_same_after_flip_n
     let flipped_sender = wallet_address_with_non_hex_body(&sender.address);
 
     let err = assert_err(
-        Transaction::new(flipped_sender, receiver.address, 1),
+        Transaction::new(
+            flipped_sender,
+            receiver.address,
+            1,
+            0,
+            &signing_key(&sender.encrypted_secret, "sender passphrase"),
+        ),
         "Transaction::new non-hex sender",
     );
 
@@ -1075,7 +1143,13 @@ fn test_72_transaction_rejects_wrong_prefix_receiver() {
     let bad_receiver = wallet_address_with_wrong_prefix(&receiver.address);
 
     let err = assert_err(
-        Transaction::new(sender.address, bad_receiver, 1),
+        Transaction::new(
+            sender.address,
+            bad_receiver,
+            1,
+            0,
+            &signing_key(&sender.encrypted_secret, "sender passphrase"),
+        ),
         "Transaction::new wrong-prefix receiver",
     );
 
@@ -1091,6 +1165,8 @@ fn test_73_transaction_accepts_uppercase_addresses_by_canonicalizing() {
             sender.address.to_ascii_uppercase(),
             receiver.address.to_ascii_uppercase(),
             123,
+            0,
+            &signing_key(&sender.encrypted_secret, "sender passphrase"),
         ),
         "Transaction::new uppercase addresses",
     );
@@ -1107,6 +1183,8 @@ fn test_74_transaction_accepts_outer_whitespace_addresses_by_canonicalizing() {
             format!(" {} ", sender.address),
             format!(" {} ", receiver.address),
             456,
+            0,
+            &signing_key(&sender.encrypted_secret, "sender passphrase"),
         ),
         "Transaction::new whitespace addresses",
     );
@@ -1119,7 +1197,13 @@ fn test_75_transaction_new_from_remzar_one_remzar() {
     let (sender, receiver) = make_two_wallets();
 
     let tx = assert_ok(
-        Transaction::new_from_remzar(sender.address, receiver.address, 1.0),
+        Transaction::new_from_remzar(
+            sender.address,
+            receiver.address,
+            1.0,
+            0,
+            &signing_key(&sender.encrypted_secret, "sender passphrase"),
+        ),
         "Transaction::new_from_remzar 1.0",
     );
 
@@ -1131,7 +1215,13 @@ fn test_76_transaction_new_from_remzar_rejects_zero() {
     let (sender, receiver) = make_two_wallets();
 
     let err = assert_err(
-        Transaction::new_from_remzar(sender.address, receiver.address, 0.0),
+        Transaction::new_from_remzar(
+            sender.address,
+            receiver.address,
+            0.0,
+            0,
+            &signing_key(&sender.encrypted_secret, "sender passphrase"),
+        ),
         "Transaction::new_from_remzar zero",
     );
 
@@ -1143,7 +1233,13 @@ fn test_77_transaction_new_from_remzar_rejects_negative() {
     let (sender, receiver) = make_two_wallets();
 
     let err = assert_err(
-        Transaction::new_from_remzar(sender.address, receiver.address, -1.0),
+        Transaction::new_from_remzar(
+            sender.address,
+            receiver.address,
+            -1.0,
+            0,
+            &signing_key(&sender.encrypted_secret, "sender passphrase"),
+        ),
         "Transaction::new_from_remzar negative",
     );
 
@@ -1155,7 +1251,13 @@ fn test_78_transaction_new_from_remzar_rejects_nan() {
     let (sender, receiver) = make_two_wallets();
 
     let err = assert_err(
-        Transaction::new_from_remzar(sender.address, receiver.address, f64::NAN),
+        Transaction::new_from_remzar(
+            sender.address,
+            receiver.address,
+            f64::NAN,
+            0,
+            &signing_key(&sender.encrypted_secret, "sender passphrase"),
+        ),
         "Transaction::new_from_remzar NaN",
     );
 
@@ -1167,7 +1269,13 @@ fn test_79_transaction_new_from_remzar_rejects_infinity() {
     let (sender, receiver) = make_two_wallets();
 
     let err = assert_err(
-        Transaction::new_from_remzar(sender.address, receiver.address, f64::INFINITY),
+        Transaction::new_from_remzar(
+            sender.address,
+            receiver.address,
+            f64::INFINITY,
+            0,
+            &signing_key(&sender.encrypted_secret, "sender passphrase"),
+        ),
         "Transaction::new_from_remzar infinity",
     );
 
@@ -1179,7 +1287,13 @@ fn test_80_transaction_new_from_aos_alias_matches_remzar_path() {
     let (sender, receiver) = make_two_wallets();
 
     let tx = assert_ok(
-        Transaction::new_from_aos(sender.address, receiver.address, 2.0),
+        Transaction::new_from_aos(
+            sender.address,
+            receiver.address,
+            2.0,
+            0,
+            &signing_key(&sender.encrypted_secret, "sender passphrase"),
+        ),
         "Transaction::new_from_aos",
     );
 
@@ -1503,7 +1617,7 @@ fn test_100_final_send_dependencies_wallet_transaction_hash_balance_and_network_
     let amount = to_micro_units_str("3.21000000");
     assert_eq!(amount, 321_000_000);
 
-    let tx = make_tx_from_wallets(&sender, &receiver, amount);
+    let tx = make_tx_from_wallets(passphrase, &sender, &receiver, amount);
     assert_tx_valid(&tx);
 
     let kind = TxKind::Transfer(tx.clone());

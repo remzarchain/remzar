@@ -3,14 +3,18 @@
 use libfuzzer_sys::fuzz_target;
 
 mod utility {
-    pub mod alpha_001_global_configuration {
-        pub struct GlobalConfiguration;
-
-        impl GlobalConfiguration {
-            pub const BLOCK_CREATION_INTERVAL_SECS: u64 = 30;
-            pub const SLOT_GATE_DRIFT_SECS: u64 = 2;
-            pub const MAX_FUTURE_SKEW_SECS: u64 = 2 * 60 * 60;
+    pub mod hash_system_remzarhash {
+        pub struct RemzarHash;
+        impl RemzarHash {
+            pub fn compute_bytes_hash(bytes: &[u8]) -> [u8; 64] {
+                let mut out = [0; 64];
+                blake3::Hasher::new().update(bytes).finalize_xof().fill(&mut out);
+                out
+            }
         }
+    }
+    pub mod alpha_001_global_configuration {
+        include!("../../src/utility/alpha_001_global_configuration.rs");
     }
 
     pub mod alpha_002_error_detection_system {
@@ -18,6 +22,8 @@ mod utility {
 
         #[derive(Debug)]
         pub enum ErrorDetection {
+            CryptographicError { message: String },
+            SignatureVerificationFailed { message: String },
             ValidationError {
                 message: String,
                 tx_id: Option<String>,
@@ -35,8 +41,9 @@ mod utility {
         impl fmt::Display for ErrorDetection {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 match self {
+                    Self::CryptographicError { message } | Self::SignatureVerificationFailed { message } => write!(f, "{message}"),
                     ErrorDetection::ValidationError { message, tx_id } => {
-                        write!(f, "Validation error: {message}, tx_id={tx_id:?}")
+                        write!(f, "Validation error: {message}, Transaction ID: {tx_id:?}")
                     }
                     ErrorDetection::TimestampError {
                         message,
@@ -63,6 +70,44 @@ mod utility {
     }
 
     pub mod helper {
+        pub fn decode_hex_to_64(hex_str: &str) -> Result<[u8; 64], ErrorDetection> {
+            let bytes = hex::decode(hex_str).map_err(|e| ErrorDetection::ValidationError {
+                message: format!("Invalid hex in configuration: {:?}", e),
+                tx_id: None,
+            })?;
+        
+            if bytes.len() != 64 {
+                return Err(ErrorDetection::ValidationError {
+                    message: format!(
+                        "Expected a 64-byte value in configuration (128 hex chars), got {} bytes",
+                        bytes.len()
+                    ),
+                    tx_id: None,
+                });
+            }
+        
+            let array: [u8; 64] =
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| ErrorDetection::ValidationError {
+                        message: "Expected a 64-byte value in configuration".to_string(),
+                        tx_id: None,
+                    })?;
+        
+            Ok(array)
+        }
+        pub fn derive_wallet_id_from_pubkey_bytes(pk_bytes: &[u8]) -> String {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(pk_bytes);
+        
+            let mut out = [0u8; 64];
+            hasher.finalize_xof().fill(&mut out);
+        
+            // hex::encode outputs lowercase
+            format!("r{}", hex::encode(out))
+        }
+
         use super::alpha_002_error_detection_system::ErrorDetection;
 
         pub const UNIT_DIVISOR: u64 = 100_000_000;
@@ -81,6 +126,8 @@ mod utility {
                 });
             }
 
+            // Boundary inputs may be uppercase/canonicalizable.
+            // Stored output must be lowercase canonical.
             let lower = s.to_ascii_lowercase();
             let b = lower.as_bytes();
 
@@ -107,9 +154,7 @@ mod utility {
         }
 
         #[inline]
-        pub fn parse_wallet_address_bytes(
-            bytes: &[u8; REMZAR_WALLET_LEN],
-        ) -> Result<String, ErrorDetection> {
+        pub fn parse_wallet_address_bytes(bytes: &[u8]) -> Result<&str, ErrorDetection> {
             if bytes.iter().any(|&b| b == 0) {
                 return Err(ErrorDetection::ValidationError {
                     message: "Wallet address contains NUL byte".into(),
@@ -122,6 +167,8 @@ mod utility {
                 tx_id: None,
             })?;
 
+            // Stored wallet bytes must already be canonical lowercase:
+            // lowercase 'r' + 128 lowercase hex chars.
             if s.len() != REMZAR_WALLET_LEN {
                 return Err(ErrorDetection::ValidationError {
                     message: "Wallet address is invalid or incomplete".into(),
@@ -150,7 +197,7 @@ mod utility {
                 });
             }
 
-            Ok(s.to_string())
+            Ok(s)
         }
 
         #[inline]
@@ -249,6 +296,63 @@ mod utility {
             let s = format!("{whole}.{frac:08}");
             s.parse::<f64>().unwrap_or(0.0)
         }
+
+        // Needed by the NFT shim because TxKind serializes NFT variants.
+        pub mod serde_u8_array_64 {
+            use core::fmt;
+            use serde::de::{Error as DeError, SeqAccess, Visitor};
+            use serde::ser::SerializeTuple;
+            use serde::{Deserializer, Serializer};
+
+            pub fn serialize<S>(arr: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: Serializer,
+            {
+                let mut tup = serializer.serialize_tuple(64)?;
+
+                for b in arr.iter() {
+                    tup.serialize_element(b)?;
+                }
+
+                tup.end()
+            }
+
+            pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                struct Arr64Visitor;
+
+                impl<'de> Visitor<'de> for Arr64Visitor {
+                    type Value = [u8; 64];
+
+                    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                        write!(f, "a 64-byte array")
+                    }
+
+                    fn visit_seq<A>(self, mut seq: A) -> Result<[u8; 64], A::Error>
+                    where
+                        A: SeqAccess<'de>,
+                    {
+                        let mut out = [0u8; 64];
+
+                        for (i, slot) in out.iter_mut().enumerate() {
+                            *slot = seq
+                                .next_element::<u8>()?
+                                .ok_or_else(|| DeError::invalid_length(i, &self))?;
+                        }
+
+                        if let Some(_extra) = seq.next_element::<u8>()? {
+                            return Err(DeError::invalid_length(65, &self));
+                        }
+
+                        Ok(out)
+                    }
+                }
+
+                deserializer.deserialize_tuple(64, Arr64Visitor)
+            }
+        }
     }
 }
 
@@ -277,7 +381,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = Transaction::deserialize_for_mempool(data);
 
     // 2) Always exercise known-good paths once per input.
-    let sender = wallet_from_input(0xA5, data);
+    let sender = signing_wallet();
     let receiver = wallet_from_input(0x5A, data);
     let amount = bounded_nonzero_amount(read_u64_at(data, 0));
 
@@ -293,7 +397,7 @@ fuzz_target!(|data: &[u8]| {
 
     for _ in 0..op_count {
         let op = r.byte() % 12;
-        let sender = wallet_from_reader(&mut r, 0x10);
+        let sender = signing_wallet();
         let receiver = wallet_from_reader(&mut r, 0x20);
         let amount = bounded_nonzero_amount(r.u64());
 
@@ -319,12 +423,7 @@ fuzz_target!(|data: &[u8]| {
 // ─────────────────────────────────────────────────────────────
 
 fn fuzz_structural_roundtrip(data: &[u8], sender: &str, receiver: &str, amount: u64) {
-    let tx = Transaction {
-        sender: wallet_to_arr(sender),
-        receiver: wallet_to_arr(receiver),
-        amount,
-        timestamp: valid_structural_timestamp(read_u64_at(data, 16)),
-    };
+    let tx = signed_fixture(sender, receiver, amount, valid_structural_timestamp(read_u64_at(data, 16)));
 
     tx.validate()
         .expect("deterministic valid transaction must validate");
@@ -341,10 +440,34 @@ fn fuzz_structural_roundtrip(data: &[u8], sender: &str, receiver: &str, amount: 
     assert_eq!(decoded.sender, wallet_to_arr(sender));
     assert_eq!(decoded.receiver, wallet_to_arr(receiver));
 
+    assert_eq!(&encoded[258..266], &amount.to_be_bytes());
+    assert_eq!(&encoded[266..274], &tx.timestamp.to_be_bytes());
+    assert_eq!(&encoded[274..276], &tx.version.to_be_bytes());
+    assert_eq!(&encoded[276..340], &tx.genesis_hash);
+    assert_eq!(&encoded[340..348], &tx.sequence.to_be_bytes());
+    assert_eq!(encoded.len(), 348 + fips204::ml_dsa_65::PK_LEN + fips204::ml_dsa_65::SIG_LEN);
+
     let id = decoded.id().expect("valid transaction id must hash");
-    assert_eq!(id.len(), 64);
+    assert_eq!(id.len(), 128);
     assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
 
+    for field in 0..9 {
+        let mut changed = decoded.clone();
+        match field {
+            0 => changed.sender[1] = if changed.sender[1] == b'a' { b'b' } else { b'a' },
+            1 => changed.receiver[1] = if changed.receiver[1] == b'a' { b'b' } else { b'a' },
+            2 => changed.amount = changed.amount.wrapping_add(1),
+            3 => changed.timestamp = changed.timestamp.wrapping_add(1),
+            4 => changed.sequence = changed.sequence.wrapping_add(1),
+            5 => changed.genesis_hash[0] ^= 1,
+            6 => changed.version ^= 1,
+            7 => changed.authorization.public_key[0] ^= 1,
+            _ => changed.authorization.signature[0] ^= 1,
+        }
+        assert!(changed.validate().is_err(), "authenticated field {field}");
+        let wire = postcard::to_allocvec(&changed).expect("encode hostile fixture");
+        assert!(Transaction::deserialize(&wire).is_err());
+    }
     let _ = decoded.amount_as_remzar();
     let _ = decoded.amount_as_aos();
 
@@ -356,36 +479,21 @@ fn fuzz_deterministic_mempool_checks(sender: &str, receiver: &str, amount: u64) 
     let max_skew =
         utility::alpha_001_global_configuration::GlobalConfiguration::MAX_FUTURE_SKEW_SECS;
 
-    let exact_now = Transaction {
-        sender: wallet_to_arr(sender),
-        receiver: wallet_to_arr(receiver),
-        amount,
-        timestamp: DETERMINISTIC_NOW,
-    };
+    let exact_now = signed_fixture(sender, receiver, amount, DETERMINISTIC_NOW);
 
     exact_now
         .validate_for_mempool_at(DETERMINISTIC_NOW)
         .expect("timestamp equal to now must pass mempool validation");
 
-    let max_allowed = Transaction {
-        sender: wallet_to_arr(sender),
-        receiver: wallet_to_arr(receiver),
-        amount,
-        timestamp: DETERMINISTIC_NOW.saturating_add(max_skew),
-    };
+    let max_allowed = signed_fixture(sender, receiver, amount, DETERMINISTIC_NOW.saturating_add(max_skew));
 
     max_allowed
         .validate_for_mempool_at(DETERMINISTIC_NOW)
         .expect("timestamp at max future skew must pass mempool validation");
 
-    let too_future = Transaction {
-        sender: wallet_to_arr(sender),
-        receiver: wallet_to_arr(receiver),
-        amount,
-        timestamp: DETERMINISTIC_NOW
+    let too_future = signed_fixture(sender, receiver, amount, DETERMINISTIC_NOW
             .saturating_add(max_skew)
-            .saturating_add(1),
-    };
+            .saturating_add(1));
 
     assert!(
         too_future
@@ -416,7 +524,7 @@ fn fuzz_constructor_canonicalization(data: &[u8], sender: &str, receiver: &str, 
         amount
     };
 
-    let result = Transaction::new(sender_input, receiver_input, amount_input);
+    let result = Transaction::new(sender_input, receiver_input, amount_input, 0, signing_key());
 
     if let Ok(tx) = result {
         tx.validate()
@@ -439,15 +547,15 @@ fn fuzz_constructor_canonicalization(data: &[u8], sender: &str, receiver: &str, 
 }
 
 fn fuzz_fixed_amount_conversions(sender: &str, receiver: &str) {
-    let one_micro = Transaction::new_from_remzar(sender.to_owned(), receiver.to_owned(), 0.00000001)
+    let one_micro = Transaction::new_from_remzar(sender.to_owned(), receiver.to_owned(), 0.00000001, 0, signing_key())
         .expect("one micro REMZAR should construct");
     assert_eq!(one_micro.amount, 1);
 
-    let one_remzar = Transaction::new_from_remzar(sender.to_owned(), receiver.to_owned(), 1.0)
+    let one_remzar = Transaction::new_from_remzar(sender.to_owned(), receiver.to_owned(), 1.0, 0, signing_key())
         .expect("one REMZAR should construct");
     assert_eq!(one_remzar.amount, 100_000_000);
 
-    let exact = Transaction::new_from_remzar(sender.to_owned(), receiver.to_owned(), 1.23456789)
+    let exact = Transaction::new_from_remzar(sender.to_owned(), receiver.to_owned(), 1.23456789, 0, signing_key())
         .expect("8-decimal REMZAR value should construct exactly");
     assert_eq!(exact.amount, 123_456_789);
 
@@ -458,22 +566,17 @@ fn fuzz_fixed_amount_conversions(sender: &str, receiver: &str) {
         assert_eq!(decoded, tx);
     }
 
-    assert!(Transaction::new_from_remzar(sender.to_owned(), receiver.to_owned(), 0.0).is_err());
-    assert!(Transaction::new_from_remzar(sender.to_owned(), receiver.to_owned(), -1.0).is_err());
-    assert!(Transaction::new_from_remzar(sender.to_owned(), receiver.to_owned(), f64::NAN).is_err());
+    assert!(Transaction::new_from_remzar(sender.to_owned(), receiver.to_owned(), 0.0, 0, signing_key()).is_err());
+    assert!(Transaction::new_from_remzar(sender.to_owned(), receiver.to_owned(), -1.0, 0, signing_key()).is_err());
+    assert!(Transaction::new_from_remzar(sender.to_owned(), receiver.to_owned(), f64::NAN, 0, signing_key()).is_err());
     assert!(
-        Transaction::new_from_remzar(sender.to_owned(), receiver.to_owned(), f64::INFINITY)
+        Transaction::new_from_remzar(sender.to_owned(), receiver.to_owned(), f64::INFINITY, 0, signing_key())
             .is_err()
     );
 }
 
 fn fuzz_invalid_canonical_cases(data: &[u8], sender: &str, receiver: &str, amount: u64) {
-    let base = Transaction {
-        sender: wallet_to_arr(sender),
-        receiver: wallet_to_arr(receiver),
-        amount,
-        timestamp: valid_structural_timestamp(read_u64_at(data, 32)),
-    };
+    let base = signed_fixture(sender, receiver, amount, valid_structural_timestamp(read_u64_at(data, 32)));
 
     let valid_bytes = base
         .serialize()
@@ -534,10 +637,8 @@ fn fuzz_invalid_canonical_cases(data: &[u8], sender: &str, receiver: &str, amoun
     let max_skew =
         utility::alpha_001_global_configuration::GlobalConfiguration::MAX_FUTURE_SKEW_SECS;
 
-    let mut too_future = base.clone();
-    too_future.timestamp = DETERMINISTIC_NOW
-        .saturating_add(max_skew)
-        .saturating_add(1);
+    let too_future = signed_fixture(sender, receiver, amount,
+        DETERMINISTIC_NOW.saturating_add(max_skew).saturating_add(1));
 
     assert!(
         too_future
@@ -573,12 +674,7 @@ fn fuzz_raw_slice(r: &mut Reader<'_>) {
 }
 
 fn fuzz_generated_struct(r: &mut Reader<'_>, sender: &str, receiver: &str, amount: u64) {
-    let tx = Transaction {
-        sender: wallet_to_arr(sender),
-        receiver: wallet_to_arr(receiver),
-        amount,
-        timestamp: valid_structural_timestamp(r.u64()),
-    };
+    let tx = signed_fixture(sender, receiver, amount, valid_structural_timestamp(r.u64()));
 
     tx.validate().expect("generated valid tx should validate");
 
@@ -586,7 +682,7 @@ fn fuzz_generated_struct(r: &mut Reader<'_>, sender: &str, receiver: &str, amoun
     let decoded = Transaction::deserialize(&bytes).expect("generated valid tx should decode");
 
     assert_eq!(decoded, tx);
-    assert_eq!(decoded.id().expect("id must hash").len(), 64);
+    assert_eq!(decoded.id().expect("id must hash").len(), 128);
 }
 
 fn fuzz_constructor_matrix(r: &mut Reader<'_>, sender: &str, receiver: &str, amount: u64) {
@@ -608,7 +704,7 @@ fn fuzz_constructor_matrix(r: &mut Reader<'_>, sender: &str, receiver: &str, amo
         _ => r.u64(),
     };
 
-    let result = Transaction::new(sender_input, receiver_input, amount_input);
+    let result = Transaction::new(sender_input, receiver_input, amount_input, 0, signing_key());
 
     if let Ok(tx) = result {
         tx.validate()
@@ -648,7 +744,7 @@ fn fuzz_remzar_constructor_matrix(r: &mut Reader<'_>, sender: &str, receiver: &s
         _ => f64::from_bits(r.u64()),
     };
 
-    let result = Transaction::new_from_remzar(sender.to_owned(), receiver.to_owned(), amount_remzar);
+    let result = Transaction::new_from_remzar(sender.to_owned(), receiver.to_owned(), amount_remzar, 0, signing_key());
 
     if let Ok(tx) = result {
         tx.validate()
@@ -671,12 +767,7 @@ fn fuzz_malformed_postcard_structs(
     receiver: &str,
     amount: u64,
 ) {
-    let mut tx = Transaction {
-        sender: wallet_to_arr(sender),
-        receiver: wallet_to_arr(receiver),
-        amount,
-        timestamp: valid_structural_timestamp(r.u64()),
-    };
+    let mut tx = signed_fixture(sender, receiver, amount, valid_structural_timestamp(r.u64()));
 
     match r.byte() % 12 {
         0 => tx.sender[0] = b'x',
@@ -727,12 +818,7 @@ fn fuzz_timestamp_edges(r: &mut Reader<'_>, sender: &str, receiver: &str, amount
         _ => u64::MAX,
     };
 
-    let tx = Transaction {
-        sender: wallet_to_arr(sender),
-        receiver: wallet_to_arr(receiver),
-        amount,
-        timestamp,
-    };
+    let tx = signed_fixture(sender, receiver, amount, timestamp);
 
     let structural = tx.validate();
 
@@ -759,12 +845,7 @@ fn fuzz_timestamp_edges(r: &mut Reader<'_>, sender: &str, receiver: &str, amount
 }
 
 fn fuzz_wallet_byte_edges(r: &mut Reader<'_>, sender: &str, receiver: &str, amount: u64) {
-    let mut tx = Transaction {
-        sender: wallet_to_arr(sender),
-        receiver: wallet_to_arr(receiver),
-        amount,
-        timestamp: valid_structural_timestamp(r.u64()),
-    };
+    let mut tx = signed_fixture(sender, receiver, amount, valid_structural_timestamp(r.u64()));
 
     let target_sender = r.byte() & 1 == 0;
     let index = r.usize(WALLET_LEN);
@@ -806,12 +887,7 @@ fn fuzz_trailing_and_canonical_bytes(
     receiver: &str,
     amount: u64,
 ) {
-    let tx = Transaction {
-        sender: wallet_to_arr(sender),
-        receiver: wallet_to_arr(receiver),
-        amount,
-        timestamp: valid_structural_timestamp(r.u64()),
-    };
+    let tx = signed_fixture(sender, receiver, amount, valid_structural_timestamp(r.u64()));
 
     let mut bytes = tx.serialize().expect("base tx should serialize");
     let base = bytes.clone();
@@ -852,25 +928,20 @@ fn fuzz_trailing_and_canonical_bytes(
 }
 
 fn fuzz_id_and_amount_views(r: &mut Reader<'_>, sender: &str, receiver: &str, amount: u64) {
-    let tx = Transaction {
-        sender: wallet_to_arr(sender),
-        receiver: wallet_to_arr(receiver),
-        amount: match r.byte() % 6 {
+    let tx = signed_fixture(sender, receiver, match r.byte() % 6 {
             0 => 1,
             1 => 99_999_999,
             2 => 100_000_000,
             3 => u64::MAX,
             4 => MAX_REASONABLE_TX_AMOUNT,
             _ => amount,
-        },
-        timestamp: valid_structural_timestamp(r.u64()),
-    };
+        }, valid_structural_timestamp(r.u64()));
 
     if tx.validate().is_ok() {
         let id1 = tx.id().expect("valid tx id should work");
         let id2 = tx.id().expect("valid tx id should be stable");
         assert_eq!(id1, id2);
-        assert_eq!(id1.len(), 64);
+        assert_eq!(id1.len(), 128);
 
         let remzar = tx.amount_as_remzar();
         let aos = tx.amount_as_aos();
@@ -891,8 +962,8 @@ fn fuzz_alias_constructor(r: &mut Reader<'_>, sender: &str, receiver: &str) {
         _ => f64::from_bits(r.u64()),
     };
 
-    let remzar = Transaction::new_from_remzar(sender.to_owned(), receiver.to_owned(), amount);
-    let aos = Transaction::new_from_aos(sender.to_owned(), receiver.to_owned(), amount);
+    let remzar = Transaction::new_from_remzar(sender.to_owned(), receiver.to_owned(), amount, 0, signing_key());
+    let aos = Transaction::new_from_aos(sender.to_owned(), receiver.to_owned(), amount, 0, signing_key());
 
     assert_eq!(remzar.is_ok(), aos.is_ok());
 
@@ -911,12 +982,7 @@ fn fuzz_cross_roundtrip_mutation(
     receiver: &str,
     amount: u64,
 ) {
-    let tx = Transaction {
-        sender: wallet_to_arr(sender),
-        receiver: wallet_to_arr(receiver),
-        amount,
-        timestamp: valid_structural_timestamp(r.u64()),
-    };
+    let tx = signed_fixture(sender, receiver, amount, valid_structural_timestamp(r.u64()));
 
     let mut bytes = tx.serialize().expect("cross mutation base must serialize");
 
@@ -1149,4 +1215,41 @@ fn read_u64_at(data: &[u8], offset: usize) -> u64 {
     }
 
     u64::from_le_bytes(out)
+}
+
+mod blockchain {
+    pub mod transaction_007_authorization { pub use crate::real_transaction_authorization::*; }
+}
+
+#[path = "../../src/blockchain/transaction_007_authorization.rs"]
+mod real_transaction_authorization;
+// Reproducible test identity only. Production authorization and transaction
+// verification remain real; no authorization-success stub is used.
+fn signing_key() -> &'static fips204::ml_dsa_65::PrivateKey {
+    use fips204::traits::KeyGen;
+    static KEY: std::sync::OnceLock<fips204::ml_dsa_65::PrivateKey> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| fips204::ml_dsa_65::KG::keygen_from_seed(&[0x51; 32]).1)
+}
+fn signing_wallet() -> String {
+    use fips204::traits::{Signer, SerDes};
+    utility::helper::derive_wallet_id_from_pubkey_bytes(&signing_key().get_public_key().into_bytes())
+}
+
+// Sign the exact deterministic timestamp; never mutate a valid timestamp after
+// signing when testing the replay-safe versus mempool-time distinction.
+fn signed_fixture(sender: &str, receiver: &str, amount: u64, timestamp: u64) -> Transaction {
+    use blockchain::transaction_007_authorization::{sign_transfer, TransferSigningPayload, TRANSFER_AUTH_VERSION};
+    use utility::alpha_001_global_configuration::GlobalConfiguration as G;
+    let genesis_hash = utility::helper::decode_hex_to_64(G::GENESIS_HASH_HEX).expect("genesis hash");
+    let signing_amount = amount.clamp(1, G::MAX_TX_AMOUNT);
+    let sequence = timestamp % u64::MAX;
+    let authorization = sign_transfer(&TransferSigningPayload {
+        version: TRANSFER_AUTH_VERSION, genesis_hash: &genesis_hash,
+        sender, receiver, amount_atomic: signing_amount, sequence, timestamp,
+    }, &genesis_hash, signing_key()).expect("fixture authorization");
+    Transaction {
+        sender: wallet_to_arr(sender), receiver: wallet_to_arr(receiver), amount,
+        timestamp, version: TRANSFER_AUTH_VERSION, genesis_hash, sequence,
+        authorization: Box::new(authorization),
+    }
 }

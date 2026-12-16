@@ -88,10 +88,11 @@ pub mod blockchain;
 pub mod commandline;
 pub mod consensus;
 pub mod cryptography;
+pub mod explorer;
 pub mod network;
 pub mod privacy;
 pub mod reorganization;
 pub mod runtime;
 pub mod storage;
 pub mod tokens;
-pub mod utility;
+pub mod utility; // v2 added.

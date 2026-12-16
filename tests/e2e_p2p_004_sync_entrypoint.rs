@@ -11,7 +11,10 @@ use remzar::{
     blockchain::{mempool::MemPool, transaction_005_tx_account_tree::AccountModelTree},
     network::{p2p_003_behaviour::RemzarBehaviour, p2p_011_peerbook::PeerBook},
     reorganization::reorg_006_manager::ReorgManager,
-    runtime::{p2p_001_sync_builders::P2pSync, p2p_006_sync_runtime::NodeOpts},
+    runtime::{
+        p2p_001_sync_builders::{P2pSync, PendingBatchRequest},
+        p2p_006_sync_runtime::NodeOpts,
+    },
     storage::rocksdb_005_manager::RockDBManager,
     utility::{
         alpha_001_global_configuration::GlobalConfiguration,
@@ -264,8 +267,12 @@ fn push_block_backlog(sync: &mut P2pSync, peer: PeerId, start: u64, count: u64, 
 
 fn push_batch_backlog(sync: &mut P2pSync, peer: PeerId, start: u64, count: u64, retries: u8) {
     for offset in 0..count {
-        sync.batch_queue
-            .push_back((peer, start.saturating_add(offset), retries));
+        sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx: start.saturating_add(offset),
+            retries_left: retries,
+            expected_block_hash: None,
+        });
     }
 }
 

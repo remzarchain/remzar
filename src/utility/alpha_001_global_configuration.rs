@@ -123,20 +123,20 @@ impl GlobalConfiguration {
     // ─────────────────────────────────────────────────────────────────────────────
     // Block Size and Weight Configuration
     // ─────────────────────────────────────────────────────────────────────────────
-    /// **Maximum allowable block size in bytes (2MB).**
+    /// **Maximum allowable block size in bytes (4MB).**
     ///
-    /// - Blocks will always be **batched at exactly 2MB intervals**.
-    pub const MAX_BLOCK_SIZE: u64 = 2 * 1024 * 1024;
+    /// - Blocks will always be **batched at exactly 4MB intervals**.
+    pub const MAX_BLOCK_SIZE: u64 = 4 * 1024 * 1024;
 
     /// Reserved bytes for block overhead (block metadata + signatures, etc).
     /// Must be conservative so we never over-select from mempool.
     pub const BLOCK_OVERHEAD_RESERVE: usize = 16 * 1024;
 
     /// **Transaction Storage Limit (Mempool-like Buffer)**
-    /// - Transactions can now accumulate up to 2MB before batching, acting as a disk-based mempool.
-    /// - Transactions will be **batched at 2MB intervals**.
-    /// - If full (2MB), new transactions **get rejected**.
-    pub const TRANSACTION_BUFFER_LIMIT: u64 = 2 * 1024 * 1024;
+    /// - Transactions can now accumulate up to 4MB before batching, acting as a disk-based mempool.
+    /// - Transactions will be **batched at 4MB intervals**.
+    /// - If full (4MB), new transactions **get rejected**.
+    pub const TRANSACTION_BUFFER_LIMIT: u64 = 4 * 1024 * 1024;
 
     /// **Maximum allowable number of transactions per block.**
     /// - Blocks cannot contain more than this number of transactions.
@@ -195,18 +195,18 @@ impl GlobalConfiguration {
     ///
     /// This is the full slot length for one block height.
     /// Example:
-    /// - 30s slot => height h should normally be resolved within 30 seconds
+    /// - 20s slot => height h should normally be resolved within 20 seconds
     ///
     /// IMPORTANT:
     /// This remains the OUTER mint cadence for the chain.
     /// Increasing failover slack does NOT change this slot length.
-    pub const BLOCK_CREATION_INTERVAL_SECS: u64 = 30;
+    pub const BLOCK_CREATION_INTERVAL_SECS: u64 = 20;
 
     /// Per-node puzzle delay (how long `solve_locally` must take at least).
     ///
     /// This is the minimum puzzle/work time for a proposer attempt.
     /// It intentionally stays small so the chain preserves fast proposer turnover
-    /// inside a 30-second slot.
+    /// inside a 20-second slot.
     ///
     /// NOTE:
     /// We keep this at 2s for now because the logs suggest the main pressure is
@@ -238,7 +238,7 @@ impl GlobalConfiguration {
 
     /// Number of blocks a (re)joining validator must observe before being eligible to propose.
     /// Used by Peacemaker/JointHeight quarantine gating.
-    pub const QUARANTINE_BLOCKS: u64 = 4;
+    pub const QUARANTINE_BLOCKS: u64 = 6;
 
     /// Heights per epoch for scheduling/telemetry; set to 60 for 60-slot epochs.
     /// Set to 1 to effectively disable epoch grouping.
@@ -249,10 +249,10 @@ impl GlobalConfiguration {
     /// This stays slow to avoid network spam.
     ///
     /// Meaning:
-    /// - A live validator should renew its on-chain RegisterNode record every 10 blocks.
-    /// - With 30s blocks, this is every 5 minutes.
+    /// - A live validator should renew its on-chain RegisterNode record every 15 blocks.
+    /// - With 20s blocks, this is every 5 minutes.
     /// - This does NOT control runtime dead-peer removal.
-    pub const CANONICAL_RENEW_INTERVAL_BLOCKS: u64 = 10;
+    pub const CANONICAL_RENEW_INTERVAL_BLOCKS: u64 = 15;
 
     pub const HEARTBEAT_TX_INTERVAL_SECS: u64 =
         Self::CANONICAL_RENEW_INTERVAL_BLOCKS * Self::BLOCK_CREATION_INTERVAL_SECS;
@@ -266,9 +266,9 @@ impl GlobalConfiguration {
     /// - Canonical leader eligibility expires after the validator misses its
     ///   expected on-chain renewal window.
     /// - This must be deterministic and based on block height, not local peer disconnects.
-    /// - With 30s blocks, 10 blocks = 5 minutes.
+    /// - With 20s blocks, 15 blocks = 5 minutes.
     ///
-    /// Since renewal also runs every 10 blocks, a delayed/missed renewal can expire
+    /// Since renewal also runs every 15 blocks, a delayed/missed renewal can expire
     /// the validator faster. That is acceptable if you want aggressive canonical cleanup.
     pub const CANONICAL_LEASE_BLOCKS: u64 = Self::CANONICAL_RENEW_INTERVAL_BLOCKS;
 
@@ -276,9 +276,9 @@ impl GlobalConfiguration {
     /// This is NOT the canonical renewal interval.
     /// This removes disconnected/unreachable/dead peers from the live runtime set.
     ///
-    /// With 30s blocks:
-    /// - 2 blocks = 60 seconds.
-    pub const DEAD_PEER_EVICTION_BLOCKS: u64 = 2;
+    /// With 20s blocks:
+    /// - 3 blocks = 60 seconds.
+    pub const DEAD_PEER_EVICTION_BLOCKS: u64 = 3;
 
     pub const DEAD_PEER_EVICTION_SECS: u64 =
         Self::DEAD_PEER_EVICTION_BLOCKS * Self::BLOCK_CREATION_INTERVAL_SECS;
@@ -299,24 +299,24 @@ impl GlobalConfiguration {
     // These constants MUST remain deterministic across all nodes.
     // They define shared consensus timing for round advancement.
     //
-    // Current local-dev tuning:
-    // - slot = 30s
+    // Proposed 20-second tuning:
+    // - slot = 20s
     // - puzzle = 2s
-    // - build slack = 5s
-    // - leader grace = 5s
-    // => τ (failover window) = 12s
+    // - build slack = 4s
+    // - leader grace = 3s
+    // => τ (failover window) = 9s
     //
-    // With a 6s gossip tail:
-    // - proposal deadline = 24s
-    // - max rounds = floor(24 / 12) = 2
+    // With a 2s gossip tail:
+    // - proposal deadline = 18s
+    // - max rounds = floor(18 / 9) = 2
     //
     // Why this tuning:
-    // - keeps the 30-second chain cadence unchanged
+    // - sets the nominal chain cadence to 20 seconds
     // - keeps the puzzle target unchanged
-    // - gives materially more breathing room after the puzzle completes
-    // - gives the selected leader more time to publish before deterministic rotation
-    // - reduces same-host scheduling / logging / propagation sensitivity
-    // - reduces false failover pressure during local multi-node runs
+    // - reserves 4 seconds for assembly/signing after the puzzle completes
+    // - reserves 3 seconds of leader grace before deterministic rotation
+    // - reserves a 2-second gossip tail after the proposal window
+    // - fits two complete failover windows inside the proposal window
     // ─────────────────────────────────────────────────────────────────────────────
 
     /// Extra seconds reserved for local block assembly / signing / small execution overhead
@@ -325,8 +325,8 @@ impl GlobalConfiguration {
     /// This exists because solving the puzzle is not the whole proposer path:
     /// a leader still needs to assemble the candidate, sign, commit, and publish.
     ///
-    /// Set to 5s to reduce false failover pressure in local multi-node runs.
-    pub const FAILOVER_BUILD_SLACK_SECS: u64 = 5;
+    /// Set to 4s within the 9-second failover budget.
+    pub const FAILOVER_BUILD_SLACK_SECS: u64 = 4;
 
     /// Extra seconds of grace given to the currently selected leader before the network
     /// deterministically advances to the next failover round.
@@ -335,9 +335,9 @@ impl GlobalConfiguration {
     /// This is NOT a local-only fudge factor; it is part of consensus timing and
     /// must match across all nodes.
     ///
-    /// Set to 5s to give more room for propagation, parent visibility, and
+    /// Set to 3s for propagation, parent visibility, and
     /// block advertisement before the network rotates to the next round.
-    pub const FAILOVER_LEADER_GRACE_SECS: u64 = 5;
+    pub const FAILOVER_LEADER_GRACE_SECS: u64 = 3;
 
     /// Backward-compatible aggregate slack.
     ///
@@ -345,7 +345,7 @@ impl GlobalConfiguration {
     /// Total extra time beyond the raw puzzle time.
     ///
     /// Current value:
-    /// 5 + 5 = 10s
+    /// 4 + 3 = 7s
     pub const FAILOVER_SLACK_SECS: u64 =
         Self::FAILOVER_BUILD_SLACK_SECS + Self::FAILOVER_LEADER_GRACE_SECS;
 
@@ -356,7 +356,7 @@ impl GlobalConfiguration {
     /// τ = puzzle_time + build_slack + leader_grace
     ///
     /// Current value:
-    /// 2 + 5 + 5 = 12s
+    /// 2 + 4 + 3 = 9s
     pub const FAILOVER_WINDOW_SECS: u64 =
         Self::PUZZLE_CREATION_INTERVAL_SECS + Self::FAILOVER_SLACK_SECS;
 
@@ -364,27 +364,37 @@ impl GlobalConfiguration {
     ///
     /// We do not want to start a brand-new proposer attempt too late in the slot,
     /// otherwise a valid block may be produced but arrive too late to be useful.
-    pub const SLOT_GOSSIP_BUFFER_SECS: u64 = 6;
+    pub const SLOT_GOSSIP_BUFFER_SECS: u64 = 2;
 
     /// Proposal deadline inside the slot (seconds from slot start).
     ///
     /// Leaders must publish before this boundary.
     /// After this point, the remaining slot time is reserved for gossip / settle / drift.
     ///
-    /// Current value with a 30s slot and 6s gossip tail:
+    /// Current value with a 20s slot and 2s gossip tail:
     pub const FAILOVER_PROPOSAL_DEADLINE_SECS: u64 =
         Self::BLOCK_CREATION_INTERVAL_SECS - Self::SLOT_GOSSIP_BUFFER_SECS;
 
     /// How many failover rounds fit in the proposal window (>= 1).
     ///
     /// Example with current values:
-    /// - proposal deadline = 24s
-    /// - τ = 12s
-    /// - rounds = floor(24 / 12) = 2
+    /// - proposal deadline = 18s
+    /// - τ = 9s
+    /// - rounds = floor(18 / 9) = 2
     pub const FAILOVER_MAX_ROUNDS: u64 = {
         let r = Self::FAILOVER_PROPOSAL_DEADLINE_SECS.div_euclid(Self::FAILOVER_WINDOW_SECS);
         if r == 0 { 1 } else { r }
     };
+
+    /// Local whole-second wall-clock uncertainty when translating a remaining
+    /// UNIX-second budget into a monotonic deadline. This preserves the existing
+    /// one-second deduction; it does not extend a round or consensus timestamp.
+    pub const LOCAL_MINT_CLOCK_UNCERTAINTY_SECS: u64 = 1;
+
+    /// Local admission only: the puzzle uses an EXCLUSIVE deadline, so its
+    /// budget must exceed the target duration by at least one whole second.
+    /// Keep this separate from consensus leader grace and round duration.
+    pub const LOCAL_MINT_EXCLUSIVE_DEADLINE_MARGIN_SECS: u64 = 1;
 
     /// Tight drift bound used ONLY for slot/round gating
     /// separate from MAX_FUTURE_SKEW_SECS).
@@ -400,31 +410,31 @@ impl GlobalConfiguration {
     ///
     /// Economic design:
     /// - Keeps long-term issuance simple with a 1 REMZAR/block stabilized tail.
-    pub const INITIAL_BLOCK_REWARD: u64 = 20 * UNIT_DIVISOR;
+    pub const INITIAL_BLOCK_REWARD: u64 = 50 * UNIT_DIVISOR;
 
     /// Reward reduction sequence.
     ///
     /// Each entry applies for `HALVING_INTERVAL_BLOCKS` blocks before moving to the next.
     ///
     /// Schedule:
-    /// - 20 REMZAR/block for 500,000 blocks
+    /// - 50 REMZAR/block for heights 0..500,000, excluding rewardless genesis
+    /// - 25 REMZAR/block for 500,000 blocks
     /// - 10 REMZAR/block for 500,000 blocks
     /// - 5 REMZAR/block for 500,000 blocks
-    /// - 2 REMZAR/block for 500,000 blocks
     /// - 1 REMZAR/block for 500,000 blocks
     ///
     /// Total ladder weight:
-    /// 20 + 10 + 5 + 2 + 1 = 38 REMZAR/block across the full ladder.
+    /// 50 + 25 + 10 + 5 + 1 = 91 REMZAR/block across the full ladder.
     ///
     /// Economic result:
-    /// - Ladder issuance = 38 * 500,000 = 19,000,000 REMZAR.
-    /// - That is ~9.5% of the 200,000,000 REMZAR max reward supply.
+    /// - Nominal ladder issuance = 91 * 500,000 = 45,500,000 REMZAR.
+    /// - That is 22.75% of the 200,000,000 REMZAR max reward supply.
     /// - After the ladder, the chain stabilizes at 1 REMZAR/block until exhaustion.
     pub const REWARD_REDUCTION_SEQUENCE: &'static [u64] = &[
-        20 * UNIT_DIVISOR,
+        50 * UNIT_DIVISOR,
+        25 * UNIT_DIVISOR,
         10 * UNIT_DIVISOR,
         5 * UNIT_DIVISOR,
-        2 * UNIT_DIVISOR,
         UNIT_DIVISOR,
     ];
 
@@ -436,11 +446,11 @@ impl GlobalConfiguration {
     /// Number of blocks between each reward step-down.
     pub const HALVING_INTERVAL_BLOCKS: u64 = 500_000;
 
-    /// Total issued during the reward reduction ladder only.
+    /// Nominal issuance during the reward reduction ladder before the rewardless prefix.
     ///
-    /// Sum(20 + 10 + 5 + 2 + 1) = 38 REMZAR.
-    /// Ladder issuance = 38 * 500,000 = 19,000,000 REMZAR.
-    pub const CUMULATIVE_REWARD_SEQUENCE: u64 = 38 * Self::HALVING_INTERVAL_BLOCKS * UNIT_DIVISOR;
+    /// Sum(50 + 25 + 10 + 5 + 1) = 91 REMZAR.
+    /// Nominal ladder issuance = 91 * 500,000 = 45,500,000 REMZAR.
+    pub const CUMULATIVE_REWARD_SEQUENCE: u64 = 91 * Self::HALVING_INTERVAL_BLOCKS * UNIT_DIVISOR;
 
     /// Nominal issuance that would have happened during the rewardless prefix,
     /// based on the tier-0 reward.
@@ -464,15 +474,14 @@ impl GlobalConfiguration {
     );
 
     /// Total number of block heights covered by the reward schedule.
-    /// With the current 20,10,5,2,1 schedule:
-    /// - estimated exhaustion is around late year 2200.
-    pub const TOTAL_REWARD_BLOCKS: u64 = GlobalConfiguration::REWARDLESS_PREFIX_BLOCKS
-        + (GlobalConfiguration::REWARD_REDUCTION_SEQUENCE.len() as u64
-            * GlobalConfiguration::HALVING_INTERVAL_BLOCKS)
+    /// With the current 50, 25, 10, 5, 1 schedule, the exclusive reward end is height 157,000,050.
+    pub const TOTAL_REWARD_BLOCKS: u64 = (GlobalConfiguration::REWARD_REDUCTION_SEQUENCE.len()
+        as u64
+        * GlobalConfiguration::HALVING_INTERVAL_BLOCKS)
         + GlobalConfiguration::BLOCKS_FOR_STABILIZED_REWARD;
 
     /// Maximum single block reward.
-    pub const MAX_BLOCK_REWARD: u64 = 20 * UNIT_DIVISOR;
+    pub const MAX_BLOCK_REWARD: u64 = 50 * UNIT_DIVISOR;
 
     // ─────────────────────────────────────────────────────────────────────────────
     // RocksDB Column Family Indexes (Mapped Numerically)
@@ -777,7 +786,7 @@ impl GlobalConfiguration {
 
     /// Burn address for fees and others usecase.
     /// MUST be canonical wallet format: "r" + 128 lowercase hex chars (total len = 129).
-    pub const BURN_ADDRESS: &str = "r023de0ef87458573f9cd4031e3ae45e9fa5123e2b7365fb71c97644f90b2609e1747dd03398f5eb06f4c2086d1907d8c852641d5977370e10abcb9f35c88a248";
+    pub const BURN_ADDRESS: &str = "r728c63e26886b48ff93334b02fcb0b51f3c118e46fb202eae39cc04bdf286d16e67bd13af672055812485f9c456bd2e546508ecf8542cdeef715da88d0c43658";
 
     // ─────────────────────────────────────────────────────────────────────────────
     // **Final Notes:**

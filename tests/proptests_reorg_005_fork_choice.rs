@@ -188,12 +188,16 @@ fn block_with_parent(height: u64, parent_hash: BlockHash, seed: u64, tag: u8) ->
 }
 
 fn child_block(parent: &Block, seed: u64, tag: u8) -> Block {
-    block_with_parent(
-        parent.metadata.index.saturating_add(1),
-        parent.block_hash,
-        seed,
-        tag,
+    let block = block_with_parent(parent.metadata.index + 1, parent.block_hash, seed, tag);
+    let mut metadata = block.metadata.clone();
+    metadata.timestamp = parent.metadata.timestamp + 1;
+    Block::new(
+        metadata,
+        block.batch_key.clone(),
+        block.miner_wallet().to_owned(),
+        0,
     )
+    .expect("ordered child fixture")
 }
 
 fn genesis_block(seed: u64, tag: u8) -> Block {
@@ -237,6 +241,12 @@ fn store_block_and_meta(
     index
         .put_block_and_meta(block, &meta)
         .expect("test block and metadata should store");
+    if matches!(status, ForkBlockStatus::Canonical) {
+        store_legacy_block_by_height(index.db(), block);
+        ReorgChainView::new(Arc::clone(index.db()))
+            .set_hash_at_height(block.metadata.index, &block.block_hash)
+            .expect("canonical height mapping");
+    }
 }
 
 fn store_block_only(index: &ReorgBlockIndex, block: &Block) {
@@ -1207,16 +1217,18 @@ proptest! {
             .put_meta(&old1.block_hash, &old1_meta)
             .expect("old1 metadata should store without block-by-hash");
 
-        set_current_tip(&db, &genesis);
+        let old2 = child_block(&old1, seed.wrapping_add(2), 0x66);
+        store_block_and_meta(&index, &old2, 2, ForkBlockStatus::Canonical);
+        set_current_tip(&db, &old2);
 
         let plan = ReorgPlan {
-            old_tip_height: 1,
-            old_tip_hash: old1.block_hash,
+            old_tip_height: 2,
+            old_tip_hash: old2.block_hash,
             new_tip_height: 0,
             new_tip_hash: genesis.block_hash,
             common_ancestor_height: 0,
             common_ancestor_hash: genesis.block_hash,
-            detach: vec![step(&old1)],
+            detach: vec![step(&old2), step(&old1)],
             attach: Vec::new(),
         };
 
@@ -1282,7 +1294,7 @@ proptest! {
         );
 
         prop_assert!(
-            result.is_err(),
+            matches!(result, Err(remzar::utility::alpha_002_error_detection_system::ErrorDetection::BlockchainError { ref details }) if details == "intentional revert callback failure"),
             "apply_reorg must propagate revert callback error"
         );
 
@@ -1334,7 +1346,7 @@ proptest! {
         );
 
         prop_assert!(
-            result.is_err(),
+            matches!(result, Err(remzar::utility::alpha_002_error_detection_system::ErrorDetection::BlockchainError { ref details }) if details == "intentional apply callback failure"),
             "apply_reorg must propagate apply callback error"
         );
 

@@ -12,16 +12,29 @@ This repository contains the public Remzar mainnet source code and build instruc
 | -------------------- | ---------------- |
 | Network              | `mainnet`        |
 | Mainnet genesis date | `June 26, 2026`  |
+| Mainnet v2.0.0       | `Dec  12, 2026`  |
 | Chain ID             | `remzar-mainnet` |
-| Protocol version     | `1`              |
-| Software version     | `1.0.0`          |
+| Protocol version     | `2`              |
+| Software version     | `2.0.0`          |
+| Rust                 | `1.100.1`        |
 | License              | `MIT`            |
 
 ## Release Status
 
-Remzar v1.0.0 is the first official public release of the Remzar mainnet node software.
+“Remzar mainnet launched June 26, 2026. The v2 mainnet upgrade is scheduled for December 12, 2026.”
+Remzar v2.0.0 is the official production release of the Remzar mainnet node software, following the initial v1.100.1 release.
 
-The project is distributed as public Rust source code and as a ready-to-run Windows application package.
+Version 2: 
+- Stabilize network operation with new features. 
+- Added Remzarscan features.
+- Added additional audits.
+- Added additional tests.
+- Updated all rust crates.
+- Updated rust 1.100.1
+- Updated remzar to be more efficient in block production, multi-node synchronization, 
+  and recovery during upgrading to Rust 1.100.1 operation. 
+
+The project continues to be distributed as public Rust source code and as a ready-to-run Windows application package.
 
 ## Features
 
@@ -67,7 +80,7 @@ remzar/
 
 To build Remzar from source, install:
 
-* Rust 1.85 or newer
+* Rust 1.100.1 or newer
 * Cargo
 * Git
 * Windows PowerShell
@@ -168,7 +181,7 @@ Remzar includes a test suite for the core blockchain implementation.
 The public release test coverage includes:
 
 * 250+ unit and integration tests
-* 51 fuzz targets
+* 60+ fuzz targets
 * Mainnet genesis validation
 * Core blockchain logic tests
 * Wallet and transaction tests
@@ -204,7 +217,7 @@ Run a fuzz target:
 
 cargo fuzz run <target-name>
 
-The public release includes 51 fuzz targets.
+The public release includes 50+ fuzz targets.
 
 ## Code Safety Standards
 
@@ -380,6 +393,10 @@ Initial release:
 
 [1.0.0] - 2026-06-26
 - First official release.
+- Core features are stable and production-ready.
+
+[2.0.0] - 2026-12-12
+- Current release.
 - Core features are stable and production-ready.
 
 ## Official Links

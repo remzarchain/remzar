@@ -31,7 +31,7 @@ fn canonical_register_should_emit_model(previous_tip: u64, tip_now: u64) -> bool
 
 fn canonical_register_apply_model(state: &AtomicU64, tip_now: u64) -> bool {
     state
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |previous_tip| {
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |previous_tip| {
             if canonical_register_should_emit_model(previous_tip, tip_now) {
                 Some(tip_now)
             } else {

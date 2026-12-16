@@ -124,7 +124,7 @@ impl PorPuzzlePool {
         // Checked capacity to avoid overflow (paranoia).
         // Each entry contributes wallet.len() + 16 bytes (u128).
         let mut cap: usize = 0;
-        for (w, _) in winners_map.iter() {
+        for w in winners_map.keys() {
             cap = cap
                 .checked_add(w.len())
                 .and_then(|v| v.checked_add(16))

@@ -8,7 +8,111 @@ use std::collections::BTreeSet;
 
 type TestResult = Result<(), String>;
 
+const MAX_TRANSFER_AMOUNT: u64 =
+    remzar::utility::alpha_001_global_configuration::GlobalConfiguration::MAX_TX_AMOUNT;
 const VALID_STRUCTURAL_TIMESTAMP: u64 = 1_700_000_000;
+
+thread_local! {
+    static FIXTURE_SEEDS: std::cell::RefCell<std::collections::HashMap<String, [u8; 32]>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn fixture_wallet(label: &str) -> String {
+    use fips204::traits::{KeyGen, SerDes};
+    let seed = *blake3::hash(label.as_bytes()).as_bytes();
+    let (public, _) = fips204::ml_dsa_65::KG::keygen_from_seed(&seed);
+    let address = remzar::utility::helper::derive_wallet_id_from_pubkey_bytes(&public.into_bytes());
+    FIXTURE_SEEDS.with(|seeds| {
+        seeds.borrow_mut().insert(address.clone(), seed);
+    });
+    address
+}
+
+fn fixture_key(sender: &str) -> fips204::ml_dsa_65::PrivateKey {
+    use fips204::traits::KeyGen;
+    let address = sender.trim().to_ascii_lowercase();
+    // Malformed sender cases still need a key to exercise the constructor.
+    let seed = FIXTURE_SEEDS
+        .with(|seeds| seeds.borrow().get(&address).copied())
+        .unwrap_or([0; 32]);
+    fips204::ml_dsa_65::KG::keygen_from_seed(&seed).1
+}
+
+fn fixture_new(
+    sender: String,
+    receiver: String,
+    amount: u64,
+) -> Result<Transaction, remzar::utility::alpha_002_error_detection_system::ErrorDetection> {
+    let key = fixture_key(&sender);
+    Transaction::new(sender, receiver, amount, 0, &key)
+}
+
+fn fixture_new_from_aos(
+    sender: String,
+    receiver: String,
+    amount: f64,
+) -> Result<Transaction, remzar::utility::alpha_002_error_detection_system::ErrorDetection> {
+    let key = fixture_key(&sender);
+    Transaction::new_from_aos(sender, receiver, amount, 0, &key)
+}
+
+fn fixture_new_from_remzar(
+    sender: String,
+    receiver: String,
+    amount: f64,
+) -> Result<Transaction, remzar::utility::alpha_002_error_detection_system::ErrorDetection> {
+    let key = fixture_key(&sender);
+    Transaction::new_from_remzar(sender, receiver, amount, 0, &key)
+}
+
+fn fixture_transaction(
+    sender: [u8; REMZAR_WALLET_LEN],
+    receiver: [u8; REMZAR_WALLET_LEN],
+    amount: u64,
+    timestamp: u64,
+) -> Transaction {
+    use remzar::blockchain::transaction_007_authorization::{
+        TRANSFER_AUTH_VERSION, TransferAuthorization, TransferSigningPayload, sign_transfer,
+    };
+    use remzar::utility::alpha_001_global_configuration::GlobalConfiguration;
+    use remzar::utility::helper::{decode_hex_to_64, parse_wallet_address_bytes};
+    let genesis_hash =
+        decode_hex_to_64(GlobalConfiguration::GENESIS_HASH_HEX).expect("genesis hash");
+    let authorization = match (
+        parse_wallet_address_bytes(&sender),
+        parse_wallet_address_bytes(&receiver),
+    ) {
+        (Ok(from), Ok(to))
+            if from != to && (1..=GlobalConfiguration::MAX_TX_AMOUNT).contains(&amount) =>
+        {
+            let payload = TransferSigningPayload {
+                version: TRANSFER_AUTH_VERSION,
+                genesis_hash: &genesis_hash,
+                sender: from,
+                receiver: to,
+                amount_atomic: amount,
+                sequence: 0,
+                timestamp,
+            };
+            sign_transfer(&payload, &genesis_hash, &fixture_key(from)).expect("sign fixture")
+        }
+        // Deliberately malformed fields cannot produce a valid proof.
+        _ => TransferAuthorization {
+            public_key: [0; fips204::ml_dsa_65::PK_LEN],
+            signature: [0; fips204::ml_dsa_65::SIG_LEN],
+        },
+    };
+    Transaction {
+        sender,
+        receiver,
+        amount,
+        timestamp,
+        genesis_hash,
+        sequence: 0,
+        version: TRANSFER_AUTH_VERSION,
+        authorization: Box::new(authorization),
+    }
+}
 
 fn require(condition: bool, context: &str) -> TestResult {
     if condition {
@@ -45,13 +149,11 @@ fn map_err_debug<T>(result: Result<T, ErrorDetection>, context: &str) -> Result<
 }
 
 fn wallet_with_repeated_hex(ch: char) -> String {
-    let body = ch.to_string().repeat(128);
-    format!("r{body}")
+    fixture_wallet(&ch.to_string().repeat(128))
 }
 
 fn uppercase_wallet_with_repeated_hex(ch: char) -> String {
-    let body = ch.to_string().repeat(128).to_ascii_uppercase();
-    format!("R{body}")
+    wallet_with_repeated_hex(ch.to_ascii_lowercase()).to_ascii_uppercase()
 }
 
 fn wallet_body_from_seed(seed: u64) -> String {
@@ -63,8 +165,7 @@ fn wallet_body_from_seed(seed: u64) -> String {
 }
 
 fn wallet_from_seed(seed: u64) -> String {
-    let body = wallet_body_from_seed(seed);
-    format!("r{body}")
+    fixture_wallet(&wallet_body_from_seed(seed))
 }
 
 fn wallet_array(address: &str) -> Result<[u8; REMZAR_WALLET_LEN], String> {
@@ -88,7 +189,7 @@ fn array_as_str(arr: &[u8; REMZAR_WALLET_LEN], context: &str) -> Result<String, 
 
 fn valid_tx(amount: u64) -> Result<Transaction, String> {
     map_err_debug(
-        Transaction::new(
+        fixture_new(
             wallet_with_repeated_hex('a'),
             wallet_with_repeated_hex('b'),
             amount,
@@ -98,12 +199,12 @@ fn valid_tx(amount: u64) -> Result<Transaction, String> {
 }
 
 fn fixed_tx(amount: u64, timestamp: u64) -> Result<Transaction, String> {
-    Ok(Transaction {
-        sender: wallet_array(&wallet_with_repeated_hex('a'))?,
-        receiver: wallet_array(&wallet_with_repeated_hex('b'))?,
+    Ok(fixture_transaction(
+        wallet_array(&wallet_with_repeated_hex('a'))?,
+        wallet_array(&wallet_with_repeated_hex('b'))?,
         amount,
         timestamp,
-    })
+    ))
 }
 
 fn require_tx_validation_error_contains(
@@ -207,10 +308,7 @@ fn transaction_02_new_canonicalizes_uppercase_and_spaces() -> TestResult {
     let sender = format!("  {}  ", uppercase_wallet_with_repeated_hex('a'));
     let receiver = format!("  {}  ", uppercase_wallet_with_repeated_hex('b'));
 
-    let tx = map_err_debug(
-        Transaction::new(sender, receiver, 77),
-        "new should canonicalize",
-    )?;
+    let tx = map_err_debug(fixture_new(sender, receiver, 77), "new should canonicalize")?;
 
     let sender_str = array_as_str(&tx.sender, "sender utf8")?;
     let receiver_str = array_as_str(&tx.receiver, "receiver utf8")?;
@@ -235,7 +333,7 @@ fn transaction_03_new_preserves_sender_receiver_arrays() -> TestResult {
     let receiver = wallet_with_repeated_hex('d');
 
     let tx = map_err_debug(
-        Transaction::new(sender.clone(), receiver.clone(), 999),
+        fixture_new(sender.clone(), receiver.clone(), 999),
         "new should succeed",
     )?;
 
@@ -274,7 +372,7 @@ fn transaction_04_new_sets_recent_timestamp() -> TestResult {
 #[test]
 fn transaction_05_rejects_empty_sender() -> TestResult {
     require_tx_validation_error_contains(
-        Transaction::new(String::new(), wallet_with_repeated_hex('b'), 1),
+        fixture_new(String::new(), wallet_with_repeated_hex('b'), 1),
         "empty",
         "empty sender should fail",
     )
@@ -283,7 +381,7 @@ fn transaction_05_rejects_empty_sender() -> TestResult {
 #[test]
 fn transaction_06_rejects_empty_receiver() -> TestResult {
     require_tx_validation_error_contains(
-        Transaction::new(wallet_with_repeated_hex('a'), String::new(), 1),
+        fixture_new(wallet_with_repeated_hex('a'), String::new(), 1),
         "empty",
         "empty receiver should fail",
     )
@@ -292,7 +390,7 @@ fn transaction_06_rejects_empty_receiver() -> TestResult {
 #[test]
 fn transaction_07_rejects_short_sender() -> TestResult {
     require_tx_validation_error_contains(
-        Transaction::new("ra".to_owned(), wallet_with_repeated_hex('b'), 1),
+        fixture_new("ra".to_owned(), wallet_with_repeated_hex('b'), 1),
         "Invalid address length",
         "short sender should fail length check",
     )
@@ -303,7 +401,7 @@ fn transaction_08_rejects_long_receiver() -> TestResult {
     let long_receiver = format!("r{}", "b".repeat(129));
 
     require_tx_validation_error_contains(
-        Transaction::new(wallet_with_repeated_hex('a'), long_receiver, 1),
+        fixture_new(wallet_with_repeated_hex('a'), long_receiver, 1),
         "Invalid address length",
         "long receiver should fail length check",
     )
@@ -314,7 +412,7 @@ fn transaction_09_rejects_wrong_prefix() -> TestResult {
     let wrong_prefix = format!("x{}", "a".repeat(128));
 
     require_tx_validation_error_contains(
-        Transaction::new(wrong_prefix, wallet_with_repeated_hex('b'), 1),
+        fixture_new(wrong_prefix, wallet_with_repeated_hex('b'), 1),
         "Wallet address is invalid or incomplete",
         "wrong wallet prefix should fail",
     )
@@ -325,7 +423,7 @@ fn transaction_10_rejects_non_hex_body() -> TestResult {
     let non_hex = format!("r{}g", "a".repeat(127));
 
     require_tx_validation_error_contains(
-        Transaction::new(non_hex, wallet_with_repeated_hex('b'), 1),
+        fixture_new(non_hex, wallet_with_repeated_hex('b'), 1),
         "Wallet address is invalid or incomplete",
         "non-hex wallet body should fail",
     )
@@ -334,7 +432,7 @@ fn transaction_10_rejects_non_hex_body() -> TestResult {
 #[test]
 fn transaction_11_rejects_same_wallet_after_canonicalization() -> TestResult {
     require_tx_validation_error_contains(
-        Transaction::new(
+        fixture_new(
             uppercase_wallet_with_repeated_hex('a'),
             wallet_with_repeated_hex('a'),
             1,
@@ -347,7 +445,7 @@ fn transaction_11_rejects_same_wallet_after_canonicalization() -> TestResult {
 #[test]
 fn transaction_12_rejects_zero_amount() -> TestResult {
     require_tx_validation_error_contains(
-        Transaction::new(
+        fixture_new(
             wallet_with_repeated_hex('a'),
             wallet_with_repeated_hex('b'),
             0,
@@ -358,15 +456,16 @@ fn transaction_12_rejects_zero_amount() -> TestResult {
 }
 
 #[test]
-fn transaction_13_accepts_max_u64_micro_amount() -> TestResult {
-    let tx = valid_tx(u64::MAX)?;
+fn transaction_13_accepts_maximum_consensus_micro_amount() -> TestResult {
+    assert!(valid_tx(u64::MAX).is_err());
+    let tx = valid_tx(MAX_TRANSFER_AMOUNT)?;
 
     require_equal(
         &tx.amount,
-        &u64::MAX,
-        "u64::MAX micro amount should be stored",
+        &MAX_TRANSFER_AMOUNT,
+        "maximum consensus amount should be stored",
     )?;
-    map_err_debug(tx.validate(), "u64::MAX amount tx should validate")?;
+    map_err_debug(tx.validate(), "maximum amount tx should validate")?;
 
     Ok(())
 }
@@ -374,7 +473,7 @@ fn transaction_13_accepts_max_u64_micro_amount() -> TestResult {
 #[test]
 fn transaction_14_new_from_remzar_one_remzar() -> TestResult {
     let tx = map_err_debug(
-        Transaction::new_from_remzar(
+        fixture_new_from_remzar(
             wallet_with_repeated_hex('a'),
             wallet_with_repeated_hex('b'),
             1.0,
@@ -394,7 +493,7 @@ fn transaction_14_new_from_remzar_one_remzar() -> TestResult {
 #[test]
 fn transaction_15_new_from_remzar_fractional_one_micro() -> TestResult {
     let tx = map_err_debug(
-        Transaction::new_from_remzar(
+        fixture_new_from_remzar(
             wallet_with_repeated_hex('a'),
             wallet_with_repeated_hex('b'),
             0.00000001,
@@ -414,7 +513,7 @@ fn transaction_15_new_from_remzar_fractional_one_micro() -> TestResult {
 #[test]
 fn transaction_16_new_from_remzar_exact_eight_decimals() -> TestResult {
     let tx = map_err_debug(
-        Transaction::new_from_remzar(
+        fixture_new_from_remzar(
             wallet_with_repeated_hex('a'),
             wallet_with_repeated_hex('b'),
             12.34567891,
@@ -434,7 +533,7 @@ fn transaction_16_new_from_remzar_exact_eight_decimals() -> TestResult {
 #[test]
 fn transaction_17_new_from_aos_alias_matches_remzar_constructor() -> TestResult {
     let tx = map_err_debug(
-        Transaction::new_from_aos(
+        fixture_new_from_aos(
             wallet_with_repeated_hex('a'),
             wallet_with_repeated_hex('b'),
             3.5,
@@ -454,7 +553,7 @@ fn transaction_17_new_from_aos_alias_matches_remzar_constructor() -> TestResult 
 #[test]
 fn transaction_18_new_from_remzar_rejects_nan() -> TestResult {
     require_tx_validation_error_contains(
-        Transaction::new_from_remzar(
+        fixture_new_from_remzar(
             wallet_with_repeated_hex('a'),
             wallet_with_repeated_hex('b'),
             f64::NAN,
@@ -467,7 +566,7 @@ fn transaction_18_new_from_remzar_rejects_nan() -> TestResult {
 #[test]
 fn transaction_19_new_from_remzar_rejects_infinity() -> TestResult {
     require_tx_validation_error_contains(
-        Transaction::new_from_remzar(
+        fixture_new_from_remzar(
             wallet_with_repeated_hex('a'),
             wallet_with_repeated_hex('b'),
             f64::INFINITY,
@@ -480,7 +579,7 @@ fn transaction_19_new_from_remzar_rejects_infinity() -> TestResult {
 #[test]
 fn transaction_20_new_from_remzar_rejects_overflow() -> TestResult {
     require_tx_validation_error_contains(
-        Transaction::new_from_remzar(
+        fixture_new_from_remzar(
             wallet_with_repeated_hex('a'),
             wallet_with_repeated_hex('b'),
             184_467_440_738.0,
@@ -492,17 +591,17 @@ fn transaction_20_new_from_remzar_rejects_overflow() -> TestResult {
 
 #[test]
 fn transaction_21_new_from_remzar_rejects_zero_negative_and_tiny() -> TestResult {
-    let zero = Transaction::new_from_remzar(
+    let zero = fixture_new_from_remzar(
         wallet_with_repeated_hex('a'),
         wallet_with_repeated_hex('b'),
         0.0,
     );
-    let negative = Transaction::new_from_remzar(
+    let negative = fixture_new_from_remzar(
         wallet_with_repeated_hex('a'),
         wallet_with_repeated_hex('b'),
         -1.0,
     );
-    let tiny = Transaction::new_from_remzar(
+    let tiny = fixture_new_from_remzar(
         wallet_with_repeated_hex('a'),
         wallet_with_repeated_hex('b'),
         0.000000004,
@@ -597,12 +696,12 @@ fn transaction_26_deserialize_rejects_truncated_wire() -> TestResult {
 
 #[test]
 fn transaction_27_deserialize_rejects_zero_amount_wire() -> TestResult {
-    let tx = Transaction {
-        sender: wallet_array(&wallet_with_repeated_hex('a'))?,
-        receiver: wallet_array(&wallet_with_repeated_hex('b'))?,
-        amount: 0,
-        timestamp: VALID_STRUCTURAL_TIMESTAMP,
-    };
+    let tx = fixture_transaction(
+        wallet_array(&wallet_with_repeated_hex('a'))?,
+        wallet_array(&wallet_with_repeated_hex('b'))?,
+        0,
+        VALID_STRUCTURAL_TIMESTAMP,
+    );
 
     let bytes = raw_wire(
         &tx,
@@ -619,12 +718,7 @@ fn transaction_27_deserialize_rejects_zero_amount_wire() -> TestResult {
 #[test]
 fn transaction_28_deserialize_rejects_same_wallet_wire() -> TestResult {
     let sender = wallet_array(&wallet_with_repeated_hex('a'))?;
-    let tx = Transaction {
-        sender,
-        receiver: sender,
-        amount: 1,
-        timestamp: VALID_STRUCTURAL_TIMESTAMP,
-    };
+    let tx = fixture_transaction(sender, sender, 1, VALID_STRUCTURAL_TIMESTAMP);
 
     let bytes = raw_wire(
         &tx,
@@ -640,12 +734,12 @@ fn transaction_28_deserialize_rejects_same_wallet_wire() -> TestResult {
 
 #[test]
 fn transaction_29_validate_rejects_uppercase_stored_bytes() -> TestResult {
-    let tx = Transaction {
-        sender: wallet_array(&uppercase_wallet_with_repeated_hex('a'))?,
-        receiver: wallet_array(&wallet_with_repeated_hex('b'))?,
-        amount: 1,
-        timestamp: VALID_STRUCTURAL_TIMESTAMP,
-    };
+    let tx = fixture_transaction(
+        wallet_array(&uppercase_wallet_with_repeated_hex('a'))?,
+        wallet_array(&wallet_with_repeated_hex('b'))?,
+        1,
+        VALID_STRUCTURAL_TIMESTAMP,
+    );
 
     require_unit_validation_error_contains(
         tx.validate(),
@@ -663,12 +757,12 @@ fn transaction_30_validate_rejects_nul_stored_bytes() -> TestResult {
         return Err("failed to mutate sender byte".to_owned());
     }
 
-    let tx = Transaction {
+    let tx = fixture_transaction(
         sender,
-        receiver: wallet_array(&wallet_with_repeated_hex('b'))?,
-        amount: 1,
-        timestamp: VALID_STRUCTURAL_TIMESTAMP,
-    };
+        wallet_array(&wallet_with_repeated_hex('b'))?,
+        1,
+        VALID_STRUCTURAL_TIMESTAMP,
+    );
 
     require_unit_validation_error_contains(
         tx.validate(),
@@ -686,12 +780,12 @@ fn transaction_31_validate_rejects_non_utf8_stored_bytes() -> TestResult {
         return Err("failed to mutate sender byte".to_owned());
     }
 
-    let tx = Transaction {
+    let tx = fixture_transaction(
         sender,
-        receiver: wallet_array(&wallet_with_repeated_hex('b'))?,
-        amount: 1,
-        timestamp: VALID_STRUCTURAL_TIMESTAMP,
-    };
+        wallet_array(&wallet_with_repeated_hex('b'))?,
+        1,
+        VALID_STRUCTURAL_TIMESTAMP,
+    );
 
     require_unit_validation_error_contains(
         tx.validate(),
@@ -701,14 +795,14 @@ fn transaction_31_validate_rejects_non_utf8_stored_bytes() -> TestResult {
 }
 
 #[test]
-fn transaction_32_id_is_64_lower_hex() -> TestResult {
+fn transaction_32_id_is_128_lower_hex() -> TestResult {
     let tx = valid_tx(44)?;
     let id = map_err_debug(tx.id(), "id should compute")?;
 
     require_equal(
         &id.len(),
-        &64_usize,
-        "Transaction::id should be 32-byte Blake3 hex",
+        &128_usize,
+        "Transaction::id should be 64-byte Remzar hash in hex",
     )?;
     require(
         lower_hex_string(&id),
@@ -719,16 +813,17 @@ fn transaction_32_id_is_64_lower_hex() -> TestResult {
 }
 
 #[test]
-fn transaction_33_id_matches_blake3_of_serialized_bytes() -> TestResult {
+fn transaction_33_id_matches_remzar_hash_of_serialized_bytes() -> TestResult {
     let tx = fixed_tx(55, VALID_STRUCTURAL_TIMESTAMP)?;
     let bytes = map_err_debug(tx.serialize(), "serialize should succeed")?;
-    let expected = blake3::hash(&bytes).to_hex().to_string();
+    let expected =
+        remzar::utility::hash_system_remzarhash::RemzarHash::compute_bytes_hash_hex(&bytes);
     let actual = map_err_debug(tx.id(), "id should compute")?;
 
     require_equal(
         &actual,
         &expected,
-        "id should equal Blake3 hash of serialized bytes",
+        "id should equal Remzar hash of serialized bytes",
     )?;
 
     Ok(())
@@ -773,7 +868,7 @@ fn transaction_36_vector_micro_amount_table() -> TestResult {
         (100_000_000_u64, 100_000_000_u64),
         (9_999_999_999_u64, 9_999_999_999_u64),
         (10_000_000_000_000_000_u64, 10_000_000_000_000_000_u64),
-        (u64::MAX, u64::MAX),
+        (MAX_TRANSFER_AMOUNT - 1, MAX_TRANSFER_AMOUNT - 1),
     ];
 
     for (amount, expected) in cases {
@@ -798,7 +893,7 @@ fn transaction_37_vector_remzar_amount_table() -> TestResult {
 
     for (amount_remzar, expected_micro) in cases {
         let tx = map_err_debug(
-            Transaction::new_from_remzar(
+            fixture_new_from_remzar(
                 wallet_with_repeated_hex('a'),
                 wallet_with_repeated_hex('b'),
                 amount_remzar,
@@ -824,7 +919,7 @@ fn transaction_38_property_generated_valid_transactions_roundtrip() -> TestResul
             .ok_or_else(|| "amount seed overflow".to_owned())?;
 
         let tx = map_err_debug(
-            Transaction::new(
+            fixture_new(
                 wallet_from_seed(seed),
                 wallet_from_seed(seed.saturating_add(10_000)),
                 amount,
@@ -874,15 +969,15 @@ fn transaction_39_fuzz_invalid_wallet_and_wire_inputs() -> TestResult {
         let short = format!("r{body_127}");
 
         require_any_error(
-            Transaction::new(wrong_prefix, wallet_with_repeated_hex('b'), 1),
+            fixture_new(wrong_prefix, wallet_with_repeated_hex('b'), 1),
             "fuzz wrong-prefix wallet should fail",
         )?;
         require_any_error(
-            Transaction::new(non_hex, wallet_with_repeated_hex('b'), 1),
+            fixture_new(non_hex, wallet_with_repeated_hex('b'), 1),
             "fuzz non-hex wallet should fail",
         )?;
         require_any_error(
-            Transaction::new(short, wallet_with_repeated_hex('b'), 1),
+            fixture_new(short, wallet_with_repeated_hex('b'), 1),
             "fuzz short wallet should fail",
         )?;
     }
@@ -914,7 +1009,7 @@ fn transaction_40_adversarial_network_sim_and_load() -> TestResult {
             .ok_or_else(|| "load amount overflow".to_owned())?;
 
         let tx = map_err_debug(
-            Transaction::new(
+            fixture_new(
                 wallet_from_seed(seed),
                 wallet_from_seed(seed.saturating_add(50_000)),
                 amount,
@@ -929,24 +1024,20 @@ fn transaction_40_adversarial_network_sim_and_load() -> TestResult {
             incoming_wires.push(valid_wire.clone());
         }
 
-        let zero_amount = Transaction {
-            sender: wallet_array(&wallet_from_seed(seed.saturating_add(100_000)))?,
-            receiver: wallet_array(&wallet_from_seed(seed.saturating_add(150_000)))?,
-            amount: 0,
-            timestamp: VALID_STRUCTURAL_TIMESTAMP,
-        };
+        let zero_amount = fixture_transaction(
+            wallet_array(&wallet_from_seed(seed.saturating_add(100_000)))?,
+            wallet_array(&wallet_from_seed(seed.saturating_add(150_000)))?,
+            0,
+            VALID_STRUCTURAL_TIMESTAMP,
+        );
         incoming_wires.push(raw_wire(
             &zero_amount,
             "zero amount adversarial raw postcard encoding should succeed",
         )?);
 
         let same_wallet = wallet_array(&wallet_from_seed(seed.saturating_add(200_000)))?;
-        let same_wallet_tx = Transaction {
-            sender: same_wallet,
-            receiver: same_wallet,
-            amount: 1,
-            timestamp: VALID_STRUCTURAL_TIMESTAMP,
-        };
+        let same_wallet_tx =
+            fixture_transaction(same_wallet, same_wallet, 1, VALID_STRUCTURAL_TIMESTAMP);
         incoming_wires.push(raw_wire(
             &same_wallet_tx,
             "same wallet adversarial raw postcard encoding should succeed",
@@ -959,12 +1050,12 @@ fn transaction_40_adversarial_network_sim_and_load() -> TestResult {
             return Err("failed to mutate NUL sender byte".to_owned());
         }
 
-        let nul_sender_tx = Transaction {
-            sender: nul_sender,
-            receiver: wallet_array(&wallet_from_seed(seed.saturating_add(350_000)))?,
-            amount: 1,
-            timestamp: VALID_STRUCTURAL_TIMESTAMP,
-        };
+        let nul_sender_tx = fixture_transaction(
+            nul_sender,
+            wallet_array(&wallet_from_seed(seed.saturating_add(350_000)))?,
+            1,
+            VALID_STRUCTURAL_TIMESTAMP,
+        );
         incoming_wires.push(raw_wire(
             &nul_sender_tx,
             "NUL sender adversarial raw postcard encoding should succeed",
@@ -1024,11 +1115,11 @@ fn transaction_40_adversarial_network_sim_and_load() -> TestResult {
 
 #[test]
 fn transaction_41_accepts_full_hex_alphabet_wallets() -> TestResult {
-    let sender = format!("r{}", "0123456789abcdef".repeat(8));
+    let sender = fixture_wallet(&"0123456789abcdef".repeat(8));
     let receiver = format!("r{}", "fedcba9876543210".repeat(8));
 
     let tx = map_err_debug(
-        Transaction::new(sender.clone(), receiver.clone(), 101),
+        fixture_new(sender.clone(), receiver.clone(), 101),
         "full hex alphabet wallets should be accepted",
     )?;
 
@@ -1051,7 +1142,7 @@ fn transaction_42_rejects_missing_r_prefix_even_with_valid_length() -> TestResul
     let missing_prefix = "a".repeat(REMZAR_WALLET_LEN);
 
     require_tx_validation_error_contains(
-        Transaction::new(missing_prefix, wallet_with_repeated_hex('b'), 1),
+        fixture_new(missing_prefix, wallet_with_repeated_hex('b'), 1),
         "Wallet address is invalid or incomplete",
         "missing r prefix should fail canonical wallet validation",
     )
@@ -1068,7 +1159,7 @@ fn transaction_43_rejects_internal_space_in_wallet_body() -> TestResult {
     )?;
 
     require_tx_validation_error_contains(
-        Transaction::new(invalid_sender, wallet_with_repeated_hex('b'), 1),
+        fixture_new(invalid_sender, wallet_with_repeated_hex('b'), 1),
         "Wallet address is invalid or incomplete",
         "internal wallet body space should fail",
     )
@@ -1085,7 +1176,7 @@ fn transaction_44_rejects_internal_newline_in_wallet_body() -> TestResult {
     )?;
 
     require_tx_validation_error_contains(
-        Transaction::new(invalid_sender, wallet_with_repeated_hex('b'), 1),
+        fixture_new(invalid_sender, wallet_with_repeated_hex('b'), 1),
         "Wallet address is invalid or incomplete",
         "internal newline should fail",
     )
@@ -1097,7 +1188,7 @@ fn transaction_45_accepts_boundary_whitespace_after_trim() -> TestResult {
     let receiver = format!("\t{}\n", uppercase_wallet_with_repeated_hex('d'));
 
     let tx = map_err_debug(
-        Transaction::new(sender, receiver, 22),
+        fixture_new(sender, receiver, 22),
         "boundary whitespace should be trimmed and canonicalized",
     )?;
 
@@ -1126,7 +1217,7 @@ fn transaction_46_rejects_unicode_lookalike_prefix() -> TestResult {
     )?;
 
     require_tx_validation_error_contains(
-        Transaction::new(invalid_sender, wallet_with_repeated_hex('b'), 1),
+        fixture_new(invalid_sender, wallet_with_repeated_hex('b'), 1),
         "Wallet address is invalid or incomplete",
         "unicode lookalike prefix must not pass as ASCII r",
     )
@@ -1185,18 +1276,18 @@ fn transaction_50_id_changes_when_timestamp_changes() -> TestResult {
 
 #[test]
 fn transaction_51_id_changes_when_sender_changes() -> TestResult {
-    let first = Transaction {
-        sender: wallet_array(&wallet_from_seed(1))?,
-        receiver: wallet_array(&wallet_from_seed(2))?,
-        amount: 8,
-        timestamp: VALID_STRUCTURAL_TIMESTAMP,
-    };
-    let second = Transaction {
-        sender: wallet_array(&wallet_from_seed(3))?,
-        receiver: wallet_array(&wallet_from_seed(2))?,
-        amount: 8,
-        timestamp: VALID_STRUCTURAL_TIMESTAMP,
-    };
+    let first = fixture_transaction(
+        wallet_array(&wallet_from_seed(1))?,
+        wallet_array(&wallet_from_seed(2))?,
+        8,
+        VALID_STRUCTURAL_TIMESTAMP,
+    );
+    let second = fixture_transaction(
+        wallet_array(&wallet_from_seed(3))?,
+        wallet_array(&wallet_from_seed(2))?,
+        8,
+        VALID_STRUCTURAL_TIMESTAMP,
+    );
 
     let first_id = map_err_debug(first.id(), "first sender id should compute")?;
     let second_id = map_err_debug(second.id(), "second sender id should compute")?;
@@ -1208,18 +1299,18 @@ fn transaction_51_id_changes_when_sender_changes() -> TestResult {
 
 #[test]
 fn transaction_52_id_changes_when_receiver_changes() -> TestResult {
-    let first = Transaction {
-        sender: wallet_array(&wallet_from_seed(4))?,
-        receiver: wallet_array(&wallet_from_seed(5))?,
-        amount: 8,
-        timestamp: VALID_STRUCTURAL_TIMESTAMP,
-    };
-    let second = Transaction {
-        sender: wallet_array(&wallet_from_seed(4))?,
-        receiver: wallet_array(&wallet_from_seed(6))?,
-        amount: 8,
-        timestamp: VALID_STRUCTURAL_TIMESTAMP,
-    };
+    let first = fixture_transaction(
+        wallet_array(&wallet_from_seed(4))?,
+        wallet_array(&wallet_from_seed(5))?,
+        8,
+        VALID_STRUCTURAL_TIMESTAMP,
+    );
+    let second = fixture_transaction(
+        wallet_array(&wallet_from_seed(4))?,
+        wallet_array(&wallet_from_seed(6))?,
+        8,
+        VALID_STRUCTURAL_TIMESTAMP,
+    );
 
     let first_id = map_err_debug(first.id(), "first receiver id should compute")?;
     let second_id = map_err_debug(second.id(), "second receiver id should compute")?;
@@ -1231,7 +1322,7 @@ fn transaction_52_id_changes_when_receiver_changes() -> TestResult {
 
 #[test]
 fn transaction_53_roundtrips_max_amount_fixed_transaction() -> TestResult {
-    let tx = fixed_tx(u64::MAX, VALID_STRUCTURAL_TIMESTAMP)?;
+    let tx = fixed_tx(MAX_TRANSFER_AMOUNT, VALID_STRUCTURAL_TIMESTAMP)?;
     let bytes = map_err_debug(tx.serialize(), "max amount tx should serialize")?;
     let decoded = map_err_debug(
         Transaction::deserialize(&bytes),
@@ -1240,7 +1331,7 @@ fn transaction_53_roundtrips_max_amount_fixed_transaction() -> TestResult {
 
     require_equal(
         &decoded.amount,
-        &u64::MAX,
+        &MAX_TRANSFER_AMOUNT,
         "max amount should survive roundtrip",
     )?;
     require_equal(
@@ -1255,7 +1346,7 @@ fn transaction_53_roundtrips_max_amount_fixed_transaction() -> TestResult {
 #[test]
 fn transaction_54_new_from_remzar_converts_sub_one_remzar_vector() -> TestResult {
     let tx = map_err_debug(
-        Transaction::new_from_remzar(
+        fixture_new_from_remzar(
             wallet_with_repeated_hex('a'),
             wallet_with_repeated_hex('b'),
             0.99999999,
@@ -1275,7 +1366,7 @@ fn transaction_54_new_from_remzar_converts_sub_one_remzar_vector() -> TestResult
 #[test]
 fn transaction_55_new_from_remzar_converts_large_decimal_vector() -> TestResult {
     let tx = map_err_debug(
-        Transaction::new_from_remzar(
+        fixture_new_from_remzar(
             wallet_with_repeated_hex('a'),
             wallet_with_repeated_hex('b'),
             123_456.78901234,
@@ -1293,16 +1384,16 @@ fn transaction_55_new_from_remzar_converts_large_decimal_vector() -> TestResult 
 }
 
 #[test]
-fn transaction_56_new_from_remzar_accepts_largest_whole_precheck_boundary() -> TestResult {
-    let expected = 184_467_440_737_u64
+fn transaction_56_new_from_remzar_accepts_largest_whole_consensus_amount() -> TestResult {
+    let expected = 100_000_000_u64
         .checked_mul(UNIT_DIVISOR)
         .ok_or_else(|| "expected amount multiplication overflowed".to_owned())?;
 
     let tx = map_err_debug(
-        Transaction::new_from_remzar(
+        fixture_new_from_remzar(
             wallet_with_repeated_hex('a'),
             wallet_with_repeated_hex('b'),
-            184_467_440_737.0,
+            100_000_000.0,
         ),
         "largest whole precheck boundary should create transaction",
     )?;
@@ -1319,7 +1410,7 @@ fn transaction_56_new_from_remzar_accepts_largest_whole_precheck_boundary() -> T
 #[test]
 fn transaction_57_new_from_remzar_rejects_negative_infinity() -> TestResult {
     require_tx_validation_error_contains(
-        Transaction::new_from_remzar(
+        fixture_new_from_remzar(
             wallet_with_repeated_hex('a'),
             wallet_with_repeated_hex('b'),
             f64::NEG_INFINITY,
@@ -1332,7 +1423,7 @@ fn transaction_57_new_from_remzar_rejects_negative_infinity() -> TestResult {
 #[test]
 fn transaction_58_new_from_remzar_rejects_huge_finite_whole_part() -> TestResult {
     require_tx_validation_error_contains(
-        Transaction::new_from_remzar(
+        fixture_new_from_remzar(
             wallet_with_repeated_hex('a'),
             wallet_with_repeated_hex('b'),
             1_000_000_000_000.0,
@@ -1377,12 +1468,12 @@ fn transaction_60_amount_as_remzar_formats_whole_remzar() -> TestResult {
 
 #[test]
 fn transaction_61_deserialize_rejects_wrong_sender_prefix_wire() -> TestResult {
-    let tx = Transaction {
-        sender: wallet_array(&format!("x{}", "a".repeat(128)))?,
-        receiver: wallet_array(&wallet_with_repeated_hex('b'))?,
-        amount: 1,
-        timestamp: VALID_STRUCTURAL_TIMESTAMP,
-    };
+    let tx = fixture_transaction(
+        wallet_array(&format!("x{}", "a".repeat(128)))?,
+        wallet_array(&wallet_with_repeated_hex('b'))?,
+        1,
+        VALID_STRUCTURAL_TIMESTAMP,
+    );
 
     let bytes = raw_wire(
         &tx,
@@ -1398,12 +1489,12 @@ fn transaction_61_deserialize_rejects_wrong_sender_prefix_wire() -> TestResult {
 
 #[test]
 fn transaction_62_deserialize_rejects_wrong_receiver_prefix_wire() -> TestResult {
-    let tx = Transaction {
-        sender: wallet_array(&wallet_with_repeated_hex('a'))?,
-        receiver: wallet_array(&format!("x{}", "b".repeat(128)))?,
-        amount: 1,
-        timestamp: VALID_STRUCTURAL_TIMESTAMP,
-    };
+    let tx = fixture_transaction(
+        wallet_array(&wallet_with_repeated_hex('a'))?,
+        wallet_array(&format!("x{}", "b".repeat(128)))?,
+        1,
+        VALID_STRUCTURAL_TIMESTAMP,
+    );
 
     let bytes = raw_wire(
         &tx,
@@ -1419,12 +1510,12 @@ fn transaction_62_deserialize_rejects_wrong_receiver_prefix_wire() -> TestResult
 
 #[test]
 fn transaction_63_deserialize_rejects_sender_non_hex_wire() -> TestResult {
-    let tx = Transaction {
-        sender: wallet_array(&format!("r{}z", "a".repeat(127)))?,
-        receiver: wallet_array(&wallet_with_repeated_hex('b'))?,
-        amount: 1,
-        timestamp: VALID_STRUCTURAL_TIMESTAMP,
-    };
+    let tx = fixture_transaction(
+        wallet_array(&format!("r{}z", "a".repeat(127)))?,
+        wallet_array(&wallet_with_repeated_hex('b'))?,
+        1,
+        VALID_STRUCTURAL_TIMESTAMP,
+    );
 
     let bytes = raw_wire(&tx, "non-hex sender raw postcard encoding should succeed")?;
 
@@ -1437,12 +1528,12 @@ fn transaction_63_deserialize_rejects_sender_non_hex_wire() -> TestResult {
 
 #[test]
 fn transaction_64_deserialize_rejects_receiver_uppercase_wire() -> TestResult {
-    let tx = Transaction {
-        sender: wallet_array(&wallet_with_repeated_hex('a'))?,
-        receiver: wallet_array(&uppercase_wallet_with_repeated_hex('b'))?,
-        amount: 1,
-        timestamp: VALID_STRUCTURAL_TIMESTAMP,
-    };
+    let tx = fixture_transaction(
+        wallet_array(&wallet_with_repeated_hex('a'))?,
+        wallet_array(&uppercase_wallet_with_repeated_hex('b'))?,
+        1,
+        VALID_STRUCTURAL_TIMESTAMP,
+    );
 
     let bytes = raw_wire(
         &tx,
@@ -1465,12 +1556,12 @@ fn transaction_65_deserialize_rejects_receiver_nul_wire() -> TestResult {
         return Err("failed to mutate receiver byte".to_owned());
     }
 
-    let tx = Transaction {
-        sender: wallet_array(&wallet_with_repeated_hex('a'))?,
+    let tx = fixture_transaction(
+        wallet_array(&wallet_with_repeated_hex('a'))?,
         receiver,
-        amount: 1,
-        timestamp: VALID_STRUCTURAL_TIMESTAMP,
-    };
+        1,
+        VALID_STRUCTURAL_TIMESTAMP,
+    );
 
     let bytes = raw_wire(&tx, "NUL receiver raw postcard encoding should succeed")?;
 
@@ -1483,12 +1574,12 @@ fn transaction_65_deserialize_rejects_receiver_nul_wire() -> TestResult {
 
 #[test]
 fn transaction_66_validate_rejects_wrong_prefix_in_stored_receiver() -> TestResult {
-    let tx = Transaction {
-        sender: wallet_array(&wallet_with_repeated_hex('a'))?,
-        receiver: wallet_array(&format!("x{}", "b".repeat(128)))?,
-        amount: 1,
-        timestamp: VALID_STRUCTURAL_TIMESTAMP,
-    };
+    let tx = fixture_transaction(
+        wallet_array(&wallet_with_repeated_hex('a'))?,
+        wallet_array(&format!("x{}", "b".repeat(128)))?,
+        1,
+        VALID_STRUCTURAL_TIMESTAMP,
+    );
 
     require_unit_validation_error_contains(
         tx.validate(),
@@ -1509,12 +1600,12 @@ fn transaction_67_property_generated_fixed_transactions_have_unique_ids() -> Tes
             .checked_add(seed)
             .ok_or_else(|| "seed timestamp overflowed".to_owned())?;
 
-        let tx = Transaction {
-            sender: wallet_array(&wallet_from_seed(seed))?,
-            receiver: wallet_array(&wallet_from_seed(seed.saturating_add(100)))?,
+        let tx = fixture_transaction(
+            wallet_array(&wallet_from_seed(seed))?,
+            wallet_array(&wallet_from_seed(seed.saturating_add(100)))?,
             amount,
             timestamp,
-        };
+        );
 
         let id = map_err_debug(tx.id(), "generated fixed tx id should compute")?;
         require(
@@ -1541,7 +1632,7 @@ fn transaction_68_property_uppercase_boundary_inputs_canonicalize() -> TestResul
         let receiver_upper = receiver_lower.to_ascii_uppercase();
 
         let tx = map_err_debug(
-            Transaction::new(sender_upper, receiver_upper, 1),
+            fixture_new(sender_upper, receiver_upper, 1),
             "uppercase generated wallets should canonicalize",
         )?;
 
@@ -1569,7 +1660,7 @@ fn transaction_69_property_constructor_preserves_generated_micro_amounts() -> Te
 
     for amount in amounts {
         let tx = map_err_debug(
-            Transaction::new(
+            fixture_new(
                 wallet_with_repeated_hex('a'),
                 wallet_with_repeated_hex('b'),
                 amount,
@@ -1599,7 +1690,7 @@ fn transaction_70_property_whole_remzar_conversion_range() -> TestResult {
             .ok_or_else(|| "whole amount multiplication overflowed".to_owned())?;
 
         let tx = map_err_debug(
-            Transaction::new_from_remzar(
+            fixture_new_from_remzar(
                 wallet_with_repeated_hex('a'),
                 wallet_with_repeated_hex('b'),
                 amount_remzar,
@@ -1714,7 +1805,7 @@ fn transaction_75_adversarial_duplicate_flood_detected_by_id_set() -> TestResult
 
     for seed in 0_u64..32_u64 {
         let tx = map_err_debug(
-            Transaction::new(
+            fixture_new(
                 wallet_from_seed(seed),
                 wallet_from_seed(seed.saturating_add(500)),
                 seed.checked_add(1)
@@ -1776,14 +1867,14 @@ fn transaction_76_adversarial_malformed_wallet_wire_flood_rejected() -> TestResu
         }
 
         let invalid_sender = format!("r{invalid_body}z");
-        let tx = Transaction {
-            sender: wallet_array(&invalid_sender)?,
-            receiver: wallet_array(&wallet_from_seed(seed.saturating_add(10_000)))?,
-            amount: 1,
-            timestamp: VALID_STRUCTURAL_TIMESTAMP
+        let tx = fixture_transaction(
+            wallet_array(&invalid_sender)?,
+            wallet_array(&wallet_from_seed(seed.saturating_add(10_000)))?,
+            1,
+            VALID_STRUCTURAL_TIMESTAMP
                 .checked_add(seed)
                 .ok_or_else(|| "malformed wallet timestamp overflowed".to_owned())?,
-        };
+        );
 
         let wire = raw_wire(&tx, "malformed wallet raw postcard encoding should succeed")?;
 
@@ -1810,7 +1901,7 @@ fn transaction_77_load_serializes_many_valid_transactions_with_unique_ids() -> T
 
     for seed in 0_u64..512_u64 {
         let tx = map_err_debug(
-            Transaction::new(
+            fixture_new(
                 wallet_from_seed(seed),
                 wallet_from_seed(seed.saturating_add(100_000)),
                 seed.checked_add(1)
@@ -1840,7 +1931,7 @@ fn transaction_78_load_deserializes_many_valid_wires() -> TestResult {
 
     for seed in 0_u64..512_u64 {
         let tx = map_err_debug(
-            Transaction::new(
+            fixture_new(
                 wallet_from_seed(seed),
                 wallet_from_seed(seed.saturating_add(200_000)),
                 seed.checked_add(1)
@@ -1884,7 +1975,7 @@ fn transaction_79_adversarial_reversed_order_network_batch_counts_valid_and_inva
 
     for seed in 0_u64..40_u64 {
         let valid = map_err_debug(
-            Transaction::new(
+            fixture_new(
                 wallet_from_seed(seed),
                 wallet_from_seed(seed.saturating_add(300_000)),
                 seed.checked_add(1)
@@ -1897,14 +1988,14 @@ fn transaction_79_adversarial_reversed_order_network_batch_counts_valid_and_inva
             "valid network tx should serialize",
         )?);
 
-        let invalid_zero = Transaction {
-            sender: wallet_array(&wallet_from_seed(seed.saturating_add(400_000)))?,
-            receiver: wallet_array(&wallet_from_seed(seed.saturating_add(500_000)))?,
-            amount: 0,
-            timestamp: VALID_STRUCTURAL_TIMESTAMP
+        let invalid_zero = fixture_transaction(
+            wallet_array(&wallet_from_seed(seed.saturating_add(400_000)))?,
+            wallet_array(&wallet_from_seed(seed.saturating_add(500_000)))?,
+            0,
+            VALID_STRUCTURAL_TIMESTAMP
                 .checked_add(seed)
                 .ok_or_else(|| "invalid zero timestamp overflowed".to_owned())?,
-        };
+        );
         wires.push(raw_wire(
             &invalid_zero,
             "invalid zero network raw postcard encoding should succeed",
@@ -1951,7 +2042,7 @@ fn transaction_80_mixed_adversarial_load_accepts_only_valid_unique_transactions(
 
     for seed in 0_u64..96_u64 {
         let valid = map_err_debug(
-            Transaction::new(
+            fixture_new(
                 wallet_from_seed(seed),
                 wallet_from_seed(seed.saturating_add(600_000)),
                 seed.checked_add(1)
@@ -1967,14 +2058,14 @@ fn transaction_80_mixed_adversarial_load_accepts_only_valid_unique_transactions(
         }
 
         let same_wallet = wallet_array(&wallet_from_seed(seed.saturating_add(700_000)))?;
-        let invalid_same = Transaction {
-            sender: same_wallet,
-            receiver: same_wallet,
-            amount: 1,
-            timestamp: VALID_STRUCTURAL_TIMESTAMP
+        let invalid_same = fixture_transaction(
+            same_wallet,
+            same_wallet,
+            1,
+            VALID_STRUCTURAL_TIMESTAMP
                 .checked_add(seed)
                 .ok_or_else(|| "invalid same-wallet timestamp overflowed".to_owned())?,
-        };
+        );
         wires.push(raw_wire(
             &invalid_same,
             "mixed load same-wallet raw postcard encoding should succeed",
@@ -2034,7 +2125,7 @@ fn transaction_80_mixed_adversarial_load_accepts_only_valid_unique_transactions(
 
 #[test]
 fn transaction_81_vector_accepts_all_lowercase_hex_digits_in_wallet_body() -> TestResult {
-    let sender = format!("r{}", "0123456789abcdef".repeat(8));
+    let sender = fixture_wallet(&"0123456789abcdef".repeat(8));
     let receiver = format!("r{}", "fedcba9876543210".repeat(8));
 
     require_equal(
@@ -2049,7 +2140,7 @@ fn transaction_81_vector_accepts_all_lowercase_hex_digits_in_wallet_body() -> Te
     )?;
 
     let tx = map_err_debug(
-        Transaction::new(sender.clone(), receiver.clone(), 1),
+        fixture_new(sender.clone(), receiver.clone(), 1),
         "all lowercase hex digits should be accepted",
     )?;
 
@@ -2081,7 +2172,7 @@ fn transaction_82_vector_rejects_invalid_ascii_wallet_body_chars() -> TestResult
         )?;
 
         require_any_error(
-            Transaction::new(invalid_sender, wallet_with_repeated_hex('b'), 1),
+            fixture_new(invalid_sender, wallet_with_repeated_hex('b'), 1),
             "invalid ASCII wallet body char should be rejected",
         )?;
     }
@@ -2102,7 +2193,7 @@ fn transaction_83_vector_rejects_sender_length_boundaries() -> TestResult {
         )?;
 
         require_tx_validation_error_contains(
-            Transaction::new(sender, wallet_with_repeated_hex('b'), 1),
+            fixture_new(sender, wallet_with_repeated_hex('b'), 1),
             "Invalid address length",
             "sender length boundary should be rejected",
         )?;
@@ -2124,7 +2215,7 @@ fn transaction_84_vector_rejects_receiver_length_boundaries() -> TestResult {
         )?;
 
         require_tx_validation_error_contains(
-            Transaction::new(wallet_with_repeated_hex('a'), receiver, 1),
+            fixture_new(wallet_with_repeated_hex('a'), receiver, 1),
             "Invalid address length",
             "receiver length boundary should be rejected",
         )?;
@@ -2148,7 +2239,7 @@ fn transaction_85_vector_micro_amount_boundaries_roundtrip() -> TestResult {
         UNIT_DIVISOR,
         unit_plus_one,
         10_000_000_000_000_000_u64,
-        u64::MAX,
+        MAX_TRANSFER_AMOUNT - 1,
     ];
 
     for amount in amounts {
@@ -2191,7 +2282,7 @@ fn transaction_86_vector_remzar_fraction_boundaries() -> TestResult {
 
     for (amount_remzar, expected_micro) in cases {
         let tx = map_err_debug(
-            Transaction::new_from_remzar(
+            fixture_new_from_remzar(
                 wallet_with_repeated_hex('a'),
                 wallet_with_repeated_hex('b'),
                 amount_remzar,
@@ -2222,7 +2313,7 @@ fn transaction_87_vector_remzar_decimal_rounding_boundaries() -> TestResult {
 
     for (amount_remzar, expected_micro) in cases {
         let tx = map_err_debug(
-            Transaction::new_from_remzar(
+            fixture_new_from_remzar(
                 wallet_with_repeated_hex('a'),
                 wallet_with_repeated_hex('b'),
                 amount_remzar,
@@ -2254,7 +2345,7 @@ fn transaction_88_vector_rejects_non_positive_remzar_values() -> TestResult {
 
     for amount in invalid_amounts {
         require_tx_validation_error_contains(
-            Transaction::new_from_remzar(
+            fixture_new_from_remzar(
                 wallet_with_repeated_hex('a'),
                 wallet_with_repeated_hex('b'),
                 amount,
@@ -2269,17 +2360,17 @@ fn transaction_88_vector_rejects_non_positive_remzar_values() -> TestResult {
 
 #[test]
 fn transaction_89_vector_rejects_non_finite_remzar_values() -> TestResult {
-    let nan_result = Transaction::new_from_remzar(
+    let nan_result = fixture_new_from_remzar(
         wallet_with_repeated_hex('a'),
         wallet_with_repeated_hex('b'),
         f64::NAN,
     );
-    let inf_result = Transaction::new_from_remzar(
+    let inf_result = fixture_new_from_remzar(
         wallet_with_repeated_hex('a'),
         wallet_with_repeated_hex('b'),
         f64::INFINITY,
     );
-    let neg_inf_result = Transaction::new_from_remzar(
+    let neg_inf_result = fixture_new_from_remzar(
         wallet_with_repeated_hex('a'),
         wallet_with_repeated_hex('b'),
         f64::NEG_INFINITY,
@@ -2311,7 +2402,7 @@ fn transaction_90_edge_constructor_rejects_same_wallet_with_different_outer_whit
     let receiver = format!("\n{}\t", wallet_with_repeated_hex('a'));
 
     require_tx_validation_error_contains(
-        Transaction::new(sender, receiver, 1),
+        fixture_new(sender, receiver, 1),
         "Sender and receiver cannot be the same",
         "same wallet after trimming should be rejected",
     )
@@ -2320,7 +2411,7 @@ fn transaction_90_edge_constructor_rejects_same_wallet_with_different_outer_whit
 #[test]
 fn transaction_91_edge_constructor_rejects_same_wallet_with_different_case() -> TestResult {
     require_tx_validation_error_contains(
-        Transaction::new(
+        fixture_new(
             uppercase_wallet_with_repeated_hex('c'),
             wallet_with_repeated_hex('c'),
             1,
@@ -2333,12 +2424,7 @@ fn transaction_91_edge_constructor_rejects_same_wallet_with_different_case() -> 
 #[test]
 fn transaction_92_edge_validate_rejects_same_wallet_arrays_with_max_amount() -> TestResult {
     let wallet = wallet_array(&wallet_with_repeated_hex('d'))?;
-    let tx = Transaction {
-        sender: wallet,
-        receiver: wallet,
-        amount: u64::MAX,
-        timestamp: u64::MAX,
-    };
+    let tx = fixture_transaction(wallet, wallet, u64::MAX, u64::MAX);
 
     require_unit_validation_error_contains(
         tx.validate(),
@@ -2349,12 +2435,12 @@ fn transaction_92_edge_validate_rejects_same_wallet_arrays_with_max_amount() -> 
 
 #[test]
 fn transaction_93_edge_deserialize_rejects_zero_amount_wire() -> TestResult {
-    let tx = Transaction {
-        sender: wallet_array(&wallet_with_repeated_hex('a'))?,
-        receiver: wallet_array(&wallet_with_repeated_hex('b'))?,
-        amount: 0,
-        timestamp: VALID_STRUCTURAL_TIMESTAMP,
-    };
+    let tx = fixture_transaction(
+        wallet_array(&wallet_with_repeated_hex('a'))?,
+        wallet_array(&wallet_with_repeated_hex('b'))?,
+        0,
+        VALID_STRUCTURAL_TIMESTAMP,
+    );
 
     let bytes = raw_wire(&tx, "zero amount raw postcard encoding should succeed")?;
 
@@ -2414,18 +2500,18 @@ fn transaction_96_edge_id_stable_after_serialization_roundtrip() -> TestResult {
 
 #[test]
 fn transaction_97_edge_id_changes_for_reversed_sender_receiver() -> TestResult {
-    let forward = Transaction {
-        sender: wallet_array(&wallet_with_repeated_hex('a'))?,
-        receiver: wallet_array(&wallet_with_repeated_hex('b'))?,
-        amount: 1,
-        timestamp: VALID_STRUCTURAL_TIMESTAMP,
-    };
-    let reversed = Transaction {
-        sender: wallet_array(&wallet_with_repeated_hex('b'))?,
-        receiver: wallet_array(&wallet_with_repeated_hex('a'))?,
-        amount: 1,
-        timestamp: VALID_STRUCTURAL_TIMESTAMP,
-    };
+    let forward = fixture_transaction(
+        wallet_array(&wallet_with_repeated_hex('a'))?,
+        wallet_array(&wallet_with_repeated_hex('b'))?,
+        1,
+        VALID_STRUCTURAL_TIMESTAMP,
+    );
+    let reversed = fixture_transaction(
+        wallet_array(&wallet_with_repeated_hex('b'))?,
+        wallet_array(&wallet_with_repeated_hex('a'))?,
+        1,
+        VALID_STRUCTURAL_TIMESTAMP,
+    );
 
     let forward_id = map_err_debug(forward.id(), "forward id should compute")?;
     let reversed_id = map_err_debug(reversed.id(), "reversed id should compute")?;
@@ -2452,7 +2538,7 @@ fn transaction_98_vector_generated_wallet_pairs_do_not_alias() -> TestResult {
         )?;
 
         let tx = map_err_debug(
-            Transaction::new(sender.clone(), receiver.clone(), 1),
+            fixture_new(sender.clone(), receiver.clone(), 1),
             "generated adjacent wallet pair should create transaction",
         )?;
 
@@ -2481,16 +2567,20 @@ fn transaction_99_vector_id_length_and_charset_for_many_fixed_txs() -> TestResul
             .checked_add(seed)
             .ok_or_else(|| "timestamp seed overflowed".to_owned())?;
 
-        let tx = Transaction {
-            sender: wallet_array(&wallet_from_seed(seed))?,
-            receiver: wallet_array(&wallet_from_seed(seed.saturating_add(999)))?,
+        let tx = fixture_transaction(
+            wallet_array(&wallet_from_seed(seed))?,
+            wallet_array(&wallet_from_seed(seed.saturating_add(999)))?,
             amount,
             timestamp,
-        };
+        );
 
         let id = map_err_debug(tx.id(), "generated fixed tx id should compute")?;
 
-        require_equal(&id.len(), &64_usize, "generated id should be 64 hex chars")?;
+        require_equal(
+            &id.len(),
+            &128_usize,
+            "generated id should be 128 hex chars",
+        )?;
         require(
             lower_hex_string(&id),
             "generated id should use lowercase hex chars only",
@@ -2501,15 +2591,15 @@ fn transaction_99_vector_id_length_and_charset_for_many_fixed_txs() -> TestResul
 }
 
 #[test]
-fn transaction_100_vector_serialized_size_reflects_postcard_varint_encoding() -> TestResult {
+fn transaction_100_vector_serialized_size_uses_fixed_width_amount_encoding() -> TestResult {
     let small = fixed_tx(1, VALID_STRUCTURAL_TIMESTAMP)?;
-    let large = fixed_tx(u64::MAX, VALID_STRUCTURAL_TIMESTAMP)?;
-    let same_width_different_wallets = Transaction {
-        sender: wallet_array(&wallet_from_seed(1))?,
-        receiver: wallet_array(&wallet_from_seed(2))?,
-        amount: 1,
-        timestamp: VALID_STRUCTURAL_TIMESTAMP,
-    };
+    let large = fixed_tx(MAX_TRANSFER_AMOUNT, VALID_STRUCTURAL_TIMESTAMP)?;
+    let same_width_different_wallets = fixture_transaction(
+        wallet_array(&wallet_from_seed(1))?,
+        wallet_array(&wallet_from_seed(2))?,
+        1,
+        VALID_STRUCTURAL_TIMESTAMP,
+    );
 
     let small_bytes = map_err_debug(small.serialize(), "small tx should serialize")?;
     let large_bytes = map_err_debug(large.serialize(), "large tx should serialize")?;
@@ -2519,8 +2609,8 @@ fn transaction_100_vector_serialized_size_reflects_postcard_varint_encoding() ->
     )?;
 
     require(
-        large_bytes.len() > small_bytes.len(),
-        "postcard varint encoding should make u64::MAX transaction larger than small u64 transaction",
+        large_bytes.len() == small_bytes.len(),
+        "fixed-width encoding should preserve size across valid amounts",
     )?;
     require_equal(
         &small_bytes.len(),

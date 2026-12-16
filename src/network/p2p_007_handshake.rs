@@ -332,16 +332,13 @@ impl Codec for VersionCodec {
     type Request = VersionInfo;
     type Response = VersionInfo;
 
-    fn read_request<'a, 'b, 'c, 'd, R>(
-        &'a mut self,
-        _: &'b Self::Protocol,
-        io: &'c mut R,
-    ) -> Pin<Box<dyn Future<Output = std::io::Result<Self::Request>> + Send + 'd>>
+    fn read_request<R>(
+        &mut self,
+        _: &Self::Protocol,
+        io: &mut R,
+    ) -> impl Future<Output = std::io::Result<Self::Request>> + Send
     where
-        R: AsyncRead + Unpin + Send + 'd,
-        'a: 'd,
-        'b: 'd,
-        'c: 'd,
+        R: AsyncRead + Unpin + Send,
     {
         Box::pin(async move {
             let v: VersionInfo = boxed_read_with_cap(io, VERSION_MAX_WIRE_BYTES).await?;
@@ -350,46 +347,37 @@ impl Codec for VersionCodec {
         })
     }
 
-    fn read_response<'a, 'b, 'c, 'd, R>(
-        &'a mut self,
-        p: &'b Self::Protocol,
-        io: &'c mut R,
-    ) -> Pin<Box<dyn Future<Output = std::io::Result<Self::Response>> + Send + 'd>>
+    fn read_response<R>(
+        &mut self,
+        p: &Self::Protocol,
+        io: &mut R,
+    ) -> impl Future<Output = std::io::Result<Self::Response>> + Send
     where
-        R: AsyncRead + Unpin + Send + 'd,
-        'a: 'd,
-        'b: 'd,
-        'c: 'd,
+        R: AsyncRead + Unpin + Send,
     {
         self.read_request(p, io)
     }
 
-    fn write_request<'a, 'b, 'c, 'd, W>(
-        &'a mut self,
-        _: &'b Self::Protocol,
-        io: &'c mut W,
+    fn write_request<W>(
+        &mut self,
+        _: &Self::Protocol,
+        io: &mut W,
         req: Self::Request,
-    ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'd>>
+    ) -> impl Future<Output = std::io::Result<()>> + Send
     where
-        W: AsyncWrite + Unpin + Send + 'd,
-        'a: 'd,
-        'b: 'd,
-        'c: 'd,
+        W: AsyncWrite + Unpin + Send,
     {
         boxed_write_with_cap(io, req, VERSION_MAX_WIRE_BYTES)
     }
 
-    fn write_response<'a, 'b, 'c, 'd, W>(
-        &'a mut self,
-        p: &'b Self::Protocol,
-        io: &'c mut W,
+    fn write_response<W>(
+        &mut self,
+        p: &Self::Protocol,
+        io: &mut W,
         rsp: Self::Response,
-    ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'd>>
+    ) -> impl Future<Output = std::io::Result<()>> + Send
     where
-        W: AsyncWrite + Unpin + Send + 'd,
-        'a: 'd,
-        'b: 'd,
-        'c: 'd,
+        W: AsyncWrite + Unpin + Send,
     {
         self.write_request(p, io, rsp)
     }
@@ -416,16 +404,13 @@ impl Codec for PqCodec {
     type Request = PqHandshakeRequest;
     type Response = PqHandshakeResponse;
 
-    fn read_request<'a, 'b, 'c, 'd, R>(
-        &'a mut self,
-        _: &'b Self::Protocol,
-        io: &'c mut R,
-    ) -> Pin<Box<dyn Future<Output = std::io::Result<Self::Request>> + Send + 'd>>
+    fn read_request<R>(
+        &mut self,
+        _: &Self::Protocol,
+        io: &mut R,
+    ) -> impl Future<Output = std::io::Result<Self::Request>> + Send
     where
-        R: AsyncRead + Unpin + Send + 'd,
-        'a: 'd,
-        'b: 'd,
-        'c: 'd,
+        R: AsyncRead + Unpin + Send,
     {
         Box::pin(async move {
             let req: PqHandshakeRequest =
@@ -435,16 +420,13 @@ impl Codec for PqCodec {
         })
     }
 
-    fn read_response<'a, 'b, 'c, 'd, R>(
-        &'a mut self,
-        _: &'b Self::Protocol,
-        io: &'c mut R,
-    ) -> Pin<Box<dyn Future<Output = std::io::Result<Self::Response>> + Send + 'd>>
+    fn read_response<R>(
+        &mut self,
+        _: &Self::Protocol,
+        io: &mut R,
+    ) -> impl Future<Output = std::io::Result<Self::Response>> + Send
     where
-        R: AsyncRead + Unpin + Send + 'd,
-        'a: 'd,
-        'b: 'd,
-        'c: 'd,
+        R: AsyncRead + Unpin + Send,
     {
         Box::pin(async move {
             let rsp: PqHandshakeResponse =
@@ -454,32 +436,26 @@ impl Codec for PqCodec {
         })
     }
 
-    fn write_request<'a, 'b, 'c, 'd, W>(
-        &'a mut self,
-        _: &'b Self::Protocol,
-        io: &'c mut W,
+    fn write_request<W>(
+        &mut self,
+        _: &Self::Protocol,
+        io: &mut W,
         req: Self::Request,
-    ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'd>>
+    ) -> impl Future<Output = std::io::Result<()>> + Send
     where
-        W: AsyncWrite + Unpin + Send + 'd,
-        'a: 'd,
-        'b: 'd,
-        'c: 'd,
+        W: AsyncWrite + Unpin + Send,
     {
         boxed_write_with_cap(io, req, PQ_HANDSHAKE_MAX_WIRE_BYTES)
     }
 
-    fn write_response<'a, 'b, 'c, 'd, W>(
-        &'a mut self,
-        _: &'b Self::Protocol,
-        io: &'c mut W,
+    fn write_response<W>(
+        &mut self,
+        _: &Self::Protocol,
+        io: &mut W,
         rsp: Self::Response,
-    ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'd>>
+    ) -> impl Future<Output = std::io::Result<()>> + Send
     where
-        W: AsyncWrite + Unpin + Send + 'd,
-        'a: 'd,
-        'b: 'd,
-        'c: 'd,
+        W: AsyncWrite + Unpin + Send,
     {
         boxed_write_with_cap(io, rsp, PQ_HANDSHAKE_MAX_WIRE_BYTES)
     }

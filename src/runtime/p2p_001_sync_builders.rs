@@ -72,6 +72,9 @@ pub(super) const MAX_PENDING_BATCHES: usize = 512;
 pub(super) const MAX_BLOCK_QUEUE: usize = 1024;
 pub(super) const MAX_BATCH_QUEUE: usize = 1024;
 
+/// Bound retained competing tips without silently evicting active recovery work.
+pub(super) const MAX_PENDING_REORG_TIPS: usize = 128;
+
 pub(super) const MAX_HEIGHT_POLL_PEERS: usize = 128;
 pub(super) const MAX_AUTODIAL_PEERS_PER_TICK: usize = 32;
 pub(super) const MAX_AUTODIAL_ADDRS_PER_PEER: usize = 3;
@@ -165,12 +168,27 @@ fn kad_ready_addrs_bounded(addrs: &[Multiaddr]) -> Vec<Multiaddr> {
 // Pending sync request tracking types
 // ────────────────────────────────────────────────
 
+/// Batch identity includes its branch. `None` denotes canonical-by-height sync;
+/// `Some(hash)` denotes a batch owned by that exact competing block.
+pub type BatchRequestKey = (u64, Option<RemzarHashBytes>);
+
+/// Used for both in-flight requests and queued retries so branch identity survives
+/// a timeout, disconnect, or deferred send.
 #[derive(Debug, Clone)]
 pub struct PendingBatchRequest {
     pub peer: PeerId,
     pub idx: u64,
     pub retries_left: u8,
     pub expected_block_hash: Option<RemzarHashBytes>,
+}
+
+/// A competing tip to reconsider after its replacement batches arrive.
+/// The containing map is keyed by the original tip hash, not by batch height.
+#[derive(Debug, Clone)]
+pub(super) struct PendingReorgTip {
+    pub(super) peer: PeerId,
+    pub(super) height: u64,
+    pub(super) next_attempt_at: Instant,
 }
 
 // ────────────────────────────────────────────────
@@ -199,11 +217,16 @@ pub struct P2pSync {
     pub pending_blocks: HashMap<OutboundRequestId, (PeerId, u64, u8)>,
     pub pending_batches: HashMap<OutboundRequestId, PendingBatchRequest>,
     pub block_queue: VecDeque<(PeerId, u64, u8)>,
-    pub batch_queue: VecDeque<(PeerId, u64, u8)>,
+    pub batch_queue: VecDeque<PendingBatchRequest>,
 
     // Reservation tracking
     pub(crate) reserved_block_indices: HashSet<u64>,
-    pub(crate) reserved_batch_indices: HashSet<u64>,
+    /// Reserve canonical and competing batches independently at the same height.
+    pub(crate) reserved_batch_requests: HashSet<BatchRequestKey>,
+
+    /// Retained until applied, superseded, or explicitly rejected by fork handling.
+    /// Missing batches and peer disconnects must not silently discard these tips.
+    pub(super) pending_reorg_tips: HashMap<RemzarHashBytes, PendingReorgTip>,
 
     pub tried_genesis: bool,
     pub expected_genesis_hash: Option<String>,
@@ -277,7 +300,8 @@ impl P2pSync {
             batch_queue: VecDeque::new(),
 
             reserved_block_indices: HashSet::new(),
-            reserved_batch_indices: HashSet::new(),
+            reserved_batch_requests: HashSet::new(),
+            pending_reorg_tips: HashMap::new(),
 
             expected_genesis_hash,
             tried_genesis: false,
@@ -313,6 +337,49 @@ impl P2pSync {
         s.update_sync_pointers();
         s.update_sync_state();
         s
+    }
+
+    /// Remember the original competing tip before issuing hydration requests.
+    /// Repeated advertisements update the source without resetting retry pacing.
+    /// At capacity, existing recovery work is preserved and admission fails visibly.
+    pub(super) fn remember_reorg_tip(
+        &mut self,
+        peer: PeerId,
+        height: u64,
+        hash: RemzarHashBytes,
+    ) -> bool {
+        if let Some(pending) = self.pending_reorg_tips.get_mut(&hash) {
+            if pending.height != height {
+                tracing::warn!(
+                    "[REORG][TRACK] inconsistent height for tip {}: stored={} received={}",
+                    hex::encode(hash),
+                    pending.height,
+                    height,
+                );
+                return false;
+            }
+            pending.peer = peer;
+            return true;
+        }
+        if self.pending_reorg_tips.len() >= MAX_PENDING_REORG_TIPS {
+            tracing::warn!(
+                "[REORG][TRACK] capacity reached; deferred admission height={} hash={}",
+                height,
+                hex::encode(hash),
+            );
+            return false;
+        }
+        self.pending_reorg_tips.insert(
+            hash,
+            PendingReorgTip {
+                peer,
+                height,
+                next_attempt_at: Instant::now(),
+            },
+        );
+        self.syncing = true;
+        self.has_synced = false;
+        true
     }
 
     // ────────────────────────────────────────────────
@@ -602,7 +669,8 @@ impl P2pSync {
             || !self.batch_queue.is_empty()
             || !self.pending_batches.is_empty()
             || !self.reserved_block_indices.is_empty()
-            || !self.reserved_batch_indices.is_empty()
+            || !self.reserved_batch_requests.is_empty()
+            || !self.pending_reorg_tips.is_empty()
     }
 
     /// Background sync bookkeeping still exists and is useful, but it must not
@@ -705,7 +773,8 @@ impl P2pSync {
         let at_tip = local_tip >= target;
 
         // Participation-readiness:
-        self.has_synced = block0_ok && at_tip;
+        // Reaching an advertised height does not resolve a competing branch.
+        self.has_synced = block0_ok && at_tip && self.pending_reorg_tips.is_empty();
 
         // Transport / scheduler activity:
         self.syncing = !block0_ok || !at_tip || has_background_sync_work;

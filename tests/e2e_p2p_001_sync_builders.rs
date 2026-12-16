@@ -1,6 +1,7 @@
 #![cfg(test)]
 #![deny(unsafe_code)]
 
+// Integration tests for builder state using real database-backed P2pSync objects.
 use libp2p::{PeerId, identity};
 use remzar::{
     blockchain::{mempool::MemPool, transaction_005_tx_account_tree::AccountModelTree},
@@ -135,9 +136,10 @@ fn assert_clean_initial_core_state(sync: &P2pSync) {
     assert!(sync.last_synced_hash().is_none());
 }
 
+// Test-only cleanup: does not exercise production reservation/reorg recovery.
 fn cleanup_peer_public_backlog(sync: &mut P2pSync, peer: &PeerId) {
     sync.block_queue.retain(|(p, _, _)| p != peer);
-    sync.batch_queue.retain(|(p, _, _)| p != peer);
+    sync.batch_queue.retain(|request| &request.peer != peer);
     sync.clear_pq_peer_state(peer);
 }
 
@@ -167,8 +169,12 @@ fn push_block_backlog(sync: &mut P2pSync, peer: PeerId, start: u64, count: u64, 
 
 fn push_batch_backlog(sync: &mut P2pSync, peer: PeerId, start: u64, count: u64, retries: u8) {
     for offset in 0..count {
-        sync.batch_queue
-            .push_back((peer, start.saturating_add(offset), retries));
+        sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx: start.saturating_add(offset),
+            retries_left: retries,
+            expected_block_hash: None,
+        });
     }
 }
 
@@ -191,17 +197,18 @@ fn drain_block_queue_with_retry_budget(sync: &mut P2pSync, max_steps: usize) -> 
     steps
 }
 
+// Test-only retry simulation: move the whole request to preserve branch identity.
 fn drain_batch_queue_with_retry_budget(sync: &mut P2pSync, max_steps: usize) -> usize {
     let mut steps = 0usize;
 
     while steps < max_steps {
-        let Some((peer, idx, retries_left)) = sync.batch_queue.pop_front() else {
+        let Some(mut request) = sync.batch_queue.pop_front() else {
             break;
         };
 
-        if retries_left > 0 {
-            sync.batch_queue
-                .push_back((peer, idx, retries_left.saturating_sub(1)));
+        if request.retries_left > 0 {
+            request.retries_left = request.retries_left.saturating_sub(1);
+            sync.batch_queue.push_back(request);
         }
 
         steps = steps.saturating_add(1);
@@ -368,7 +375,12 @@ async fn e2e_08_interleaved_block_and_batch_queues_preserve_fifo_order() -> Test
 
     for index in 0u64..10u64 {
         harness.sync.block_queue.push_back((peer, index, 3));
-        harness.sync.batch_queue.push_back((peer, index + 100, 2));
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx: index + 100,
+            retries_left: 2,
+            expected_block_hash: None,
+        });
     }
 
     for expected in 0u64..10u64 {
@@ -378,16 +390,18 @@ async fn e2e_08_interleaved_block_and_batch_queues_preserve_fifo_order() -> Test
             .pop_front()
             .ok_or_else(|| "missing block queue item".to_string())?;
 
-        let (_, batch_idx, batch_retry) = harness
+        let batch_request = harness
             .sync
             .batch_queue
             .pop_front()
             .ok_or_else(|| "missing batch queue item".to_string())?;
 
         assert_eq!(block_idx, expected);
-        assert_eq!(batch_idx, expected + 100);
+        assert_eq!(batch_request.idx, expected + 100);
+        assert_eq!(batch_request.peer, peer);
+        assert!(batch_request.expected_block_hash.is_none());
         assert_eq!(block_retry, 3);
-        assert_eq!(batch_retry, 2);
+        assert_eq!(batch_request.retries_left, 2);
     }
 
     assert!(!harness.sync.has_background_sync_work());
@@ -429,7 +443,7 @@ async fn e2e_09_disconnect_cleanup_removes_only_the_disconnected_peer_backlog() 
             .sync
             .batch_queue
             .iter()
-            .all(|(peer, _, _)| *peer == good_peer)
+            .all(|request| request.peer == good_peer)
     );
 
     Ok(())
@@ -446,8 +460,8 @@ async fn e2e_10_retry_budget_drain_eventually_clears_block_and_batch_backlogs() 
     let block_steps = drain_block_queue_with_retry_budget(&mut harness.sync, 32);
     let batch_steps = drain_batch_queue_with_retry_budget(&mut harness.sync, 32);
 
-    assert!(block_steps > 4);
-    assert!(batch_steps > 4);
+    assert_eq!(block_steps, 12);
+    assert_eq!(batch_steps, 12);
     assert!(harness.sync.block_queue.is_empty());
     assert!(harness.sync.batch_queue.is_empty());
     assert!(!harness.sync.has_background_sync_work());
@@ -606,7 +620,12 @@ async fn e2e_18_alternating_delay_queue_push_and_clear_cycles_do_not_leave_backg
         sleep(Duration::from_millis(1)).await;
 
         harness.sync.block_queue.push_back((peer, cycle, 3));
-        harness.sync.batch_queue.push_back((peer, cycle, 2));
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx: cycle,
+            retries_left: 2,
+            expected_block_hash: None,
+        });
         assert!(harness.sync.has_background_sync_work());
 
         sleep(Duration::from_millis(1)).await;
@@ -955,15 +974,30 @@ async fn e2e_31_mixed_retry_budget_eventually_drains_without_losing_fifo_safety(
     harness.sync.block_queue.push_back((peer, 2, 1));
     harness.sync.block_queue.push_back((peer, 3, 2));
 
-    harness.sync.batch_queue.push_back((peer, 11, 0));
-    harness.sync.batch_queue.push_back((peer, 12, 1));
-    harness.sync.batch_queue.push_back((peer, 13, 2));
+    harness.sync.batch_queue.push_back(PendingBatchRequest {
+        peer,
+        idx: 11,
+        retries_left: 0,
+        expected_block_hash: None,
+    });
+    harness.sync.batch_queue.push_back(PendingBatchRequest {
+        peer,
+        idx: 12,
+        retries_left: 1,
+        expected_block_hash: None,
+    });
+    harness.sync.batch_queue.push_back(PendingBatchRequest {
+        peer,
+        idx: 13,
+        retries_left: 2,
+        expected_block_hash: None,
+    });
 
     let block_steps = drain_block_queue_with_retry_budget(&mut harness.sync, 16);
     let batch_steps = drain_batch_queue_with_retry_budget(&mut harness.sync, 16);
 
-    assert!(block_steps >= 3);
-    assert!(batch_steps >= 3);
+    assert_eq!(block_steps, 6);
+    assert_eq!(batch_steps, 6);
     assert!(harness.sync.block_queue.is_empty());
     assert!(harness.sync.batch_queue.is_empty());
 
@@ -1262,7 +1296,7 @@ async fn e2e_44_multi_peer_backlog_cleanup_removes_middle_peer_only() -> TestRes
             .sync
             .batch_queue
             .iter()
-            .all(|(peer, _, _)| *peer == first || *peer == third)
+            .all(|request| request.peer == first || request.peer == third)
     );
 
     Ok(())
@@ -1490,5 +1524,125 @@ async fn e2e_50_five_node_core_mesh_disconnect_reconnect_and_backlog_convergence
         assert!(nodes[index].sync.is_syncing());
     }
 
+    Ok(())
+}
+
+// This regression checks the test retry simulator, not the production sender.
+#[tokio::test]
+async fn e2e_51_retry_simulation_preserves_same_height_branch_identity() -> TestResult {
+    let mut harness = build_sync_harness("e2e_51")?;
+    let peer = test_peer_id();
+    let identities = [Some(filled_hash(0xaa)), None, Some(filled_hash(0xbb))];
+
+    for expected_block_hash in identities {
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx: 77,
+            retries_left: 2,
+            expected_block_hash,
+        });
+    }
+
+    assert_eq!(drain_batch_queue_with_retry_budget(&mut harness.sync, 0), 0);
+    for retries_left in [2, 1, 0] {
+        assert_eq!(harness.sync.batch_queue.len(), identities.len());
+        for (request, expected_hash) in harness.sync.batch_queue.iter().zip(identities) {
+            assert_eq!(request.peer, peer);
+            assert_eq!(request.idx, 77);
+            assert_eq!(request.retries_left, retries_left);
+            assert_eq!(request.expected_block_hash, expected_hash);
+        }
+        assert!(harness.sync.has_background_sync_work());
+        assert_eq!(drain_batch_queue_with_retry_budget(&mut harness.sync, 3), 3);
+    }
+    assert!(harness.sync.batch_queue.is_empty());
+    assert!(!harness.sync.has_background_sync_work());
+    Ok(())
+}
+
+#[tokio::test]
+async fn e2e_52_pq_cleanup_preserves_queued_branch_requests_and_progress() -> TestResult {
+    let mut harness = build_sync_harness("e2e_52")?;
+    let disconnected = test_peer_id();
+    let survivor = test_peer_id();
+    let requests = [
+        (disconnected, Some(filled_hash(0xaa))),
+        (survivor, Some(filled_hash(0xbb))),
+        (disconnected, None),
+    ];
+    for (peer, expected_block_hash) in requests {
+        harness.sync.mark_pq_ready(peer);
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx: 77,
+            retries_left: 2,
+            expected_block_hash,
+        });
+    }
+    harness.sync.total_to_download = 100;
+    harness.sync.downloaded = 25;
+
+    // Invoke the real PQ cleanup, without the test helper's queue removal.
+    harness.sync.clear_pq_peer_state(&disconnected);
+    harness.sync.update_sync_state();
+
+    assert!(!harness.sync.is_pq_ready(&disconnected));
+    assert!(harness.sync.is_pq_ready(&survivor));
+    assert_eq!(harness.sync.total_to_download, 100);
+    assert_eq!(harness.sync.downloaded, 25);
+    assert_eq!(harness.sync.batch_queue.len(), requests.len());
+    for (request, (peer, expected_hash)) in harness.sync.batch_queue.iter().zip(requests) {
+        assert_eq!(request.peer, peer);
+        assert_eq!(request.idx, 77);
+        assert_eq!(request.retries_left, 2);
+        assert_eq!(request.expected_block_hash, expected_hash);
+    }
+    assert!(harness.sync.has_background_sync_work());
+    assert!(harness.sync.is_syncing());
+    assert!(!harness.sync.has_synced());
+    Ok(())
+}
+
+#[tokio::test]
+async fn e2e_53_housekeeping_caps_queues_preserving_oldest_requests_and_hashes() -> TestResult {
+    let mut harness = build_sync_harness("e2e_53")?;
+    let peer = test_peer_id();
+    // Current builder contract: both queues are capped at 1,024, newest dropped.
+    push_block_backlog(&mut harness.sync, peer, 0, 1_025, 3);
+    for idx in 0u64..1_025 {
+        let expected_block_hash = if idx % 2 == 0 {
+            Some(filled_hash(0xaa))
+        } else {
+            Some(filled_hash(0xbb))
+        };
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx,
+            retries_left: 2,
+            expected_block_hash,
+        });
+    }
+    harness.sync.update_sync_state();
+    assert_eq!(harness.sync.block_queue.len(), 1_024);
+    assert_eq!(harness.sync.batch_queue.len(), 1_024);
+    for (expected_idx, (request_peer, idx, retries)) in
+        (0u64..1_024).zip(harness.sync.block_queue.iter())
+    {
+        assert_eq!(*request_peer, peer);
+        assert_eq!(*idx, expected_idx);
+        assert_eq!(*retries, 3);
+    }
+    for (expected_idx, request) in (0u64..1_024).zip(harness.sync.batch_queue.iter()) {
+        assert_eq!(request.peer, peer);
+        assert_eq!(request.idx, expected_idx);
+        assert_eq!(request.retries_left, 2);
+        let expected_hash = if expected_idx % 2 == 0 {
+            filled_hash(0xaa)
+        } else {
+            filled_hash(0xbb)
+        };
+        assert_eq!(request.expected_block_hash, Some(expected_hash));
+    }
+    assert!(harness.sync.has_background_sync_work());
     Ok(())
 }

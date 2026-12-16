@@ -22,6 +22,7 @@ pub mod digital_id_receipt;
 pub mod hash_system_remzarhash;
 pub mod helper;
 pub mod logging_data;
+pub mod resource_monitor;
 pub mod send_file;
 pub mod time_policy;
 pub mod wallet_qr_code;

@@ -1,8 +1,11 @@
 #![cfg(test)]
 #![deny(unsafe_code)]
 
+use fips204::ml_dsa_65;
+use fips204::traits::SerDes;
 use futures::io::Cursor;
 use libp2p::request_response::Codec;
+use remzar::utility::helper::derive_wallet_id_from_pubkey_bytes;
 use remzar::{
     blockchain::transaction_001_tx::Transaction,
     network::p2p_006_reqresp::{
@@ -40,7 +43,9 @@ fn wallet(ch: char) -> String {
 }
 
 fn valid_tx() -> TestResult<Transaction> {
-    Transaction::new(wallet('1'), wallet('2'), 1).map_err(fmt_err)
+    let (public_key, signing_key) = ml_dsa_65::try_keygen().map_err(fmt_err)?;
+    let sender = derive_wallet_id_from_pubkey_bytes(&public_key.into_bytes());
+    Transaction::new(sender, wallet('2'), 1, 0, &signing_key).map_err(fmt_err)
 }
 
 fn encode_varint_u32_for_test(mut val: u32) -> Vec<u8> {

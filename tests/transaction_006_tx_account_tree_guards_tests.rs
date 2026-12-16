@@ -53,6 +53,81 @@ impl Drop for TestDb {
     }
 }
 
+thread_local! {
+    static FIXTURE_SEEDS: std::cell::RefCell<std::collections::HashMap<String, [u8; 32]>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn fixture_wallet(label: &str) -> String {
+    use fips204::traits::{KeyGen, SerDes};
+    let seed = *blake3::hash(label.as_bytes()).as_bytes();
+    let (public, _) = fips204::ml_dsa_65::KG::keygen_from_seed(&seed);
+    let address = remzar::utility::helper::derive_wallet_id_from_pubkey_bytes(&public.into_bytes());
+    FIXTURE_SEEDS.with(|seeds| {
+        seeds.borrow_mut().insert(address.clone(), seed);
+    });
+    address
+}
+
+fn fixture_key(sender: &str) -> fips204::ml_dsa_65::PrivateKey {
+    use fips204::traits::KeyGen;
+    let address = sender.trim().to_ascii_lowercase();
+    // Malformed sender cases still need a key to exercise the constructor.
+    let seed = FIXTURE_SEEDS
+        .with(|seeds| seeds.borrow().get(&address).copied())
+        .unwrap_or([0; 32]);
+    fips204::ml_dsa_65::KG::keygen_from_seed(&seed).1
+}
+
+fn fixture_transaction(
+    sender: [u8; REMZAR_WALLET_LEN],
+    receiver: [u8; REMZAR_WALLET_LEN],
+    amount: u64,
+    timestamp: u64,
+) -> Transaction {
+    use remzar::blockchain::transaction_007_authorization::{
+        TRANSFER_AUTH_VERSION, TransferAuthorization, TransferSigningPayload, sign_transfer,
+    };
+    use remzar::utility::alpha_001_global_configuration::GlobalConfiguration;
+    use remzar::utility::helper::{decode_hex_to_64, parse_wallet_address_bytes};
+    let genesis_hash =
+        decode_hex_to_64(GlobalConfiguration::GENESIS_HASH_HEX).expect("genesis hash");
+    let authorization = match (
+        parse_wallet_address_bytes(&sender),
+        parse_wallet_address_bytes(&receiver),
+    ) {
+        (Ok(from), Ok(to))
+            if from != to && (1..=GlobalConfiguration::MAX_TX_AMOUNT).contains(&amount) =>
+        {
+            let payload = TransferSigningPayload {
+                version: TRANSFER_AUTH_VERSION,
+                genesis_hash: &genesis_hash,
+                sender: from,
+                receiver: to,
+                amount_atomic: amount,
+                sequence: 0,
+                timestamp,
+            };
+            sign_transfer(&payload, &genesis_hash, &fixture_key(from)).expect("sign fixture")
+        }
+        // Deliberately malformed fields cannot produce a valid proof.
+        _ => TransferAuthorization {
+            public_key: [0; fips204::ml_dsa_65::PK_LEN],
+            signature: [0; fips204::ml_dsa_65::SIG_LEN],
+        },
+    };
+    Transaction {
+        sender,
+        receiver,
+        amount,
+        timestamp,
+        genesis_hash,
+        sequence: 0,
+        version: TRANSFER_AUTH_VERSION,
+        authorization: Box::new(authorization),
+    }
+}
+
 fn boxed_error(message: &str) -> Box<dyn Error> {
     Box::new(std::io::Error::other(message.to_owned()))
 }
@@ -71,7 +146,7 @@ fn path_to_string(path: &Path) -> Result<String, Box<dyn Error>> {
 }
 
 fn wallet(seed: u64) -> String {
-    format!("r{seed:0128x}")
+    fixture_wallet(&format!("{seed:0128x}"))
 }
 
 fn wallet_array(address: &str) -> Result<[u8; REMZAR_WALLET_LEN], Box<dyn Error>> {
@@ -191,12 +266,12 @@ fn transfer_kind(
     receiver_seed: u64,
     amount: u64,
 ) -> Result<TxKind, Box<dyn Error>> {
-    Ok(TxKind::Transfer(Transaction {
-        sender: wallet_array(&wallet(sender_seed))?,
-        receiver: wallet_array(&wallet(receiver_seed))?,
+    Ok(TxKind::Transfer(fixture_transaction(
+        wallet_array(&wallet(sender_seed))?,
+        wallet_array(&wallet(receiver_seed))?,
         amount,
-        timestamp: UNIX_2000,
-    }))
+        UNIX_2000,
+    )))
 }
 
 fn reward_kind(
@@ -282,6 +357,38 @@ fn db_with_batches(
 
 fn load_tree(db: &TestDb) -> Result<AccountModelTree, Box<dyn Error>> {
     Ok(AccountModelTree::with_manager(db.manager()?.clone()))
+}
+
+// Malformed amounts are rejected while decoding the persisted batch,
+// before account replay can apply its transactions.
+fn assert_zero_amount_replay_rejected(
+    tree: &mut AccountModelTree,
+    transaction_kind: &str,
+) -> TestResult {
+    let balances = tree.get_balances();
+    let height = tree.latest_block_height();
+    match tree.reload_from_db_to_height(1) {
+        Err(ErrorDetection::SerializationError { details }) => {
+            assert!(
+                details.contains("Failed to deserialize replay batch at height 1"),
+                "{details}"
+            );
+            assert!(
+                details.contains(&format!("Invalid {transaction_kind} transaction")),
+                "{details}"
+            );
+            assert!(details.contains("greater than zero"), "{details}");
+        }
+        Err(other) => {
+            return Err(boxed_error(&format!(
+                "unexpected zero-amount replay error: {other:?}"
+            )));
+        }
+        Ok(()) => return Err(boxed_error("zero-amount replay unexpectedly succeeded")),
+    }
+    assert_eq!(tree.get_balances(), balances);
+    assert_eq!(tree.latest_block_height(), height);
+    Ok(())
 }
 
 fn assert_error_contains<T>(
@@ -466,7 +573,10 @@ fn account_guard_014_batch_apply_outcome_touched_accounts_sorted() -> TestResult
 
     let touched: Vec<String> = outcome.touched_accounts.into_iter().collect();
 
-    assert_eq!(touched, vec![wallet(1), wallet(2)]);
+    let mut expected = vec![wallet(1), wallet(2)];
+    expected.sort(); // Addresses sort lexically, independently of key-generation seeds.
+    expected.dedup();
+    assert_eq!(touched, expected);
     Ok(())
 }
 
@@ -882,11 +992,7 @@ fn account_guard_048_reload_zero_reward_errors() -> TestResult {
     )?;
     let mut tree = load_tree(&db)?;
 
-    assert_error_contains(
-        tree.reload_from_db_to_height(1),
-        "Reward tx amount must be non-zero",
-        "zero reward replay should fail",
-    )
+    assert_zero_amount_replay_rejected(&mut tree, "Reward")
 }
 
 #[test]
@@ -898,11 +1004,7 @@ fn account_guard_049_reload_zero_transfer_errors() -> TestResult {
     )?;
     let mut tree = load_tree(&db)?;
 
-    assert_error_contains(
-        tree.reload_from_db_to_height(1),
-        "Transfer tx amount must be non-zero",
-        "zero transfer replay should fail",
-    )
+    assert_zero_amount_replay_rejected(&mut tree, "Transfer")
 }
 
 #[test]
@@ -993,11 +1095,7 @@ macro_rules! zero_reward_reject_test {
             let db = db_with_batches(label, 1, vec![(1, vec![reward_kind($seed, 0, 1)?])])?;
             let mut tree = load_tree(&db)?;
 
-            assert_error_contains(
-                tree.reload_from_db_to_height(1),
-                "Reward tx amount must be non-zero",
-                "zero reward vector should reject",
-            )
+            assert_zero_amount_replay_rejected(&mut tree, "Reward")
         }
     };
 }

@@ -592,9 +592,7 @@ impl PqSessionKey {
     }
 
     pub fn zeroize(&mut self) {
-        for b in &mut self.secret {
-            *b = 0;
-        }
+        self.secret.fill(0);
     }
 
     pub fn is_zeroized(&self) -> bool {

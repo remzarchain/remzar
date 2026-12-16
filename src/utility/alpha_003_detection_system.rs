@@ -346,7 +346,7 @@ impl DetectionSystem {
             }
 
             // Check duplicate (tx_id, sig) pair.
-            if !seen_pairs.insert((tx.clone(), sig.clone())) {
+            if !seen_pairs.insert((tx.clone(), sig)) {
                 return Err(ErrorDetection::InvalidOperation {
                     operation: format!("Replay attack (duplicate (tx_id, sig) pair: tx_id = {tx})"),
                 });

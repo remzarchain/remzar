@@ -514,7 +514,7 @@ impl EphemeralRegistry {
                 Ok(addr) => {
                     let now = now_unix();
                     self.last_seen_at.insert(addr.clone(), now);
-                    self.joined_at.entry(addr.clone()).or_insert(now);
+                    self.joined_at.entry(addr).or_insert(now);
                     applied = applied.saturating_add(1);
                 }
                 Err(e) => {
@@ -563,7 +563,7 @@ impl EphemeralRegistry {
 
             let now = now_unix();
             self.last_seen_at.insert(addr.clone(), now);
-            self.joined_at.entry(addr.clone()).or_insert(now);
+            self.joined_at.entry(addr).or_insert(now);
             applied = applied.saturating_add(1);
         }
 
@@ -827,11 +827,6 @@ impl NodeEphemeral {
                     tracing::debug!(
                         "[EPHEMERAL] unregister_by_peer: removed wallet={} for peer={}",
                         Self::safe_log_id(wallet),
-                        Self::safe_log_id(peer_id_b58)
-                    );
-                } else {
-                    tracing::debug!(
-                        "[EPHEMERAL] unregister_by_peer: no wallet mapped for peer={}",
                         Self::safe_log_id(peer_id_b58)
                     );
                 }

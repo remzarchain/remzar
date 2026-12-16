@@ -1,3 +1,4 @@
+use remzar::blockchain::transaction_001_tx::Transaction;
 use remzar::blockchain::transaction_004_tx_kind::TxKind;
 use remzar::network::p2p_010_netcmd::NetCmd;
 use remzar::runtime::p2p_006_sync_runtime::NodeOpts;
@@ -51,6 +52,68 @@ impl Drop for TempRoot {
     }
 }
 
+thread_local! {
+    static FIXTURE_SEEDS: std::cell::RefCell<std::collections::HashMap<String, [u8; 32]>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn fixture_wallet(label: &str) -> String {
+    use fips204::traits::{KeyGen, SerDes};
+    let seed = *blake3::hash(label.as_bytes()).as_bytes();
+    let (public, _) = fips204::ml_dsa_65::KG::keygen_from_seed(&seed);
+    let address = remzar::utility::helper::derive_wallet_id_from_pubkey_bytes(&public.into_bytes());
+    FIXTURE_SEEDS.with(|seeds| {
+        seeds.borrow_mut().insert(address.clone(), seed);
+    });
+    address
+}
+
+fn fixture_key(sender: &str) -> fips204::ml_dsa_65::PrivateKey {
+    use fips204::traits::KeyGen;
+    let address = sender.trim().to_ascii_lowercase();
+    // Malformed sender cases still need a key to exercise the constructor.
+    let seed = FIXTURE_SEEDS
+        .with(|seeds| seeds.borrow().get(&address).copied())
+        .unwrap_or([0; 32]);
+    fips204::ml_dsa_65::KG::keygen_from_seed(&seed).1
+}
+
+fn fixture_new(
+    sender: String,
+    receiver: String,
+    amount: u64,
+) -> Result<Transaction, remzar::utility::alpha_002_error_detection_system::ErrorDetection> {
+    let key = fixture_key(&sender);
+    Transaction::new(sender, receiver, amount, 0, &key)
+}
+
+fn enqueue_game_transfer(
+    manager: &RockDBManager,
+    sender: &str,
+    receiver: &str,
+    amount: u64,
+    sequence: u64,
+    logger: &JsonLogger,
+) -> Result<(), ErrorDetection> {
+    let tx = game_transfer(sender, receiver, amount, sequence)?;
+    enqueue_transfer_to_mempool(manager, &tx, logger)
+}
+
+fn game_transfer(
+    sender: &str,
+    receiver: &str,
+    amount: u64,
+    sequence: u64,
+) -> Result<Transaction, ErrorDetection> {
+    Transaction::new(
+        sender.to_owned(),
+        receiver.to_owned(),
+        amount,
+        sequence,
+        &fixture_key(sender),
+    )
+}
+
 fn boxed_error(message: &str) -> Box<dyn Error + Send + Sync> {
     Box::new(io::Error::other(message.to_owned()))
 }
@@ -78,20 +141,11 @@ fn node_opts(root: &Path) -> TestResult<NodeOpts> {
 }
 
 fn wallet_with_pair(pair: &str) -> String {
-    let mut wallet = String::from("r");
-    for _ in 0..64 {
-        wallet.push_str(pair);
-    }
-    wallet
+    fixture_wallet(pair)
 }
 
 fn wallet_upper_with_pair(pair: &str) -> String {
-    let mut wallet = String::from("r");
-    let upper = pair.to_ascii_uppercase();
-    for _ in 0..64 {
-        wallet.push_str(&upper);
-    }
-    wallet
+    wallet_with_pair(&pair.to_ascii_lowercase()).to_ascii_uppercase()
 }
 
 fn make_logger(root: &Path) -> TestResult<JsonLogger> {
@@ -122,7 +176,7 @@ fn cf_count(db: &DB, cf_name: &str) -> TestResult<usize> {
 }
 
 fn tx_count(db: &DB) -> TestResult<usize> {
-    cf_count(db, GlobalConfiguration::TRANSACTION_COLUMN_NAME)
+    Ok(tx_values(db)?.len())
 }
 
 fn tx_hash_count(db: &DB) -> TestResult<usize> {
@@ -136,6 +190,7 @@ fn tx_values(db: &DB) -> TestResult<Vec<Vec<u8>>> {
     Ok(db
         .iterator_cf(cf, IteratorMode::Start)
         .flatten()
+        .filter(|(key, _)| key.as_ref() != b"__mempool_bytes_used_v1")
         .map(|(_key, value)| value.to_vec())
         .collect())
 }
@@ -181,14 +236,14 @@ fn write_wallet_blob(root: &Path, wallet: &str, bytes: &[u8]) -> TestResult<Path
 
 fn make_context<'a>(
     opts: &'a NodeOpts,
-    db: &'a DB,
+    db_manager: &'a RockDBManager,
     logger: &'a JsonLogger,
     send_net_cmd: &'a mut dyn FnMut(NetCmd) -> Result<(), ErrorDetection>,
     get_balance_micro: &'a mut dyn FnMut(&str) -> u64,
 ) -> SlotMachineContext<'a> {
     SlotMachineContext {
         opts,
-        db,
+        db_manager,
         json_logger: logger,
         send_net_cmd,
         get_balance_micro,
@@ -358,191 +413,192 @@ fn game_21_from_micro_units_formats_entry_fee_as_positive_amount() -> TestResult
 
 #[test]
 fn game_22_context_can_be_constructed_with_callbacks() -> TestResult {
-    let (_temp, opts, _manager, db, logger) = make_blockchain_db("22_context")?;
+    let (_temp, opts, manager, _db, logger) = make_blockchain_db("22_context")?;
     let mut send_cb = |_cmd: NetCmd| Ok(());
     let mut bal_cb = |_addr: &str| 0u64;
-    let ctx = make_context(&opts, db.as_ref(), &logger, &mut send_cb, &mut bal_cb);
+    let ctx = make_context(&opts, &manager, &logger, &mut send_cb, &mut bal_cb);
     assert_eq!(ctx.opts.listen, opts.listen);
     Ok(())
 }
 
 #[test]
 fn game_23_enqueue_rejects_empty_sender() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("23_empty_sender")?;
+    let (_temp, _opts, manager, _db, logger) = make_blockchain_db("23_empty_sender")?;
     let receiver = wallet_with_pair("22");
     assert_error_contains(
-        enqueue_transfer_to_mempool(db.as_ref(), "", &receiver, 1, &logger),
-        "wallet address is invalid",
+        enqueue_game_transfer(&manager, "", &receiver, 1, 0, &logger),
+        "addresses cannot be empty",
     )
 }
 
 #[test]
 fn game_24_enqueue_rejects_empty_receiver() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("24_empty_receiver")?;
+    let (_temp, _opts, manager, _db, logger) = make_blockchain_db("24_empty_receiver")?;
     let sender = wallet_with_pair("23");
     assert_error_contains(
-        enqueue_transfer_to_mempool(db.as_ref(), &sender, "", 1, &logger),
-        "wallet address is invalid",
+        enqueue_game_transfer(&manager, &sender, "", 1, 0, &logger),
+        "addresses cannot be empty",
     )
 }
 
 #[test]
 fn game_25_enqueue_rejects_short_sender() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("25_short_sender")?;
+    let (_temp, _opts, manager, _db, logger) = make_blockchain_db("25_short_sender")?;
     let receiver = wallet_with_pair("24");
     assert_error_contains(
-        enqueue_transfer_to_mempool(db.as_ref(), "r1234", &receiver, 1, &logger),
-        "wallet address is invalid",
+        enqueue_game_transfer(&manager, "r1234", &receiver, 1, 0, &logger),
+        "invalid address length",
     )
 }
 
 #[test]
 fn game_26_enqueue_rejects_short_receiver() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("26_short_receiver")?;
+    let (_temp, _opts, manager, _db, logger) = make_blockchain_db("26_short_receiver")?;
     let sender = wallet_with_pair("25");
     assert_error_contains(
-        enqueue_transfer_to_mempool(db.as_ref(), &sender, "r1234", 1, &logger),
-        "wallet address is invalid",
+        enqueue_game_transfer(&manager, &sender, "r1234", 1, 0, &logger),
+        "invalid address length",
     )
 }
 
 #[test]
 fn game_27_enqueue_rejects_bad_sender_prefix() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("27_bad_sender_prefix")?;
+    let (_temp, _opts, manager, _db, logger) = make_blockchain_db("27_bad_sender_prefix")?;
     let mut sender = wallet_with_pair("26");
     sender.replace_range(..1, "x");
     let receiver = wallet_with_pair("27");
     assert_error_contains(
-        enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger),
+        enqueue_game_transfer(&manager, &sender, &receiver, 1, 0, &logger),
         "wallet address is invalid",
     )
 }
 
 #[test]
 fn game_28_enqueue_rejects_bad_receiver_prefix() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("28_bad_receiver_prefix")?;
+    let (_temp, _opts, manager, _db, logger) = make_blockchain_db("28_bad_receiver_prefix")?;
     let sender = wallet_with_pair("28");
     let mut receiver = wallet_with_pair("29");
     receiver.replace_range(..1, "x");
     assert_error_contains(
-        enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger),
+        enqueue_game_transfer(&manager, &sender, &receiver, 1, 0, &logger),
         "wallet address is invalid",
     )
 }
 
 #[test]
 fn game_29_enqueue_rejects_non_hex_sender() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("29_non_hex_sender")?;
+    let (_temp, _opts, manager, _db, logger) = make_blockchain_db("29_non_hex_sender")?;
     let mut sender = String::from("r");
     for _ in 0..64 {
         sender.push_str("zz");
     }
     let receiver = wallet_with_pair("2a");
     assert_error_contains(
-        enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger),
+        enqueue_game_transfer(&manager, &sender, &receiver, 1, 0, &logger),
         "wallet address is invalid",
     )
 }
 
 #[test]
 fn game_30_enqueue_rejects_non_hex_receiver() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("30_non_hex_receiver")?;
+    let (_temp, _opts, manager, _db, logger) = make_blockchain_db("30_non_hex_receiver")?;
     let sender = wallet_with_pair("2b");
     let mut receiver = String::from("r");
     for _ in 0..64 {
         receiver.push_str("zz");
     }
     assert_error_contains(
-        enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger),
+        enqueue_game_transfer(&manager, &sender, &receiver, 1, 0, &logger),
         "wallet address is invalid",
     )
 }
 
 #[test]
 fn game_31_enqueue_rejects_too_long_sender() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("31_long_sender")?;
+    let (_temp, _opts, manager, _db, logger) = make_blockchain_db("31_long_sender")?;
     let mut sender = wallet_with_pair("2c");
     sender.push('0');
     let receiver = wallet_with_pair("2d");
     assert_error_contains(
-        enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger),
-        "wallet address is invalid",
+        enqueue_game_transfer(&manager, &sender, &receiver, 1, 0, &logger),
+        "invalid address length",
     )
 }
 
 #[test]
 fn game_32_enqueue_rejects_too_long_receiver() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("32_long_receiver")?;
+    let (_temp, _opts, manager, _db, logger) = make_blockchain_db("32_long_receiver")?;
     let sender = wallet_with_pair("2e");
     let mut receiver = wallet_with_pair("2f");
     receiver.push('0');
     assert_error_contains(
-        enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger),
-        "wallet address is invalid",
+        enqueue_game_transfer(&manager, &sender, &receiver, 1, 0, &logger),
+        "invalid address length",
     )
 }
 
 #[test]
 fn game_33_enqueue_rejects_self_transfer() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("33_self_transfer")?;
+    let (_temp, _opts, manager, _db, logger) = make_blockchain_db("33_self_transfer")?;
     let wallet = wallet_with_pair("30");
     assert_error_contains(
-        enqueue_transfer_to_mempool(db.as_ref(), &wallet, &wallet, 1, &logger),
-        "self-transfer",
+        enqueue_game_transfer(&manager, &wallet, &wallet, 1, 0, &logger),
+        "cannot be the same",
     )
 }
 
 #[test]
 fn game_34_enqueue_rejects_zero_amount() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("34_zero_amount")?;
+    let (_temp, _opts, manager, _db, logger) = make_blockchain_db("34_zero_amount")?;
     let sender = wallet_with_pair("31");
     let receiver = wallet_with_pair("32");
     assert_error_contains(
-        enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 0, &logger),
-        "amount must be > 0",
+        enqueue_game_transfer(&manager, &sender, &receiver, 0, 0, &logger),
+        "amount must be greater than zero",
     )
 }
 
 #[test]
 fn game_35_enqueue_valid_transfer_writes_transaction_cf() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("35_valid_tx_cf")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("35_valid_tx_cf")?;
     let sender = wallet_with_pair("33");
     let receiver = wallet_with_pair("34");
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger)?;
+    enqueue_game_transfer(&manager, &sender, &receiver, 1, 0, &logger)?;
     assert_eq!(tx_count(db.as_ref())?, 1);
     Ok(())
 }
 
 #[test]
 fn game_36_enqueue_valid_transfer_writes_hash_cf() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("36_valid_hash_cf")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("36_valid_hash_cf")?;
     let sender = wallet_with_pair("35");
     let receiver = wallet_with_pair("36");
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger)?;
+    enqueue_game_transfer(&manager, &sender, &receiver, 1, 0, &logger)?;
     assert_eq!(tx_hash_count(db.as_ref())?, 1);
     Ok(())
 }
 
 #[test]
 fn game_37_enqueue_valid_transfer_stores_requested_amount() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("37_amount")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("37_amount")?;
     let sender = wallet_with_pair("37");
     let receiver = wallet_with_pair("38");
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 42, &logger)?;
+    enqueue_game_transfer(&manager, &sender, &receiver, 42, 0, &logger)?;
     assert_eq!(first_transfer_amount(db.as_ref())?, 42);
     Ok(())
 }
 
 #[test]
 fn game_38_enqueue_entry_fee_amount_stores_entry_fee() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("38_entry_fee_amount")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("38_entry_fee_amount")?;
     let sender = wallet_with_pair("39");
     let receiver = wallet_with_pair("3a");
-    enqueue_transfer_to_mempool(
-        db.as_ref(),
+    enqueue_game_transfer(
+        &manager,
         &sender,
         &receiver,
         SLOT_ENTRY_FEE_MICRO,
+        0,
         &logger,
     )?;
     assert_eq!(first_transfer_amount(db.as_ref())?, SLOT_ENTRY_FEE_MICRO);
@@ -551,79 +607,84 @@ fn game_38_enqueue_entry_fee_amount_stores_entry_fee() -> TestResult {
 
 #[test]
 fn game_39_enqueue_accepts_outer_whitespace_sender() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("39_whitespace_sender")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("39_whitespace_sender")?;
     let sender = format!("  {}\n", wallet_with_pair("3b"));
     let receiver = wallet_with_pair("3c");
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger)?;
+    enqueue_game_transfer(&manager, &sender, &receiver, 1, 0, &logger)?;
     assert_eq!(tx_count(db.as_ref())?, 1);
     Ok(())
 }
 
 #[test]
 fn game_40_enqueue_accepts_outer_whitespace_receiver() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("40_whitespace_receiver")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("40_whitespace_receiver")?;
     let sender = wallet_with_pair("3d");
     let receiver = format!("\t{}\r\n", wallet_with_pair("3e"));
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger)?;
+    enqueue_game_transfer(&manager, &sender, &receiver, 1, 0, &logger)?;
     assert_eq!(tx_count(db.as_ref())?, 1);
     Ok(())
 }
 
 #[test]
 fn game_41_enqueue_accepts_uppercase_sender_hex() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("41_upper_sender")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("41_upper_sender")?;
     let sender = wallet_upper_with_pair("aa");
     let receiver = wallet_with_pair("3f");
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger)?;
+    enqueue_game_transfer(&manager, &sender, &receiver, 1, 0, &logger)?;
     assert_eq!(tx_count(db.as_ref())?, 1);
     Ok(())
 }
 
 #[test]
 fn game_42_enqueue_accepts_uppercase_receiver_hex() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("42_upper_receiver")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("42_upper_receiver")?;
     let sender = wallet_with_pair("40");
     let receiver = wallet_upper_with_pair("bb");
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger)?;
+    enqueue_game_transfer(&manager, &sender, &receiver, 1, 0, &logger)?;
     assert_eq!(tx_count(db.as_ref())?, 1);
     Ok(())
 }
 
 #[test]
 fn game_43_enqueue_same_transfer_twice_dedupes_transaction_cf() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("43_dedupe_tx")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("43_dedupe_tx")?;
     let sender = wallet_with_pair("41");
     let receiver = wallet_with_pair("42");
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger)?;
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger)?;
+    let tx = game_transfer(&sender, &receiver, 1, 0)?;
+    enqueue_transfer_to_mempool(&manager, &tx, &logger)?;
+    assert!(enqueue_transfer_to_mempool(&manager, &tx, &logger).is_err());
     assert_eq!(tx_count(db.as_ref())?, 1);
     Ok(())
 }
 
 #[test]
 fn game_44_enqueue_same_transfer_twice_dedupes_hash_cf() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("44_dedupe_hash")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("44_dedupe_hash")?;
     let sender = wallet_with_pair("43");
     let receiver = wallet_with_pair("44");
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger)?;
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger)?;
+    let tx = game_transfer(&sender, &receiver, 1, 0)?;
+    enqueue_transfer_to_mempool(&manager, &tx, &logger)?;
+    assert!(enqueue_transfer_to_mempool(&manager, &tx, &logger).is_err());
     assert_eq!(tx_hash_count(db.as_ref())?, 1);
     Ok(())
 }
 
 #[test]
 fn game_45_enqueue_same_transfer_with_whitespace_dedupes() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("45_dedupe_whitespace")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("45_dedupe_whitespace")?;
     let sender = wallet_with_pair("45");
     let receiver = wallet_with_pair("46");
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger)?;
-    enqueue_transfer_to_mempool(
-        db.as_ref(),
-        &format!("  {sender}\n"),
-        &format!("\t{receiver}\r\n"),
-        1,
-        &logger,
-    )?;
+    let tx = game_transfer(&sender, &receiver, 1, 0)?;
+    enqueue_transfer_to_mempool(&manager, &tx, &logger)?;
+    assert_eq!(
+        remzar::utility::helper::canon_wallet_id_checked(&format!("  {sender}\n"))?,
+        sender
+    );
+    assert_eq!(
+        remzar::utility::helper::canon_wallet_id_checked(&format!("\t{receiver}\r\n"))?,
+        receiver
+    );
+    assert!(enqueue_transfer_to_mempool(&manager, &tx, &logger).is_err());
     assert_eq!(tx_count(db.as_ref())?, 1);
     assert_eq!(tx_hash_count(db.as_ref())?, 1);
     Ok(())
@@ -631,17 +692,14 @@ fn game_45_enqueue_same_transfer_with_whitespace_dedupes() -> TestResult {
 
 #[test]
 fn game_46_enqueue_same_transfer_with_uppercase_dedupes() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("46_dedupe_uppercase")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("46_dedupe_uppercase")?;
     let sender = wallet_with_pair("aa");
     let receiver = wallet_with_pair("bb");
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger)?;
-    enqueue_transfer_to_mempool(
-        db.as_ref(),
-        &wallet_upper_with_pair("aa"),
-        &wallet_upper_with_pair("bb"),
-        1,
-        &logger,
-    )?;
+    let tx = game_transfer(&sender, &receiver, 1, 0)?;
+    enqueue_transfer_to_mempool(&manager, &tx, &logger)?;
+    assert_eq!(wallet_upper_with_pair("aa").to_ascii_lowercase(), sender);
+    assert_eq!(wallet_upper_with_pair("bb").to_ascii_lowercase(), receiver);
+    assert!(enqueue_transfer_to_mempool(&manager, &tx, &logger).is_err());
     assert_eq!(tx_count(db.as_ref())?, 1);
     assert_eq!(tx_hash_count(db.as_ref())?, 1);
     Ok(())
@@ -649,11 +707,11 @@ fn game_46_enqueue_same_transfer_with_uppercase_dedupes() -> TestResult {
 
 #[test]
 fn game_47_enqueue_different_amounts_create_distinct_entries() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("47_different_amounts")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("47_different_amounts")?;
     let sender = wallet_with_pair("47");
     let receiver = wallet_with_pair("48");
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger)?;
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 2, &logger)?;
+    enqueue_game_transfer(&manager, &sender, &receiver, 1, 0, &logger)?;
+    enqueue_game_transfer(&manager, &sender, &receiver, 2, 1, &logger)?;
     assert_eq!(tx_count(db.as_ref())?, 2);
     assert_eq!(tx_hash_count(db.as_ref())?, 2);
     Ok(())
@@ -661,10 +719,10 @@ fn game_47_enqueue_different_amounts_create_distinct_entries() -> TestResult {
 
 #[test]
 fn game_48_enqueue_different_receivers_create_distinct_entries() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("48_different_receivers")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("48_different_receivers")?;
     let sender = wallet_with_pair("49");
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &wallet_with_pair("4a"), 1, &logger)?;
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &wallet_with_pair("4b"), 1, &logger)?;
+    enqueue_game_transfer(&manager, &sender, &wallet_with_pair("4a"), 1, 0, &logger)?;
+    enqueue_game_transfer(&manager, &sender, &wallet_with_pair("4b"), 1, 1, &logger)?;
     assert_eq!(tx_count(db.as_ref())?, 2);
     assert_eq!(tx_hash_count(db.as_ref())?, 2);
     Ok(())
@@ -672,10 +730,10 @@ fn game_48_enqueue_different_receivers_create_distinct_entries() -> TestResult {
 
 #[test]
 fn game_49_enqueue_different_senders_create_distinct_entries() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("49_different_senders")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("49_different_senders")?;
     let receiver = wallet_with_pair("4c");
-    enqueue_transfer_to_mempool(db.as_ref(), &wallet_with_pair("4d"), &receiver, 1, &logger)?;
-    enqueue_transfer_to_mempool(db.as_ref(), &wallet_with_pair("4e"), &receiver, 1, &logger)?;
+    enqueue_game_transfer(&manager, &wallet_with_pair("4d"), &receiver, 1, 0, &logger)?;
+    enqueue_game_transfer(&manager, &wallet_with_pair("4e"), &receiver, 1, 0, &logger)?;
     assert_eq!(tx_count(db.as_ref())?, 2);
     assert_eq!(tx_hash_count(db.as_ref())?, 2);
     Ok(())
@@ -683,13 +741,14 @@ fn game_49_enqueue_different_senders_create_distinct_entries() -> TestResult {
 
 #[test]
 fn game_50_enqueue_player_to_house_entry_fee_succeeds() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("50_player_to_house")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("50_player_to_house")?;
     let player = wallet_with_pair("4f");
-    enqueue_transfer_to_mempool(
-        db.as_ref(),
+    enqueue_game_transfer(
+        &manager,
         &player,
         SLOT_HOUSE_ADDRESS,
         SLOT_ENTRY_FEE_MICRO,
+        0,
         &logger,
     )?;
     assert_eq!(first_transfer_amount(db.as_ref())?, SLOT_ENTRY_FEE_MICRO);
@@ -699,13 +758,14 @@ fn game_50_enqueue_player_to_house_entry_fee_succeeds() -> TestResult {
 #[test]
 fn game_51_enqueue_house_to_player_jackpot_succeeds() -> TestResult {
     let game = SlotMachineGame::default();
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("51_house_to_player")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("51_house_to_player")?;
     let player = wallet_with_pair("50");
-    enqueue_transfer_to_mempool(
-        db.as_ref(),
-        SLOT_HOUSE_ADDRESS,
+    enqueue_game_transfer(
+        &manager,
+        &wallet_with_pair("house payout"),
         &player,
         game.max_payout_micro(),
+        0,
         &logger,
     )?;
     assert_eq!(first_transfer_amount(db.as_ref())?, game.max_payout_micro());
@@ -714,10 +774,10 @@ fn game_51_enqueue_house_to_player_jackpot_succeeds() -> TestResult {
 
 #[test]
 fn game_52_enqueue_stored_bytes_deserialize_as_txkind_transfer() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("52_deserialize_transfer")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("52_deserialize_transfer")?;
     let sender = wallet_with_pair("51");
     let receiver = wallet_with_pair("52");
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 123, &logger)?;
+    enqueue_game_transfer(&manager, &sender, &receiver, 123, 0, &logger)?;
     let values = tx_values(db.as_ref())?;
     let first = values.first().ok_or_else(|| boxed_error("missing tx"))?;
     assert!(matches!(TxKind::deserialize(first)?, TxKind::Transfer(_)));
@@ -726,10 +786,10 @@ fn game_52_enqueue_stored_bytes_deserialize_as_txkind_transfer() -> TestResult {
 
 #[test]
 fn game_53_enqueue_stored_transfer_normalized_sender_is_present() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("53_normalized_sender")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("53_normalized_sender")?;
     let sender = wallet_with_pair("53");
     let receiver = wallet_with_pair("54");
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 123, &logger)?;
+    enqueue_game_transfer(&manager, &sender, &receiver, 123, 0, &logger)?;
     let values = tx_values(db.as_ref())?;
     let first = values.first().ok_or_else(|| boxed_error("missing tx"))?;
     let kind = TxKind::deserialize(first)?;
@@ -739,10 +799,10 @@ fn game_53_enqueue_stored_transfer_normalized_sender_is_present() -> TestResult 
 
 #[test]
 fn game_54_enqueue_stored_transfer_normalized_receiver_is_present() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("54_normalized_receiver")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("54_normalized_receiver")?;
     let sender = wallet_with_pair("55");
     let receiver = wallet_with_pair("56");
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 123, &logger)?;
+    enqueue_game_transfer(&manager, &sender, &receiver, 123, 0, &logger)?;
     let values = tx_values(db.as_ref())?;
     let first = values.first().ok_or_else(|| boxed_error("missing tx"))?;
     let kind = TxKind::deserialize(first)?;
@@ -755,10 +815,10 @@ fn game_54_enqueue_stored_transfer_normalized_receiver_is_present() -> TestResul
 
 #[test]
 fn game_55_enqueue_transfer_tag_is_transfer() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("55_tag_transfer")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("55_tag_transfer")?;
     let sender = wallet_with_pair("57");
     let receiver = wallet_with_pair("58");
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 123, &logger)?;
+    enqueue_game_transfer(&manager, &sender, &receiver, 123, 0, &logger)?;
     let values = tx_values(db.as_ref())?;
     let first = values.first().ok_or_else(|| boxed_error("missing tx"))?;
     let kind = TxKind::deserialize(first)?;
@@ -768,10 +828,10 @@ fn game_55_enqueue_transfer_tag_is_transfer() -> TestResult {
 
 #[test]
 fn game_56_enqueue_transfer_touches_two_addresses() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("56_touched_addresses")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("56_touched_addresses")?;
     let sender = wallet_with_pair("59");
     let receiver = wallet_with_pair("5a");
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 123, &logger)?;
+    enqueue_game_transfer(&manager, &sender, &receiver, 123, 0, &logger)?;
     let values = tx_values(db.as_ref())?;
     let first = values.first().ok_or_else(|| boxed_error("missing tx"))?;
     let mut touched = TxKind::deserialize(first)?.touched_addresses();
@@ -783,12 +843,13 @@ fn game_56_enqueue_transfer_touches_two_addresses() -> TestResult {
 }
 
 #[test]
-fn game_57_enqueue_logs_dedupe_hit_without_error() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("57_dedupe_logging")?;
+fn game_57_enqueue_logs_rejected_duplicate() -> TestResult {
+    let (_temp, _opts, manager, _db, logger) = make_blockchain_db("57_dedupe_logging")?;
     let sender = wallet_with_pair("5b");
     let receiver = wallet_with_pair("5c");
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 777, &logger)?;
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 777, &logger)?;
+    let tx = game_transfer(&sender, &receiver, 777, 0)?;
+    enqueue_transfer_to_mempool(&manager, &tx, &logger)?;
+    assert!(enqueue_transfer_to_mempool(&manager, &tx, &logger).is_err());
     logger.flush().map_err(string_error)?;
     logger.flush_logs_cf().map_err(string_error)?;
     Ok(())
@@ -796,12 +857,19 @@ fn game_57_enqueue_logs_dedupe_hit_without_error() -> TestResult {
 
 #[test]
 fn game_58_enqueue_many_small_distinct_amounts() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("58_many_amounts")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("58_many_amounts")?;
     let sender = wallet_with_pair("5d");
     let receiver = wallet_with_pair("5e");
 
-    for amount in 1u64..=10u64 {
-        enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, amount, &logger)?;
+    for (sequence, amount) in (1u64..=10u64).into_iter().enumerate() {
+        enqueue_game_transfer(
+            &manager,
+            &sender,
+            &receiver,
+            amount,
+            sequence as u64,
+            &logger,
+        )?;
     }
 
     assert_eq!(tx_count(db.as_ref())?, 10);
@@ -811,12 +879,12 @@ fn game_58_enqueue_many_small_distinct_amounts() -> TestResult {
 
 #[test]
 fn game_59_enqueue_vector_many_pairs() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("59_many_pairs")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("59_many_pairs")?;
 
     for pair in ["60", "61", "62", "63", "64"] {
         let sender = wallet_with_pair(pair);
         let receiver = wallet_with_pair("65");
-        enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger)?;
+        enqueue_game_transfer(&manager, &sender, &receiver, 1, 0, &logger)?;
     }
 
     assert_eq!(tx_count(db.as_ref())?, 5);
@@ -826,16 +894,12 @@ fn game_59_enqueue_vector_many_pairs() -> TestResult {
 
 #[test]
 fn game_60_enqueue_vector_duplicate_pairs_do_not_grow() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("60_duplicate_pairs")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("60_duplicate_pairs")?;
 
-    for _ in 0..5usize {
-        enqueue_transfer_to_mempool(
-            db.as_ref(),
-            &wallet_with_pair("66"),
-            &wallet_with_pair("67"),
-            1,
-            &logger,
-        )?;
+    let tx = game_transfer(&wallet_with_pair("66"), &wallet_with_pair("67"), 1, 0)?;
+    enqueue_transfer_to_mempool(&manager, &tx, &logger)?;
+    for _ in 1..5usize {
+        assert!(enqueue_transfer_to_mempool(&manager, &tx, &logger).is_err());
     }
 
     assert_eq!(tx_count(db.as_ref())?, 1);
@@ -850,7 +914,7 @@ fn game_61_reopen_blockchain_db_preserves_enqueued_transfer() -> TestResult {
     let receiver = wallet_with_pair("69");
     let db_path = manager.directory.blockchain_path.clone();
 
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger)?;
+    enqueue_game_transfer(&manager, &sender, &receiver, 1, 0, &logger)?;
     drop(db);
     drop(manager);
 
@@ -868,7 +932,7 @@ fn game_62_reopen_blockchain_db_preserves_hash_index() -> TestResult {
     let receiver = wallet_with_pair("6b");
     let db_path = manager.directory.blockchain_path.clone();
 
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger)?;
+    enqueue_game_transfer(&manager, &sender, &receiver, 1, 0, &logger)?;
     drop(db);
     drop(manager);
 
@@ -1004,69 +1068,69 @@ fn game_70_prove_wallet_ownership_accepts_uppercase_wallet_for_missing_file_chec
 
 #[test]
 fn game_71_enqueue_rejects_sender_with_internal_space() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("71_sender_space")?;
+    let (_temp, _opts, manager, _db, logger) = make_blockchain_db("71_sender_space")?;
     let sender = "r7171717171717171717171717171717171717171717171717171717171717171 7171717171717171717171717171717171717171717171717171717171717171";
     let receiver = wallet_with_pair("72");
     assert_error_contains(
-        enqueue_transfer_to_mempool(db.as_ref(), sender, &receiver, 1, &logger),
-        "wallet address is invalid",
+        enqueue_game_transfer(&manager, sender, &receiver, 1, 0, &logger),
+        "invalid address length",
     )
 }
 
 #[test]
 fn game_72_enqueue_rejects_receiver_with_internal_newline() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("72_receiver_newline")?;
+    let (_temp, _opts, manager, _db, logger) = make_blockchain_db("72_receiver_newline")?;
     let sender = wallet_with_pair("73");
     let receiver = "r7272727272727272727272727272727272727272727272727272727272727272\n7272727272727272727272727272727272727272727272727272727272727272";
     assert_error_contains(
-        enqueue_transfer_to_mempool(db.as_ref(), &sender, receiver, 1, &logger),
-        "wallet address is invalid",
+        enqueue_game_transfer(&manager, &sender, receiver, 1, 0, &logger),
+        "invalid address length",
     )
 }
 
 #[test]
 fn game_73_enqueue_rejects_sender_with_nul() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("73_sender_nul")?;
+    let (_temp, _opts, manager, _db, logger) = make_blockchain_db("73_sender_nul")?;
     let sender = format!("{}\0", wallet_with_pair("74"));
     let receiver = wallet_with_pair("75");
     assert_error_contains(
-        enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger),
-        "wallet address is invalid",
+        enqueue_game_transfer(&manager, &sender, &receiver, 1, 0, &logger),
+        "invalid address length",
     )
 }
 
 #[test]
 fn game_74_enqueue_rejects_receiver_with_nul() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("74_receiver_nul")?;
+    let (_temp, _opts, manager, _db, logger) = make_blockchain_db("74_receiver_nul")?;
     let sender = wallet_with_pair("76");
     let receiver = format!("{}\0", wallet_with_pair("77"));
     assert_error_contains(
-        enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger),
-        "wallet address is invalid",
+        enqueue_game_transfer(&manager, &sender, &receiver, 1, 0, &logger),
+        "invalid address length",
     )
 }
 
 #[test]
 fn game_75_enqueue_after_invalid_attempt_still_accepts_valid_transfer() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("75_invalid_then_valid")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("75_invalid_then_valid")?;
     let sender = wallet_with_pair("78");
     let receiver = wallet_with_pair("79");
 
-    let invalid = enqueue_transfer_to_mempool(db.as_ref(), "bad", &receiver, 1, &logger);
+    let invalid = enqueue_game_transfer(&manager, "bad", &receiver, 1, 0, &logger);
     assert!(invalid.is_err());
 
-    enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger)?;
+    enqueue_game_transfer(&manager, &sender, &receiver, 1, 0, &logger)?;
     assert_eq!(tx_count(db.as_ref())?, 1);
     Ok(())
 }
 
 #[test]
 fn game_76_failed_zero_amount_does_not_write_to_mempool() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("76_zero_no_write")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("76_zero_no_write")?;
     let sender = wallet_with_pair("7a");
     let receiver = wallet_with_pair("7b");
 
-    let result = enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 0, &logger);
+    let result = enqueue_game_transfer(&manager, &sender, &receiver, 0, 0, &logger);
     assert!(result.is_err());
 
     assert_eq!(tx_count(db.as_ref())?, 0);
@@ -1076,10 +1140,10 @@ fn game_76_failed_zero_amount_does_not_write_to_mempool() -> TestResult {
 
 #[test]
 fn game_77_failed_self_transfer_does_not_write_to_mempool() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("77_self_no_write")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("77_self_no_write")?;
     let wallet = wallet_with_pair("7c");
 
-    let result = enqueue_transfer_to_mempool(db.as_ref(), &wallet, &wallet, 1, &logger);
+    let result = enqueue_game_transfer(&manager, &wallet, &wallet, 1, 0, &logger);
     assert!(result.is_err());
 
     assert_eq!(tx_count(db.as_ref())?, 0);
@@ -1089,11 +1153,11 @@ fn game_77_failed_self_transfer_does_not_write_to_mempool() -> TestResult {
 
 #[test]
 fn game_78_vector_invalid_wallet_inputs_are_rejected() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("78_invalid_vector")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("78_invalid_vector")?;
     let receiver = wallet_with_pair("7d");
 
     for invalid in ["", "r", "r00", "x1234", "not-a-wallet"] {
-        let result = enqueue_transfer_to_mempool(db.as_ref(), invalid, &receiver, 1, &logger);
+        let result = enqueue_game_transfer(&manager, invalid, &receiver, 1, 0, &logger);
         assert!(
             result.is_err(),
             "invalid wallet unexpectedly accepted: {invalid}"
@@ -1106,7 +1170,7 @@ fn game_78_vector_invalid_wallet_inputs_are_rejected() -> TestResult {
 
 #[test]
 fn game_79_vector_valid_wallet_pairs_are_accepted() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("79_valid_vector")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("79_valid_vector")?;
 
     for (sender_pair, receiver_pair, amount) in [
         ("80", "81", 1u64),
@@ -1114,11 +1178,12 @@ fn game_79_vector_valid_wallet_pairs_are_accepted() -> TestResult {
         ("84", "85", 3u64),
         ("86", "87", 4u64),
     ] {
-        enqueue_transfer_to_mempool(
-            db.as_ref(),
+        enqueue_game_transfer(
+            &manager,
             &wallet_with_pair(sender_pair),
             &wallet_with_pair(receiver_pair),
             amount,
+            0,
             &logger,
         )?;
     }
@@ -1130,17 +1195,27 @@ fn game_79_vector_valid_wallet_pairs_are_accepted() -> TestResult {
 
 #[test]
 fn game_80_vector_amounts_are_preserved() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("80_amount_vector")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("80_amount_vector")?;
     let sender = wallet_with_pair("88");
     let receiver = wallet_with_pair("89");
 
-    for amount in [
+    for (sequence, amount) in ([
         1u64,
         10,
         SLOT_ENTRY_FEE_MICRO,
         SLOT_ENTRY_FEE_MICRO.saturating_add(1),
-    ] {
-        enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, amount, &logger)?;
+    ])
+    .into_iter()
+    .enumerate()
+    {
+        enqueue_game_transfer(
+            &manager,
+            &sender,
+            &receiver,
+            amount,
+            sequence as u64,
+            &logger,
+        )?;
     }
 
     assert_eq!(tx_count(db.as_ref())?, 4);
@@ -1149,12 +1224,19 @@ fn game_80_vector_amounts_are_preserved() -> TestResult {
 
 #[test]
 fn game_81_load_test_enqueue_50_distinct_transfers() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("81_load_50")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("81_load_50")?;
     let receiver = wallet_with_pair("8a");
 
-    for amount in 1u64..=50u64 {
+    for (sequence, amount) in (1u64..=50u64).into_iter().enumerate() {
         let sender = wallet_with_pair("8b");
-        enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, amount, &logger)?;
+        enqueue_game_transfer(
+            &manager,
+            &sender,
+            &receiver,
+            amount,
+            sequence as u64,
+            &logger,
+        )?;
     }
 
     assert_eq!(tx_count(db.as_ref())?, 50);
@@ -1164,12 +1246,14 @@ fn game_81_load_test_enqueue_50_distinct_transfers() -> TestResult {
 
 #[test]
 fn game_82_load_test_100_duplicate_transfers_remain_one() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("82_load_100_dupes")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("82_load_100_dupes")?;
     let sender = wallet_with_pair("8c");
     let receiver = wallet_with_pair("8d");
 
-    for _ in 0..100usize {
-        enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, 1, &logger)?;
+    let tx = game_transfer(&sender, &receiver, 1, 0)?;
+    enqueue_transfer_to_mempool(&manager, &tx, &logger)?;
+    for _ in 1..100usize {
+        assert!(enqueue_transfer_to_mempool(&manager, &tx, &logger).is_err());
     }
 
     assert_eq!(tx_count(db.as_ref())?, 1);
@@ -1179,13 +1263,14 @@ fn game_82_load_test_100_duplicate_transfers_remain_one() -> TestResult {
 
 #[test]
 fn game_83_load_test_mixed_duplicates_and_unique_amounts() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("83_mixed_dupes_unique")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("83_mixed_dupes_unique")?;
     let sender = wallet_with_pair("8e");
     let receiver = wallet_with_pair("8f");
 
-    for amount in 1u64..=20u64 {
-        enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, amount, &logger)?;
-        enqueue_transfer_to_mempool(db.as_ref(), &sender, &receiver, amount, &logger)?;
+    for (sequence, amount) in (1u64..=20u64).into_iter().enumerate() {
+        let tx = game_transfer(&sender, &receiver, amount, sequence as u64)?;
+        enqueue_transfer_to_mempool(&manager, &tx, &logger)?;
+        assert!(enqueue_transfer_to_mempool(&manager, &tx, &logger).is_err());
     }
 
     assert_eq!(tx_count(db.as_ref())?, 20);
@@ -1207,7 +1292,7 @@ fn game_84_logger_accepts_slot_error_event() -> TestResult {
 
 #[test]
 fn game_85_context_send_callback_can_record_netcmd() -> TestResult {
-    let (_temp, opts, _manager, db, logger) = make_blockchain_db("85_context_send")?;
+    let (_temp, opts, manager, _db, logger) = make_blockchain_db("85_context_send")?;
     let mut sent = 0usize;
     let mut send_cb = |_cmd: NetCmd| {
         sent = sent.saturating_add(1);
@@ -1215,15 +1300,13 @@ fn game_85_context_send_callback_can_record_netcmd() -> TestResult {
     };
     let mut bal_cb = |_addr: &str| 0u64;
 
-    let ctx = make_context(&opts, db.as_ref(), &logger, &mut send_cb, &mut bal_cb);
+    let ctx = make_context(&opts, &manager, &logger, &mut send_cb, &mut bal_cb);
 
-    (ctx.send_net_cmd)(NetCmd::SendTx(
-        remzar::blockchain::transaction_001_tx::Transaction::new(
-            wallet_with_pair("90"),
-            wallet_with_pair("91"),
-            1,
-        )?,
-    ))?;
+    (ctx.send_net_cmd)(NetCmd::SendTx(fixture_new(
+        wallet_with_pair("90"),
+        wallet_with_pair("91"),
+        1,
+    )?))?;
 
     drop(ctx);
     assert_eq!(sent, 1);
@@ -1232,23 +1315,23 @@ fn game_85_context_send_callback_can_record_netcmd() -> TestResult {
 
 #[test]
 fn game_86_context_balance_callback_can_return_house_balance() -> TestResult {
-    let (_temp, opts, _manager, db, logger) = make_blockchain_db("86_context_balance")?;
+    let (_temp, opts, manager, _db, logger) = make_blockchain_db("86_context_balance")?;
     let mut send_cb = |_cmd: NetCmd| Ok(());
     let mut bal_cb = |addr: &str| {
         if addr == SLOT_HOUSE_ADDRESS { 123 } else { 0 }
     };
 
-    let ctx = make_context(&opts, db.as_ref(), &logger, &mut send_cb, &mut bal_cb);
+    let ctx = make_context(&opts, &manager, &logger, &mut send_cb, &mut bal_cb);
     assert_eq!((ctx.get_balance_micro)(SLOT_HOUSE_ADDRESS), 123);
     Ok(())
 }
 
 #[test]
 fn game_87_context_exposes_logger_reference() -> TestResult {
-    let (_temp, opts, _manager, db, logger) = make_blockchain_db("87_context_logger")?;
+    let (_temp, opts, manager, _db, logger) = make_blockchain_db("87_context_logger")?;
     let mut send_cb = |_cmd: NetCmd| Ok(());
     let mut bal_cb = |_addr: &str| 0u64;
-    let ctx = make_context(&opts, db.as_ref(), &logger, &mut send_cb, &mut bal_cb);
+    let ctx = make_context(&opts, &manager, &logger, &mut send_cb, &mut bal_cb);
     ctx.json_logger
         .log_error_event("slot", "ContextLogger", "ok")
         .map_err(string_error)?;
@@ -1298,23 +1381,12 @@ fn game_91_default_game_cfg_matches_default_config() -> TestResult {
 
 #[test]
 fn game_92_enqueue_receiver_house_then_same_duplicate_dedupes() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("92_house_dedupe")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("92_house_dedupe")?;
     let player = wallet_with_pair("92");
 
-    enqueue_transfer_to_mempool(
-        db.as_ref(),
-        &player,
-        SLOT_HOUSE_ADDRESS,
-        SLOT_ENTRY_FEE_MICRO,
-        &logger,
-    )?;
-    enqueue_transfer_to_mempool(
-        db.as_ref(),
-        &player,
-        SLOT_HOUSE_ADDRESS,
-        SLOT_ENTRY_FEE_MICRO,
-        &logger,
-    )?;
+    let tx = game_transfer(&player, SLOT_HOUSE_ADDRESS, SLOT_ENTRY_FEE_MICRO, 0)?;
+    enqueue_transfer_to_mempool(&manager, &tx, &logger)?;
+    assert!(enqueue_transfer_to_mempool(&manager, &tx, &logger).is_err());
 
     assert_eq!(tx_count(db.as_ref())?, 1);
     assert_eq!(tx_hash_count(db.as_ref())?, 1);
@@ -1323,24 +1395,18 @@ fn game_92_enqueue_receiver_house_then_same_duplicate_dedupes() -> TestResult {
 
 #[test]
 fn game_93_enqueue_house_payout_then_duplicate_dedupes() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("93_house_payout_dedupe")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("93_house_payout_dedupe")?;
     let player = wallet_with_pair("93");
     let game = SlotMachineGame::default();
 
-    enqueue_transfer_to_mempool(
-        db.as_ref(),
-        SLOT_HOUSE_ADDRESS,
+    let tx = game_transfer(
+        &wallet_with_pair("house payout"),
         &player,
         game.max_payout_micro(),
-        &logger,
+        0,
     )?;
-    enqueue_transfer_to_mempool(
-        db.as_ref(),
-        SLOT_HOUSE_ADDRESS,
-        &player,
-        game.max_payout_micro(),
-        &logger,
-    )?;
+    enqueue_transfer_to_mempool(&manager, &tx, &logger)?;
+    assert!(enqueue_transfer_to_mempool(&manager, &tx, &logger).is_err());
 
     assert_eq!(tx_count(db.as_ref())?, 1);
     assert_eq!(tx_hash_count(db.as_ref())?, 1);
@@ -1349,16 +1415,26 @@ fn game_93_enqueue_house_payout_then_duplicate_dedupes() -> TestResult {
 
 #[test]
 fn game_94_enqueue_multiple_house_payout_amounts_are_distinct() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("94_house_payout_amounts")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("94_house_payout_amounts")?;
     let player = wallet_with_pair("94");
 
-    for amount in [
+    for (sequence, amount) in ([
         UNIT_DIVISOR,
         2u64.saturating_mul(UNIT_DIVISOR),
         5u64.saturating_mul(UNIT_DIVISOR),
         10u64.saturating_mul(UNIT_DIVISOR),
-    ] {
-        enqueue_transfer_to_mempool(db.as_ref(), SLOT_HOUSE_ADDRESS, &player, amount, &logger)?;
+    ])
+    .into_iter()
+    .enumerate()
+    {
+        enqueue_game_transfer(
+            &manager,
+            &wallet_with_pair("house payout"),
+            &player,
+            amount,
+            sequence as u64,
+            &logger,
+        )?;
     }
 
     assert_eq!(tx_count(db.as_ref())?, 4);
@@ -1368,12 +1444,13 @@ fn game_94_enqueue_multiple_house_payout_amounts_are_distinct() -> TestResult {
 
 #[test]
 fn game_95_mempool_values_are_nonempty_after_enqueue() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("95_values_nonempty")?;
-    enqueue_transfer_to_mempool(
-        db.as_ref(),
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("95_values_nonempty")?;
+    enqueue_game_transfer(
+        &manager,
         &wallet_with_pair("95"),
         &wallet_with_pair("96"),
         1,
+        0,
         &logger,
     )?;
 
@@ -1386,14 +1463,15 @@ fn game_95_mempool_values_are_nonempty_after_enqueue() -> TestResult {
 
 #[test]
 fn game_96_transaction_and_hash_cf_counts_match_after_unique_batch() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("96_cf_counts_match")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("96_cf_counts_match")?;
 
-    for idx in 1u64..=12u64 {
-        enqueue_transfer_to_mempool(
-            db.as_ref(),
+    for (sequence, idx) in (1u64..=12u64).into_iter().enumerate() {
+        enqueue_game_transfer(
+            &manager,
             &wallet_with_pair("97"),
             &wallet_with_pair("98"),
             idx,
+            sequence as u64,
             &logger,
         )?;
     }
@@ -1404,16 +1482,12 @@ fn game_96_transaction_and_hash_cf_counts_match_after_unique_batch() -> TestResu
 
 #[test]
 fn game_97_transaction_and_hash_cf_counts_match_after_duplicate_batch() -> TestResult {
-    let (_temp, _opts, _manager, db, logger) = make_blockchain_db("97_cf_counts_dupes")?;
+    let (_temp, _opts, manager, db, logger) = make_blockchain_db("97_cf_counts_dupes")?;
 
-    for _ in 0..12usize {
-        enqueue_transfer_to_mempool(
-            db.as_ref(),
-            &wallet_with_pair("99"),
-            &wallet_with_pair("9a"),
-            1,
-            &logger,
-        )?;
+    let tx = game_transfer(&wallet_with_pair("99"), &wallet_with_pair("9a"), 1, 0)?;
+    enqueue_transfer_to_mempool(&manager, &tx, &logger)?;
+    for _ in 1..12usize {
+        assert!(enqueue_transfer_to_mempool(&manager, &tx, &logger).is_err());
     }
 
     assert_eq!(tx_count(db.as_ref())?, tx_hash_count(db.as_ref())?);
@@ -1454,7 +1528,7 @@ fn game_99_wallet_proof_missing_file_uses_label_in_error() -> TestResult {
 
 #[test]
 fn game_100_full_noninteractive_slot_pipeline_smoke_test() -> TestResult {
-    let (_temp, opts, _manager, db, logger) = make_blockchain_db("100_pipeline")?;
+    let (_temp, opts, manager, db, logger) = make_blockchain_db("100_pipeline")?;
     let game = SlotMachineGame::default();
     let player = wallet_with_pair("9d");
 
@@ -1474,7 +1548,7 @@ fn game_100_full_noninteractive_slot_pipeline_smoke_test() -> TestResult {
         }
     };
 
-    let ctx = make_context(&opts, db.as_ref(), &logger, &mut send_cb, &mut bal_cb);
+    let ctx = make_context(&opts, &manager, &logger, &mut send_cb, &mut bal_cb);
 
     assert_eq!(
         (ctx.get_balance_micro)(SLOT_HOUSE_ADDRESS),
@@ -1482,21 +1556,9 @@ fn game_100_full_noninteractive_slot_pipeline_smoke_test() -> TestResult {
     );
     assert_eq!((ctx.get_balance_micro)(&player), SLOT_ENTRY_FEE_MICRO);
 
-    enqueue_transfer_to_mempool(
-        ctx.db,
-        &player,
-        SLOT_HOUSE_ADDRESS,
-        SLOT_ENTRY_FEE_MICRO,
-        ctx.json_logger,
-    )?;
-
-    (ctx.send_net_cmd)(NetCmd::SendTx(
-        remzar::blockchain::transaction_001_tx::Transaction::new(
-            player.clone(),
-            SLOT_HOUSE_ADDRESS.to_owned(),
-            SLOT_ENTRY_FEE_MICRO,
-        )?,
-    ))?;
+    let tx = game_transfer(&player, SLOT_HOUSE_ADDRESS, SLOT_ENTRY_FEE_MICRO, 0)?;
+    enqueue_transfer_to_mempool(ctx.db_manager, &tx, ctx.json_logger)?;
+    (ctx.send_net_cmd)(NetCmd::SendTx(tx))?;
 
     drop(ctx);
 

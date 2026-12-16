@@ -9,12 +9,15 @@ use tokio::sync::{Mutex as TokioMutex, mpsc, oneshot};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use tracing::info;
 
+use super::blockchain_003_orchestration_engine::{
+    OrchestrationEngine, OrchestrationEngineArgs, SigningKey,
+};
 use crate::blockchain::{
     blockchain_001_builder::BlockchainBuilder, transaction_005_tx_account_tree::AccountModelTree,
 };
 use crate::commandline::s_04_view_blockchain_console::ConsoleBus;
 use crate::consensus::por_000_ephemeral_registration::NodeEphemeral;
-use crate::consensus::por_005_time_management::TimeManager;
+use crate::consensus::por_005_time_management::{LocalMintStage, TimeManager};
 use crate::network::p2p_010_netcmd::NetCmd;
 use crate::network::{
     p2p_003_behaviour::{OutEvent, RemzarBehaviour},
@@ -25,11 +28,82 @@ use crate::runtime::p2p_001_sync_builders::P2pSync;
 use crate::runtime::p2p_005_sync_gossipsub::handle_gossipsub;
 use crate::runtime::p2p_006_sync_runtime::NodeOpts;
 use crate::storage::rocksdb_005_manager::RockDBManager;
+use crate::utility::resource_monitor::ResourceMonitor;
 use crate::utility::{alpha_002_error_detection_system::ErrorDetection, time_policy::TimePolicy};
 
-use super::blockchain_003_orchestration_engine::{
-    OrchestrationEngine, OrchestrationEngineArgs, SigningKey,
-};
+// Runtime scheduling only: this module never changes consensus eligibility,
+// quorum, leader selection, signatures, or block acceptance rules.
+mod slot_scheduler {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Attempt {
+        Initial,
+        Retry,
+    }
+
+    #[derive(Debug, Default)]
+    pub(super) struct SlotScheduler {
+        slot: Option<u64>,
+        target_height: u64,
+        last_round: Option<u64>,
+        attempted_in_slot: bool,
+        closed: bool,
+    }
+
+    impl SlotScheduler {
+        /// Observe the actual wall-clock slot, never an interval tick count.
+        pub(super) fn observe(&mut self, slot: u64, target_height: u64) -> bool {
+            match self.slot {
+                Some(previous) if slot < previous => false,
+                Some(previous) if slot == previous => {
+                    if target_height != self.target_height {
+                        self.closed = true;
+                    }
+                    false
+                }
+                _ => {
+                    self.slot = Some(slot);
+                    // A height-based round can straddle a wall-clock slot.
+                    // Preserve its reservation across that boundary.
+                    if self.target_height != target_height {
+                        self.last_round = None;
+                    }
+                    self.target_height = target_height;
+                    self.attempted_in_slot = false;
+                    self.closed = false;
+                    true
+                }
+            }
+        }
+
+        /// Reserve one attempt per eligible round. A budget denial does not
+        /// consume the round or permanently close the slot. All callers still
+        /// go through the engine's canonical preflight and fresh timing checks.
+        pub(super) fn attempt(
+            &mut self,
+            slot: u64,
+            target_height: u64,
+            round: u64,
+            budget_available: bool,
+        ) -> Option<Attempt> {
+            if self.slot != Some(slot)
+                || self.target_height != target_height
+                || self.closed
+                || !budget_available
+                || self.last_round.is_some_and(|last| round <= last)
+            {
+                return None;
+            }
+            let attempt = if !self.attempted_in_slot {
+                Attempt::Initial
+            } else {
+                Attempt::Retry
+            };
+            self.last_round = Some(round);
+            self.attempted_in_slot = true;
+            Some(attempt)
+        }
+    }
+}
 
 pub struct OrchestrationLoopArgs {
     pub db: Arc<RockDBManager>,
@@ -94,6 +168,33 @@ impl OrchestrationLoop {
         mut net_rx: Option<mpsc::Receiver<NetCmd>>,
         opts: &NodeOpts,
     ) -> Result<(), ErrorDetection> {
+        // Keep the explorer alive for the lifetime of this node loop.
+        let _explorer =
+            match crate::explorer::explorer_001_api::start_from_env(Arc::clone(&self.engine.db))
+                .await
+            {
+                Ok(handle) => handle,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "[EXPLORER] API startup failed; node continues"
+                    );
+                    None
+                }
+            };
+
+        // Retain the guard until normal exit, error return, or future cancellation.
+        let _resource_monitor = match std::path::absolute(&self.engine.db.directory.blockchain_path)
+            .and_then(|database_dir| {
+                ResourceMonitor::start(database_dir, chain.resource_state_sampler())
+            }) {
+            Ok(monitor) => Some(monitor),
+            Err(error) => {
+                tracing::warn!(%error, "[RESOURCE] Monitor startup failed; node continues");
+                None
+            }
+        };
+
         tracing::debug!(
             "{} Joining all gossip topics at startup…",
             Self::runtime_log_timestamp()
@@ -113,76 +214,29 @@ impl OrchestrationLoop {
             !self.engine.local_wallet.is_empty()
         );
 
-        // `bi` is the OUTER slot length (e.g. 30 seconds).
-        // We do NOT change this. It remains the only thing that opens a new
-        // slot/height mint window.
+        self.engine.tm.cfg().validate()?;
         let bi = self.engine.tm.block_interval();
-
-        // `tau` is the deterministic failover retry window INSIDE the slot.
-        // It is NOT allowed to become a second outer mint clock.
         let tau_secs = self.engine.tm.failover_window_secs().max(1);
         let tau = Duration::from_secs(tau_secs);
-
-        let now_unix = Self::now_unix_runtime()?;
-        let next_slot = self.engine.tm.current_slot(now_unix).saturating_add(1);
-        let start_unix = self.engine.tm.slot_start_unix(next_slot);
-        let start_after = Duration::from_secs(start_unix.saturating_sub(now_unix));
-
-        let n_validators = self.engine.log_ephemeral_boot_snapshot();
-
-        tracing::debug!(
-            "{} Timers aligned: block_interval={}s failover_window={}s next_slot={} start_after={}s n_validators={}",
-            Self::runtime_log_timestamp(),
-            bi.as_secs(),
-            tau.as_secs(),
-            next_slot,
-            start_after.as_secs(),
-            n_validators
-        );
-
+        // Admission is owned by TimeManager and rechecked by the engine and
+        // puzzle preparation after preflight; no separate scheduler threshold.
+        self.engine.log_ephemeral_boot_snapshot();
         self.engine.init_boot_heartbeat_round();
 
-        // Anchor all slot-related timers to the same aligned slot start.
-        let aligned_slot_start = Instant::now()
-            .checked_add(start_after)
-            .unwrap_or_else(Instant::now);
-
-        // Main slot-boundary mint attempt.
-        // This preserves the chain's normal 30-second cadence and is the ONLY
-        // place where a new slot target height is opened.
-        let mut mint_interval = interval_at(aligned_slot_start, bi);
-        mint_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
-        // Lightweight failover poll cadence.
-        //
-        // IMPORTANT:
-        // - this is NOT the retry window itself
-        // - it is only a frequent poll so we can detect exactly when a slot has
-        //   crossed into a later failover round
-        // - actual retry attempts are still gated by elapsed time + per-round latches
-        //
-        // Safety guard:
-        // if tau >= bi, failover retries are useless / degenerate, so disable the poll.
-        let failover_poll = Duration::from_millis(250);
-        let mut failover_poll_interval = if tau < bi {
-            let mut iv = interval_at(aligned_slot_start, failover_poll);
-            iv.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            Some(iv)
-        } else {
-            None
-        };
+        // The interval only wakes us. Wall-clock time determines slot and round.
+        let scheduler_poll = Duration::from_millis(250);
+        let mut scheduler_interval = interval_at(Instant::now(), scheduler_poll);
+        scheduler_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut scheduler = slot_scheduler::SlotScheduler::default();
 
         tracing::debug!(
-            "{} [BOOT][FAILOVER] slot={}s tau={}s retry_poll={}ms retry_inside_slot={}",
+            "{} [BOOT][SCHEDULER] slot={}s tau={}s poll={}ms wall_clock_slots=true",
             Self::runtime_log_timestamp(),
             bi.as_secs(),
-            tau.as_secs(),
-            failover_poll.as_millis(),
-            failover_poll_interval.is_some(),
+            tau_secs,
+            scheduler_poll.as_millis(),
         );
 
-        // Stronger remote-health path:
-        // sync should run at failover cadence, not only block cadence.
         let mut sync_interval = interval_at(Instant::now(), tau);
         sync_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -211,19 +265,13 @@ impl OrchestrationLoop {
             None
         };
 
-        let mut last_logged_tip = self.engine.db.get_tip_height().unwrap_or(0);
+        let mut last_logged_tip = self.engine.db.get_tip_height()?;
         let mut last_minted_height: Option<u64> = None;
 
         let mut mint_ticks: u64 = 0;
         let mut failover_retry_ticks: u64 = 0;
         let mut sync_ticks: u64 = 0;
         let mut registry_ticks: u64 = 0;
-
-        let mut active_slot: Option<u64> = None;
-        let mut active_slot_start_unix: Option<u64> = None;
-        let mut active_target_height: Option<u64> = None;
-        let mut active_slot_resolved: bool = true;
-        let mut active_last_attempted_round: Option<u64> = None;
 
         self.engine.refresh_wallet_peer_latch(swarm);
 
@@ -240,196 +288,185 @@ impl OrchestrationLoop {
                 .await;
         }
 
+        // Read-only preparation runs off the swarm task. Installation stays on
+        // this owner and rejects output if either height or hash has changed.
+        let mut validator_refresh: Option<
+            tokio::task::JoinHandle<
+                Result<crate::blockchain::validatorstate::PreparedValidatorState, ErrorDetection>,
+            >,
+        > = None;
+        let mut refresh_retry_at = Instant::now();
+
         loop {
             tokio::select! {
-                // Normal slot-boundary mint attempt.
-                //
-                // This is the ONLY place that opens a new slot target.
-                _ = mint_interval.tick() => {
-                    let open_now_unix = Self::now_unix_runtime()?;
-                    let slot_now = self.engine.tm.current_slot(open_now_unix);
-                    let slot_start_unix = self.engine.tm.slot_start_unix(slot_now);
-                    let target_height = self.engine.db.get_tip_height().unwrap_or(0).saturating_add(1);
-
-                    active_slot = Some(slot_now);
-                    active_slot_start_unix = Some(slot_start_unix);
-                    active_target_height = Some(target_height);
-                    active_slot_resolved = false;
-
-                    // Round 0 is consumed by the normal slot-boundary mint attempt.
-                    let initial_round = open_now_unix
-                        .saturating_sub(slot_start_unix)
-                        .div_euclid(tau_secs);
-                    active_last_attempted_round = Some(initial_round);
-
-                    tracing::debug!(
-                        "{} [SLOT][OPEN] slot={} slot_start={} target_height={} block_interval={}s failover_window={}s initial_round={}",
-                        Self::runtime_log_timestamp(),
-                        slot_now,
-                        slot_start_unix,
-                        target_height,
-                        bi.as_secs(),
-                        tau.as_secs(),
-                        initial_round,
-                    );
-
-                    self.engine.handle_mint_tick(
-                        chain,
-                        swarm,
-                        &mut miner,
-                        &mut last_logged_tip,
-                        &mut last_minted_height,
-                        &mut mint_ticks,
-                        is_founder_mode,
-                    ).await;
-
-                    let tip_after = self.engine.db.get_tip_height().unwrap_or(0);
-                    if tip_after >= target_height {
-                        active_slot_resolved = true;
-                        tracing::debug!(
-                            "{} [SLOT][RESOLVED] slot={} target_height={} tip_after={}",
-                            Self::runtime_log_timestamp(),
-                            slot_now,
-                            target_height,
-                            tip_after
-                        );
-                    } else {
-                        tracing::debug!(
-                            "{} [SLOT][PENDING] slot={} target_height={} tip_after={} waiting for next failover round",
-                            Self::runtime_log_timestamp(),
-                            slot_now,
-                            target_height,
-                            tip_after
-                        );
-                    }
-                }
-
-                // In-slot failover retry polling.
-                //
-                // This may retry ONLY the currently active slot target height.
-                // It must never open a new height inside the same 30s window.
-                Some(_) = async {
-                    if let Some(iv) = failover_poll_interval.as_mut() {
-                        iv.tick().await;
-                        Some(())
-                    } else {
-                        None::<()>
+                result = async {
+            match validator_refresh.as_mut() {
+                        Some(task) => task.await,
+                        None => future::pending().await,
                     }
                 } => {
-                    let retry_now_unix = Self::now_unix_runtime()?;
-                    let slot_now = self.engine.tm.current_slot(retry_now_unix);
-
-                    if let (Some(slot_id), Some(slot_start_unix), Some(target_height)) =
-                        (active_slot, active_slot_start_unix, active_target_height)
-                    {
-                        // If the slot is already resolved, do nothing.
-                        if active_slot_resolved {
-                            continue;
-                        }
-                        // If the wall clock has moved to a new slot, retries for the
-                        // previous slot are no longer allowed.
-                        else if slot_now != slot_id {
-                            tracing::debug!(
-                                "{} [FAILOVER] skip retry: slot advanced (active_slot={} current_slot={} target_height={})",
-                                Self::runtime_log_timestamp(),
-                                slot_id,
-                                slot_now,
-                                target_height
-                            );
-                            active_slot_resolved = true;
-                        } else {
-                            let tip_now = self.engine.db.get_tip_height().unwrap_or(0);
-
-                            // If someone already filled the target height, resolve the slot
-                            // and do not retry.
-                            if tip_now >= target_height {
-                                active_slot_resolved = true;
-                                tracing::debug!(
-                                    "{} [FAILOVER] target already resolved inside slot={} target_height={} tip_now={}",
-                                    Self::runtime_log_timestamp(),
-                                    slot_id,
-                                    target_height,
-                                    tip_now
-                                );
-                            } else {
-                                let elapsed_in_slot =
-                                    retry_now_unix.saturating_sub(slot_start_unix);
-                                let proposal_deadline_secs =
-                                    self.engine.tm.proposal_deadline_secs().max(1);
-                                let current_round = elapsed_in_slot.div_euclid(tau_secs);
-
-                                // Never retry before slot_start + tau.
-                                if elapsed_in_slot < tau_secs {
-                                    continue;
-                                }
-
-                                // Do not retry beyond the proposal window.
-                                if elapsed_in_slot >= proposal_deadline_secs {
-                                    tracing::debug!(
-                                        "{} [FAILOVER] skip retry: past proposal deadline slot={} target_height={} elapsed={}s deadline={}s",
-                                        Self::runtime_log_timestamp(),
-                                        slot_id,
-                                        target_height,
-                                        elapsed_in_slot,
-                                        proposal_deadline_secs
-                                    );
-                                    active_slot_resolved = true;
-                                    continue;
-                                }
-
-                                // Retry at most once per round transition.
-                                if let Some(last_round) = active_last_attempted_round
-                                    && current_round <= last_round
-                                {
-                                    continue;
-                                }
-                                active_last_attempted_round = Some(current_round);
-
-                                tracing::debug!(
-                                    "{} [FAILOVER] retrying unresolved slot={} target_height={} tip_now={} elapsed={}s round={} tau={}s",
-                                    Self::runtime_log_timestamp(),
-                                    slot_id,
-                                    target_height,
-                                    tip_now,
-                                    elapsed_in_slot,
-                                    current_round,
-                                    tau.as_secs(),
-                                );
-
-                                self.engine.handle_failover_retry_tick(
-                                    chain,
-                                    swarm,
-                                    &mut miner,
-                                    &mut last_logged_tip,
-                                    &mut last_minted_height,
-                                    &mut failover_retry_ticks,
-                                    is_founder_mode,
-                                ).await;
-
-                                let tip_after = self.engine.db.get_tip_height().unwrap_or(0);
-                                if tip_after >= target_height {
-                                    active_slot_resolved = true;
-                                    tracing::debug!(
-                                        "{} [FAILOVER] resolved slot={} target_height={} tip_after={} round={}",
-                                        Self::runtime_log_timestamp(),
-                                        slot_id,
-                                        target_height,
-                                        tip_after,
-                                        current_round
-                                    );
-                                } else {
-                                    tracing::debug!(
-                                        "{} [FAILOVER] still pending slot={} target_height={} tip_after={} round={}",
-                                        Self::runtime_log_timestamp(),
-                                        slot_id,
-                                        target_height,
-                                        tip_after,
-                                        current_round
-                                    );
+                    validator_refresh = None;
+                    match result {
+                        Ok(Ok(prepared)) => {
+                            if let Some(builder) = miner.as_mut() {
+                                match builder.validator_state_mut().install_prepared(prepared) {
+                                    Ok(true) => {},
+                                    Ok(false) => tracing::debug!(
+                                        "[VALIDATORS][REFRESH] result=discarded_stale_parent"
+                                    ),
+                                    Err(error) => {
+                                        refresh_retry_at = Instant::now()
+                                            .checked_add(Duration::from_secs(1))
+                                            .ok_or_else(|| ErrorDetection::ValidationError {
+                                                message: "Validator refresh retry deadline overflow".into(),
+                                                tx_id: None,
+                                            })?;
+                                        tracing::warn!(?error, "[VALIDATORS][REFRESH] installation failed");
+                                    }
                                 }
                             }
                         }
+                        Ok(Err(error)) => {
+                            refresh_retry_at = Instant::now()
+                                .checked_add(Duration::from_secs(1))
+                                .ok_or_else(|| ErrorDetection::ValidationError {
+                                    message: "Validator refresh retry deadline overflow".into(),
+                                    tx_id: None,
+                                })?;
+                            tracing::warn!(?error, "[VALIDATORS][REFRESH] preparation failed; mint deferred");
+                        }
+                        Err(error) => {
+                            refresh_retry_at = Instant::now()
+                                .checked_add(Duration::from_secs(1))
+                                .ok_or_else(|| ErrorDetection::ValidationError {
+                                    message: "Validator refresh retry deadline overflow".into(),
+                                    tx_id: None,
+                                })?;
+                            tracing::warn!(?error, "[VALIDATORS][REFRESH] worker failed; mint deferred");
+                        }
                     }
+                }
+
+                // One owner of both slot opening and in-slot retries. A
+                // handler crossing a boundary cannot strand the next slot:
+                // the first subsequent poll observes and opens that slot.
+                _ = scheduler_interval.tick() => {
+                    // Do not reserve a round until canonical preparation is
+                    // complete. While the worker runs, swarm/sync/heartbeat
+                    // branches remain live. Recovery is retried at most once/s.
+                    if validator_refresh.is_some() || Instant::now() < refresh_retry_at {
+                        continue;
+                    }
+                    let Some(builder) = miner.as_mut() else { continue; };
+                    if !self.engine.prepare_mint_parent(chain, builder) {
+                        refresh_retry_at = Instant::now()
+                            .checked_add(Duration::from_secs(1))
+                            .ok_or_else(|| ErrorDetection::ValidationError {
+                                message: "Validator refresh retry deadline overflow".into(),
+                                tx_id: None,
+                            })?;
+                        continue;
+                    }
+                    match builder.validator_state().is_verified_at_current_tip() {
+                        Ok(true) => {},
+                        Ok(false) => {
+                            let snapshot = builder.validator_state().clone();
+                            validator_refresh = Some(tokio::task::spawn_blocking(move || {
+                                let started = std::time::Instant::now();
+                                let result = snapshot.prepare_refresh(None);
+                                tracing::debug!(
+                                    "[VALIDATORS][PREPARE] elapsed_ms={} success={}",
+                                    started.elapsed().as_millis(), result.is_ok(),
+                                );
+                                result
+                            }));
+                            continue;
+                        }
+                        Err(error) => {
+                            refresh_retry_at = Instant::now()
+                                .checked_add(Duration::from_secs(1))
+                                .ok_or_else(|| ErrorDetection::ValidationError {
+                                    message: "Validator refresh retry deadline overflow".into(),
+                                    tx_id: None,
+                                })?;
+                            tracing::warn!(?error, "[VALIDATORS][REFRESH] parent lookup failed; mint deferred");
+                            continue;
+                        }
+                    }
+                    // Fresh wall time AFTER preparation; no stale slot/round.
+                    let now = Self::now_unix_runtime()?;
+                    let slot = self.engine.tm.current_slot_checked(now)?;
+                    let target_height = self.engine.db.get_tip_height()?.checked_add(1)
+                        .ok_or_else(|| ErrorDetection::ValidationError {
+                            message: "Mint target height overflow".into(), tx_id: None,
+                        })?;
+                    let slot_start = self.engine.tm.slot_start_unix_checked(slot)?;
+                    let elapsed = self.engine.tm.secs_into_slot_checked(slot, now)?;
+                    if scheduler.observe(slot, target_height) {
+                        tracing::debug!(
+                            "{} [SLOT][OPEN] slot={} slot_start={} target_height={} elapsed={}s block_interval={}s failover_window={}s",
+                            Self::runtime_log_timestamp(), slot, slot_start,
+                            target_height, elapsed, bi.as_secs(), tau_secs,
+                        );
+                    }
+
+                    // A tip ahead of its nominal schedule must wait; asking for
+                    // its round early would turn a normal deferral into an error.
+                    if now < self.engine.tm.height_start_unix_checked(target_height)? {
+                        continue;
+                    }
+                    let stage = match miner.as_ref() {
+                        Some(stage_builder) => {
+                            let parent_height = target_height.checked_sub(1)
+                                .ok_or_else(|| ErrorDetection::ValidationError {
+                                    message: "Mint target has no parent height".into(),
+                                    tx_id: None,
+                                })?;
+                            let parent = self.engine.db.get_block_by_index(parent_height)?
+                                .ok_or_else(|| ErrorDetection::NotFound {
+                                    resource: format!("canonical mint parent {}", parent_height),
+                                })?;
+                            stage_builder.consensus().local_mint_stage(target_height, parent.block_hash)
+                        }
+                        None => LocalMintStage::NeedsPuzzle,
+                    };
+                    let Some(round) = self.engine.tm.local_attempt_round(target_height, now, stage)? else {
+                        continue;
+                    };
+                    let Some(attempt) = scheduler.attempt(
+                        slot, target_height, round, true,
+                    ) else {
+                        continue;
+                    };
+                    tracing::debug!(
+                        "{} [SCHEDULER][ATTEMPT] slot={} target_height={} round={} elapsed={}s kind={:?}",
+                        Self::runtime_log_timestamp(), slot, target_height,
+                        round, elapsed, attempt,
+                    );
+                    match attempt {
+                        slot_scheduler::Attempt::Initial => {
+                            self.engine.handle_mint_tick(
+                                chain, swarm, &mut miner, &mut last_logged_tip,
+                                &mut last_minted_height, &mut mint_ticks, is_founder_mode,
+                            ).await;
+                        }
+                        slot_scheduler::Attempt::Retry => {
+                            self.engine.handle_failover_retry_tick(
+                                chain, swarm, &mut miner, &mut last_logged_tip,
+                                &mut last_minted_height, &mut failover_retry_ticks,
+                                is_founder_mode,
+                            ).await;
+                        }
+                    }
+                    let tip_after = self.engine.db.get_tip_height()?;
+                    tracing::debug!(
+                        "{} [SCHEDULER][RESULT] slot={} target_height={} tip_after={} resolved={}",
+                        Self::runtime_log_timestamp(), slot, target_height,
+                        tip_after, tip_after >= target_height,
+                    );
+                    // The next observation closes the old target if the tip
+                    // advanced or rolled back. No additional height is opened
+                    // in this slot, even if another block arrives from a peer.
                 }
 
                 _ = sync_interval.tick() => {

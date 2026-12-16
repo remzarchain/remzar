@@ -9,35 +9,19 @@ mod network {
 }
 
 mod utility {
-    pub mod alpha_001_global_configuration {
-        use crate::utility::helper::UNIT_DIVISOR;
-
-        pub struct GlobalConfiguration;
-
-        impl GlobalConfiguration {
-            pub const STATE_COLUMN_NAME: &'static str = "state_data";
-            pub const ACCOUNT_COLUMN_NAME: &'static str = "wallet_accounts";
-            pub const TRANSACTION_BATCH_COLUMN_NAME: &'static str = "transaction_batch_data";
-
-            pub const MAX_TX_AMOUNT: u64 = 10_000_000_000_000_000;
-            pub const MAX_REWARD_SUPPLY: u64 = 200_000_000 * UNIT_DIVISOR;
-            pub const MAX_SUPPLY: u64 = Self::MAX_REWARD_SUPPLY;
-            pub const MAX_BLOCK_REWARD: u64 = 20 * UNIT_DIVISOR;
-
-            pub const MAX_TXS_PER_BLOCK: u64 = 7_500;
-
-            pub const REWARDLESS_PREFIX_BLOCKS: u64 = 1;
-            pub const HALVING_INTERVAL_BLOCKS: u64 = 500_000;
-            pub const REWARD_REDUCTION_SEQUENCE: &'static [u64] = &[
-                20 * UNIT_DIVISOR,
-                10 * UNIT_DIVISOR,
-                5 * UNIT_DIVISOR,
-                2 * UNIT_DIVISOR,
-                UNIT_DIVISOR,
-            ];
-            pub const STABILIZED_BLOCK_REWARD: u64 = UNIT_DIVISOR;
-            pub const TOTAL_REWARD_BLOCKS: u64 = 200_000_000;
+    pub mod time_policy { pub use crate::real_time_policy::*; }
+    // Type-only monitor boundary; never start background sampling in this target.
+    pub mod resource_monitor {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct StateSnapshot {
+            pub balances: usize, pub recent_blocks: usize, pub recent_blocks_cap: usize,
+            pub pending_blocks: usize, pub pending_blocks_cap: usize,
+            pub tip_height: u64, pub has_tip: bool,
         }
+        pub type StateSampler = std::sync::Arc<dyn Fn() -> Option<StateSnapshot> + Send + Sync + 'static>;
+    }
+    pub mod alpha_001_global_configuration {
+        include!("../../src/utility/alpha_001_global_configuration.rs");
     }
 
     pub mod alpha_002_error_detection_system {
@@ -45,6 +29,8 @@ mod utility {
 
         #[derive(Debug, Clone)]
         pub enum ErrorDetection {
+            CryptographicError { message: String },
+            SignatureVerificationFailed { message: String },
             ValidationError {
                 message: String,
                 tx_id: Option<String>,
@@ -68,6 +54,7 @@ mod utility {
         impl fmt::Display for ErrorDetection {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 match self {
+                    Self::CryptographicError { message } | Self::SignatureVerificationFailed { message } => write!(f, "{message}"),
                     ErrorDetection::ValidationError { message, tx_id } => {
                         write!(f, "Validation error: {message}, tx_id={tx_id:?}")
                     }
@@ -93,6 +80,44 @@ mod utility {
     }
 
     pub mod helper {
+        pub fn decode_hex_to_64(hex_str: &str) -> Result<[u8; 64], ErrorDetection> {
+            let bytes = hex::decode(hex_str).map_err(|e| ErrorDetection::ValidationError {
+                message: format!("Invalid hex in configuration: {:?}", e),
+                tx_id: None,
+            })?;
+        
+            if bytes.len() != 64 {
+                return Err(ErrorDetection::ValidationError {
+                    message: format!(
+                        "Expected a 64-byte value in configuration (128 hex chars), got {} bytes",
+                        bytes.len()
+                    ),
+                    tx_id: None,
+                });
+            }
+        
+            let array: [u8; 64] =
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| ErrorDetection::ValidationError {
+                        message: "Expected a 64-byte value in configuration".to_string(),
+                        tx_id: None,
+                    })?;
+        
+            Ok(array)
+        }
+        pub fn derive_wallet_id_from_pubkey_bytes(pk_bytes: &[u8]) -> String {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(pk_bytes);
+        
+            let mut out = [0u8; 64];
+            hasher.finalize_xof().fill(&mut out);
+        
+            // hex::encode outputs lowercase
+            format!("r{}", hex::encode(out))
+        }
+
         use super::alpha_002_error_detection_system::ErrorDetection;
 
         pub const UNIT_DIVISOR: u64 = 100_000_000;
@@ -139,7 +164,7 @@ mod utility {
         }
 
         #[inline]
-        pub fn parse_wallet_address_bytes(bytes: &[u8]) -> Result<String, ErrorDetection> {
+        pub fn parse_wallet_address_bytes(bytes: &[u8]) -> Result<&str, ErrorDetection> {
             if bytes.iter().any(|&b| b == 0) {
                 return Err(ErrorDetection::ValidationError {
                     message: "Wallet address contains NUL byte".into(),
@@ -180,7 +205,7 @@ mod utility {
                 });
             }
 
-            Ok(s.to_string())
+            Ok(s)
         }
 
         #[inline]
@@ -358,6 +383,12 @@ mod utility {
         pub struct RemzarHash;
 
         impl RemzarHash {
+            pub fn compute_bytes_hash(bytes: &[u8]) -> [u8; 64] {
+                let mut out = [0; 64];
+                blake3::Hasher::new().update(bytes).finalize_xof().fill(&mut out);
+                out
+            }
+
             fn blake3_xof64(bytes: &[u8]) -> [u8; 64] {
                 let mut h = Hasher::new();
                 h.update(bytes);
@@ -596,6 +627,7 @@ mod tokens {
 }
 
 mod blockchain {
+    pub mod transaction_007_authorization { pub use crate::real_transaction_authorization::*; }
     pub mod halving_schedule {
         use crate::utility::alpha_001_global_configuration::GlobalConfiguration;
 
@@ -685,7 +717,7 @@ mod blockchain {
                 hasher.finalize_xof().fill(&mut block_hash);
 
                 Self {
-                    metadata: BlockMetadata::new(index, current_unix_secs(), previous_hash),
+                    metadata: BlockMetadata::new(index, 1_776_000_000u64.saturating_add(index), previous_hash),
                     batch_key,
                     miner,
                     block_hash,
@@ -697,6 +729,20 @@ mod blockchain {
                 &self.miner
             }
 
+            pub fn validate_structural(&self) -> Result<(), ErrorDetection> {
+                crate::utility::time_policy::TimePolicy::validate_unix_secs_structural("fuzz block timestamp", self.metadata.timestamp)?;
+                self.validate(None)
+            }
+            pub fn validate_with_parent(&self, parent: &Self) -> Result<(), ErrorDetection> {
+                self.validate_structural()?;
+                parent.validate_structural()?;
+                if parent.metadata.index.checked_add(1) != Some(self.metadata.index)
+                    || self.metadata.previous_hash != parent.block_hash
+                    || self.metadata.timestamp <= parent.metadata.timestamp {
+                    return Err(ErrorDetection::ValidationError { message: "invalid parent linkage or timestamp".into(), tx_id: None });
+                }
+                Ok(())
+            }
             pub fn validate(&self, _now: Option<u64>) -> Result<(), ErrorDetection> {
                 if self.metadata.index > 0 {
                     canon_wallet_id_checked(&self.miner)?;
@@ -715,111 +761,7 @@ mod blockchain {
     }
 
     pub mod transaction_001_tx {
-        use chrono::Utc;
-        use postcard::{from_bytes, to_allocvec};
-        use serde::{Deserialize, Serialize};
-
-        use crate::utility::alpha_002_error_detection_system::ErrorDetection;
-        use crate::utility::helper::{
-            REMZAR_WALLET_LEN, canon_wallet_id_checked, parse_wallet_address_bytes,
-        };
-
-        #[repr(C)]
-        #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-        pub struct Transaction {
-            #[serde(with = "serde_big_array::BigArray")]
-            pub sender: [u8; REMZAR_WALLET_LEN],
-
-            #[serde(with = "serde_big_array::BigArray")]
-            pub receiver: [u8; REMZAR_WALLET_LEN],
-
-            pub amount: u64,
-            pub timestamp: u64,
-        }
-
-        impl Transaction {
-            pub fn new(
-                sender: String,
-                receiver: String,
-                amount: u64,
-            ) -> Result<Self, ErrorDetection> {
-                let sender_canon = canon_wallet_id_checked(&sender)?;
-                let receiver_canon = canon_wallet_id_checked(&receiver)?;
-
-                if sender_canon == receiver_canon {
-                    return Err(ErrorDetection::ValidationError {
-                        message: "Sender and receiver cannot be the same".into(),
-                        tx_id: None,
-                    });
-                }
-
-                if amount == 0 {
-                    return Err(ErrorDetection::ValidationError {
-                        message: "Transaction amount must be greater than zero".into(),
-                        tx_id: None,
-                    });
-                }
-
-                let mut sender_arr = [0u8; REMZAR_WALLET_LEN];
-                sender_arr.copy_from_slice(sender_canon.as_bytes());
-
-                let mut receiver_arr = [0u8; REMZAR_WALLET_LEN];
-                receiver_arr.copy_from_slice(receiver_canon.as_bytes());
-
-                let timestamp =
-                    u64::try_from(Utc::now().timestamp()).unwrap_or(946_684_800);
-
-                Ok(Self {
-                    sender: sender_arr,
-                    receiver: receiver_arr,
-                    amount,
-                    timestamp,
-                })
-            }
-
-            pub fn validate(&self) -> Result<(), ErrorDetection> {
-                let sender = parse_wallet_address_bytes(&self.sender)?;
-                let receiver = parse_wallet_address_bytes(&self.receiver)?;
-
-                if sender == receiver {
-                    return Err(ErrorDetection::ValidationError {
-                        message: "Sender and receiver cannot be the same".into(),
-                        tx_id: None,
-                    });
-                }
-
-                if self.amount == 0 {
-                    return Err(ErrorDetection::ValidationError {
-                        message: "Transaction amount must be greater than zero".into(),
-                        tx_id: None,
-                    });
-                }
-
-                Ok(())
-            }
-
-            pub fn serialize(&self) -> Result<Vec<u8>, ErrorDetection> {
-                to_allocvec(self).map_err(|e| ErrorDetection::SerializationError {
-                    details: e.to_string(),
-                })
-            }
-
-            pub fn deserialize(bytes: &[u8]) -> Result<Self, ErrorDetection> {
-                let tx: Self = from_bytes(bytes).map_err(|e| {
-                    ErrorDetection::SerializationError {
-                        details: e.to_string(),
-                    }
-                })?;
-
-                tx.validate()?;
-
-                Ok(tx)
-            }
-
-            pub fn id(&self) -> Result<String, ErrorDetection> {
-                Ok(blake3::hash(&self.serialize()?).to_hex().to_string())
-            }
-        }
+        pub use crate::real_transaction::*;
     }
 
     pub mod transaction_002_tx_register {
@@ -1083,7 +1025,7 @@ mod blockchain {
                 return String::new();
             }
 
-            parse_wallet_address_bytes(trimmed).unwrap_or_default()
+            parse_wallet_address_bytes(trimmed).unwrap_or_default().to_owned()
         }
     }
 
@@ -1255,6 +1197,13 @@ mod blockchain {
                             });
                         }
 
+                        let expected_sequence = state.sequences.get(&sender).copied().unwrap_or(0);
+                        if tx.sequence != expected_sequence {
+                            return Err(ErrorDetection::ValidationError { message: "account sequence mismatch".into(), tx_id: None });
+                        }
+                        let next_sequence = expected_sequence.checked_add(1).ok_or_else(|| ErrorDetection::ValidationError {
+                            message: "account sequence exhausted".into(), tx_id: None,
+                        })?;
                         let sender_balance = state.balances.get(&sender).copied().unwrap_or(0);
 
                         if sender_balance < tx.amount {
@@ -1287,6 +1236,7 @@ mod blockchain {
                             .insert(sender.clone(), sender_balance.saturating_sub(tx.amount));
                         state.balances.insert(receiver.clone(), new_receiver);
 
+                        state.sequences.insert(sender.clone(), next_sequence);
                         touched_accounts.insert(sender);
                         touched_accounts.insert(receiver);
                     }
@@ -1599,7 +1549,7 @@ fuzz_target!(|data: &[u8]| {
     let db = RockDBManager::new_fake();
     let mut tree = AccountModelTree::with_manager(db.clone());
 
-    let sender = wallet_from_input(0xA1, data);
+    let sender = signing_wallet();
     let receiver = wallet_from_input(0xB2, data);
     let miner = wallet_from_input(0xC3, data);
 
@@ -1683,7 +1633,7 @@ fn fuzz_apply_transaction(
 ) {
     tree.set_balance(sender, amount.saturating_mul(2));
 
-    let tx = Transaction::new(sender.to_owned(), receiver.to_owned(), amount)
+    let tx = Transaction::new(sender.to_owned(), receiver.to_owned(), amount, tree.get_sequence(sender), signing_key())
         .expect("valid transfer tx must construct");
 
     let sender_before = tree.get_balance(sender);
@@ -1694,8 +1644,13 @@ fn fuzz_apply_transaction(
 
     assert_eq!(tree.get_balance(sender), sender_before - amount);
     assert_eq!(tree.get_balance(receiver), receiver_before + amount);
+    assert_eq!(tree.get_sequence(sender), tx.sequence + 1);
+    let balances_after = tree.get_balances();
+    assert!(tree.apply_transaction(&tx).is_err(), "replayed sequence must be rejected");
+    assert_eq!(tree.get_balances(), balances_after, "replay rejection must not mutate balances");
+    assert_eq!(tree.get_sequence(sender), tx.sequence + 1);
 
-    let unfunded = Transaction::new(sender.to_owned(), receiver.to_owned(), amount)
+    let unfunded = Transaction::new(sender.to_owned(), receiver.to_owned(), amount, tree.get_sequence(sender), signing_key())
         .expect("valid unfunded transfer tx must construct");
 
     tree.set_balance(sender, 0);
@@ -1763,6 +1718,8 @@ fn fuzz_state_roundtrip(tree: &AccountModelTree, db: RockDBManager) {
         .expect("load_state should read committed fake DB state");
 
     assert_eq!(loaded.get_balances(), original_balances);
+    assert_eq!(decoded.get_sequence(&signing_wallet()), tree.get_sequence(&signing_wallet()));
+    assert_eq!(loaded.get_sequence(&signing_wallet()), tree.get_sequence(&signing_wallet()));
     assert_eq!(loaded.total_issued_micro(), expected_total_issued);
     assert_eq!(loaded.rewards_issued_micro(), expected_rewards_issued);
 
@@ -1792,7 +1749,7 @@ fn fuzz_apply_batch(
 
     tree.set_balance(sender, transfer_amount.saturating_mul(2));
 
-    let transfer = Transaction::new(sender.to_owned(), receiver.to_owned(), transfer_amount)
+    let transfer = Transaction::new(sender.to_owned(), receiver.to_owned(), transfer_amount, tree.get_sequence(sender), signing_key())
         .expect("batch transfer must construct");
 
     let reward_receiver = wallet_from_input(0xD4, data);
@@ -1866,7 +1823,7 @@ fn fuzz_apply_block_with_batch(
     let amount = (read_u64(data, 32) % MAX_SAFE_TRANSFER).max(1);
     tree.set_balance(sender, amount.saturating_mul(2));
 
-    let transfer = Transaction::new(sender.to_owned(), receiver.to_owned(), amount)
+    let transfer = Transaction::new(sender.to_owned(), receiver.to_owned(), amount, tree.get_sequence(sender), signing_key())
         .expect("apply_block transfer tx must construct");
 
     let batch_key = format!("fuzz_apply_block_batch_{}", read_u64(data, 40));
@@ -2080,7 +2037,7 @@ fn fuzz_exercise_stub_api_surface(
     );
 
     let transfer_amount = (read_u64(data, 80) % MAX_SAFE_TRANSFER).max(1);
-    let tx = Transaction::new(sender.to_owned(), receiver.to_owned(), transfer_amount)
+    let tx = Transaction::new(sender.to_owned(), receiver.to_owned(), transfer_amount, 0, signing_key())
         .expect("stub surface transfer should construct");
     let tx_bytes = tx.serialize().expect("transfer serialize should work");
     let tx_roundtrip = Transaction::deserialize(&tx_bytes).expect("transfer deserialize should work");
@@ -2183,3 +2140,22 @@ fn read_u64(data: &[u8], offset: usize) -> u64 {
 
     u64::from_le_bytes(out)
 }
+#[path = "../../src/blockchain/transaction_007_authorization.rs"]
+mod real_transaction_authorization;
+
+// Reproducible test identity only. Production authorization and transaction
+// verification remain real; no authorization-success stub is used.
+fn signing_key() -> &'static fips204::ml_dsa_65::PrivateKey {
+    use fips204::traits::KeyGen;
+    static KEY: std::sync::OnceLock<fips204::ml_dsa_65::PrivateKey> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| fips204::ml_dsa_65::KG::keygen_from_seed(&[0x51; 32]).1)
+}
+fn signing_wallet() -> String {
+    use fips204::traits::{Signer, SerDes};
+    utility::helper::derive_wallet_id_from_pubkey_bytes(&signing_key().get_public_key().into_bytes())
+}
+
+#[path = "../../src/blockchain/transaction_001_tx.rs"]
+mod real_transaction;
+#[path = "../../src/utility/time_policy.rs"]
+mod real_time_policy;

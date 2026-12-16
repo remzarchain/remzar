@@ -10,7 +10,9 @@ use remzar::{
         reorg_004_batch_index::ReorgBatchIndex, reorg_006_manager::ReorgManager,
     },
     runtime::{
-        p2p_001_sync_builders::{P2pSync, REMZAR_HASH_BYTES_LEN, RemzarHashBytes},
+        p2p_001_sync_builders::{
+            P2pSync, PendingBatchRequest, REMZAR_HASH_BYTES_LEN, RemzarHashBytes,
+        },
         p2p_006_sync_runtime::NodeOpts,
     },
     storage::rocksdb_005_manager::RockDBManager,
@@ -281,8 +283,12 @@ fn push_block_backlog(sync: &mut P2pSync, peer: PeerId, start: u64, count: u64, 
 
 fn push_batch_backlog(sync: &mut P2pSync, peer: PeerId, start: u64, count: u64, retries: u8) {
     for offset in 0..count {
-        sync.batch_queue
-            .push_back((peer, start.saturating_add(offset), retries));
+        sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx: start.saturating_add(offset),
+            retries_left: retries,
+            expected_block_hash: None,
+        });
     }
 }
 

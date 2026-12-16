@@ -52,9 +52,9 @@ fn test_config(kind: PorPuzzleKind, target_secs: u64) -> PorConsensusConfig {
     }
 }
 
-fn zero_delay_engine(kind: PorPuzzleKind) -> PorPuzzleEngine {
+fn network_duration_engine(kind: PorPuzzleKind) -> PorPuzzleEngine {
     PorPuzzleEngine::new(PorConsensusConfig {
-        target_block_time: Duration::ZERO,
+        target_block_time: PorConsensusConfig::from_globals().target_block_time,
         puzzle_kind: kind,
         max_local_puzzle_ms: 1,
     })
@@ -104,9 +104,9 @@ fn packed_factor_solution(n: u64, p: u64) -> u128 {
     (u128::from(n) << 64) | u128::from(p)
 }
 
-fn find_verifiable_factorization_case() -> TestResult<(PorPuzzleEngine, PorPuzzleHeader, u64, u128)>
-{
-    let engine = zero_delay_engine(PorPuzzleKind::FactorizationDelayDev);
+fn find_bounded_non_network_factorization_case()
+-> TestResult<(PorPuzzleEngine, PorPuzzleHeader, u64, u128)> {
+    let engine = network_duration_engine(PorPuzzleKind::FactorizationDelayDev);
     let validator = wallet(900);
 
     for seed in 0_u64..1_000_000_u64 {
@@ -122,9 +122,9 @@ fn find_verifiable_factorization_case() -> TestResult<(PorPuzzleEngine, PorPuzzl
     Err(test_error("could not find bounded factorization case"))
 }
 
-fn validation_message(result: Result<(), ErrorDetection>) -> TestResult<String> {
+fn validation_message<T>(result: Result<T, ErrorDetection>) -> TestResult<String> {
     match result {
-        Ok(()) => Err(test_error(
+        Ok(_) => Err(test_error(
             "expected validation error but validation succeeded",
         )),
         Err(ErrorDetection::ValidationError { message, tx_id }) => {
@@ -179,7 +179,7 @@ fn test_03_engine_clone_preserves_configuration() {
 
 #[test]
 fn test_04_engine_debug_contains_type_and_config_field() {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let debug_text = format!("{engine:?}");
 
     assert!(debug_text.contains("PorPuzzleEngine"));
@@ -188,7 +188,7 @@ fn test_04_engine_debug_contains_type_and_config_field() {
 
 #[test]
 fn test_05_derive_puzzle_is_deterministic_for_same_inputs() {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(5);
     let hash = prev_hash(5);
 
@@ -204,7 +204,7 @@ fn test_05_derive_puzzle_is_deterministic_for_same_inputs() {
 
 #[test]
 fn test_06_derive_puzzle_records_expected_height() {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let header = engine.derive_puzzle(123_456, &wallet(6), prev_hash(6));
 
     assert_eq!(header.height, 123_456);
@@ -212,7 +212,7 @@ fn test_06_derive_puzzle_records_expected_height() {
 
 #[test]
 fn test_07_derive_puzzle_records_expected_prev_hash() {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let hash = prev_hash(7);
     let header = engine.derive_puzzle(7, &wallet(7), hash);
 
@@ -221,8 +221,8 @@ fn test_07_derive_puzzle_records_expected_prev_hash() {
 
 #[test]
 fn test_08_derive_puzzle_uses_engine_puzzle_kind() {
-    let fib_engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
-    let fact_engine = zero_delay_engine(PorPuzzleKind::FactorizationDelayDev);
+    let fib_engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
+    let fact_engine = network_duration_engine(PorPuzzleKind::FactorizationDelayDev);
     let validator = wallet(8);
     let hash = prev_hash(8);
 
@@ -235,7 +235,7 @@ fn test_08_derive_puzzle_uses_engine_puzzle_kind() {
 
 #[test]
 fn test_09_derive_puzzle_canonicalizes_uppercase_wallet() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let canonical = wallet(9);
     let uppercase = canonical.to_ascii_uppercase();
 
@@ -248,7 +248,7 @@ fn test_09_derive_puzzle_canonicalizes_uppercase_wallet() -> TestResult {
 
 #[test]
 fn test_10_derive_puzzle_canonicalizes_trimmed_wallet() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let canonical = wallet(10);
     let trimmed = format!(" \n{}\t ", canonical.to_ascii_uppercase());
 
@@ -261,7 +261,7 @@ fn test_10_derive_puzzle_canonicalizes_trimmed_wallet() -> TestResult {
 
 #[test]
 fn test_11_derive_puzzle_uses_fixed_marker_for_invalid_wallet() {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
 
     let header = engine.derive_puzzle(11, "not-a-wallet", prev_hash(11));
 
@@ -310,7 +310,7 @@ fn test_16_fibonacci_param_for_target_61_sec_is_in_expected_vector_range() {
 
 #[test]
 fn test_17_factorization_param_is_always_between_one_and_four() {
-    let engine = zero_delay_engine(PorPuzzleKind::FactorizationDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FactorizationDelayDev);
 
     for seed in 0_u64..128_u64 {
         let header = engine.derive_puzzle(seed, &wallet(seed), prev_hash(seed));
@@ -320,7 +320,7 @@ fn test_17_factorization_param_is_always_between_one_and_four() {
 
 #[test]
 fn test_18_solve_fibonacci_returns_header_and_expected_output() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let header = engine.derive_puzzle(18, &wallet(18), prev_hash(18));
 
     let solution = engine.solve_locally_checked(&header)?;
@@ -331,12 +331,13 @@ fn test_18_solve_fibonacci_returns_header_and_expected_output() -> TestResult {
     assert_eq!(solution.header.kind, header.kind);
     assert_eq!(solution.header.param, header.param);
     assert_eq!(solution.output, fib_u128(header.param));
+    assert!(u128::from(solution.solved_in_ms) >= engine.config().target_block_time.as_millis());
     Ok(())
 }
 
 #[test]
 fn test_19_verify_checked_accepts_valid_fibonacci_solution() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(19);
     let hash = prev_hash(19);
     let header = engine.derive_puzzle(19, &validator, hash);
@@ -349,7 +350,7 @@ fn test_19_verify_checked_accepts_valid_fibonacci_solution() -> TestResult {
 
 #[test]
 fn test_20_verify_boolean_accepts_valid_fibonacci_solution() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(20);
     let hash = prev_hash(20);
     let header = engine.derive_puzzle(20, &validator, hash);
@@ -361,7 +362,7 @@ fn test_20_verify_boolean_accepts_valid_fibonacci_solution() -> TestResult {
 
 #[test]
 fn test_21_verify_checked_rejects_wrong_expected_height() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(21);
     let hash = prev_hash(21);
     let header = engine.derive_puzzle(21, &validator, hash);
@@ -375,7 +376,7 @@ fn test_21_verify_checked_rejects_wrong_expected_height() -> TestResult {
 
 #[test]
 fn test_22_verify_checked_rejects_wrong_expected_validator() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(22);
     let wrong_validator = wallet(23);
     let hash = prev_hash(22);
@@ -390,7 +391,7 @@ fn test_22_verify_checked_rejects_wrong_expected_validator() -> TestResult {
 
 #[test]
 fn test_23_verify_checked_rejects_wrong_expected_prev_hash() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(23);
     let hash = prev_hash(23);
     let wrong_hash = prev_hash(24);
@@ -405,7 +406,7 @@ fn test_23_verify_checked_rejects_wrong_expected_prev_hash() -> TestResult {
 
 #[test]
 fn test_24_verify_checked_rejects_wrong_fibonacci_output() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(24);
     let hash = prev_hash(24);
     let header = engine.derive_puzzle(24, &validator, hash);
@@ -421,7 +422,7 @@ fn test_24_verify_checked_rejects_wrong_fibonacci_output() -> TestResult {
 
 #[test]
 fn test_25_verify_boolean_rejects_wrong_fibonacci_output() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(25);
     let hash = prev_hash(25);
     let header = engine.derive_puzzle(25, &validator, hash);
@@ -434,8 +435,8 @@ fn test_25_verify_boolean_rejects_wrong_fibonacci_output() -> TestResult {
 }
 
 #[test]
-fn test_26_solve_normalizes_malicious_fibonacci_param_above_cap() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+fn test_26_solve_rejects_malicious_fibonacci_param_above_cap() -> TestResult {
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let header = PorPuzzleHeader {
         height: 26,
         validator: wallet(26),
@@ -444,35 +445,22 @@ fn test_26_solve_normalizes_malicious_fibonacci_param_above_cap() -> TestResult 
         param: 10_000,
     };
 
-    let solution = engine.solve_locally_checked(&header)?;
-
-    assert_eq!(solution.header.param, 44);
-    assert_eq!(solution.output, fib_u128(44));
+    let message = validation_message(engine.solve_locally_checked(&header))?;
+    assert!(message.contains("Noncanonical local puzzle header"));
     Ok(())
 }
 
 #[test]
-fn test_27_solve_normalizes_invalid_wallet_to_fixed_marker() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
-    let header = PorPuzzleHeader {
-        height: 27,
-        validator: "not-a-wallet".to_string(),
-        prev_block_hash: prev_hash(27),
-        kind: PorPuzzleKind::FibonacciDelayDev,
-        param: 30,
-    };
-
-    let solution = engine.solve_locally_checked(&header)?;
-
-    assert_eq!(solution.header.validator, "por:<invalid-wallet>");
-    assert_eq!(solution.output, fib_u128(30));
+fn test_27_solve_rejects_invalid_wallet() -> TestResult {
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
+    let header = engine.derive_puzzle(27, "not-a-wallet", prev_hash(27));
+    assert!(engine.solve_locally_checked(&header).is_err());
     Ok(())
 }
 
 #[test]
-fn test_28_verify_accepts_solution_header_with_uppercase_validator_after_normalization()
--> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+fn test_28_verify_rejects_noncanonical_uppercase_solution_header() -> TestResult {
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(28);
     let hash = prev_hash(28);
     let header = engine.derive_puzzle(28, &validator, hash);
@@ -480,14 +468,15 @@ fn test_28_verify_accepts_solution_header_with_uppercase_validator_after_normali
 
     solution.header.validator = validator.to_ascii_uppercase();
 
-    engine.verify_checked(&solution, 28, &validator, hash)?;
-    assert!(engine.verify(&solution, 28, &validator, hash));
+    let message = validation_message(engine.verify_checked(&solution, 28, &validator, hash))?;
+    assert!(message.contains("Puzzle header mismatch"));
+    assert!(!engine.verify(&solution, 28, &validator, hash));
     Ok(())
 }
 
 #[test]
 fn test_29_verify_rejects_solution_with_modified_header_param() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(29);
     let hash = prev_hash(29);
     let header = engine.derive_puzzle(29, &validator, hash);
@@ -503,7 +492,7 @@ fn test_29_verify_rejects_solution_with_modified_header_param() -> TestResult {
 
 #[test]
 fn test_30_verify_rejects_solution_with_modified_header_kind() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(30);
     let hash = prev_hash(30);
     let header = engine.derive_puzzle(30, &validator, hash);
@@ -518,21 +507,22 @@ fn test_30_verify_rejects_solution_with_modified_header_kind() -> TestResult {
 }
 
 #[test]
-fn test_31_factorization_manual_valid_packed_solution_verifies() -> TestResult {
-    let (engine, header, _n, output) = find_verifiable_factorization_case()?;
+fn test_31_factorization_manual_valid_packed_solution_is_rejected() -> TestResult {
+    let (engine, header, _n, output) = find_bounded_non_network_factorization_case()?;
     let solution = PorPuzzleSolution {
         header: header.clone(),
         output,
         solved_in_ms: 0,
     };
 
-    engine.verify_checked(
+    let message = validation_message(engine.verify_checked(
         &solution,
         header.height,
         &header.validator,
         header.prev_block_hash,
-    )?;
-    assert!(engine.verify(
+    ))?;
+    assert!(message.contains("does not match mandatory network kind"));
+    assert!(!engine.verify(
         &solution,
         header.height,
         &header.validator,
@@ -543,7 +533,7 @@ fn test_31_factorization_manual_valid_packed_solution_verifies() -> TestResult {
 
 #[test]
 fn test_32_factorization_rejects_wrong_n_part() -> TestResult {
-    let (engine, header, n, _output) = find_verifiable_factorization_case()?;
+    let (engine, header, n, _output) = find_bounded_non_network_factorization_case()?;
     let wrong_n = n
         .checked_add(2)
         .ok_or_else(|| test_error("factor n overflowed in test"))?;
@@ -560,13 +550,13 @@ fn test_32_factorization_rejects_wrong_n_part() -> TestResult {
         header.prev_block_hash,
     ))?;
 
-    assert!(message.contains("Factorization puzzle output mismatch"));
+    assert!(message.contains("does not match mandatory network kind"));
     Ok(())
 }
 
 #[test]
 fn test_33_factorization_rejects_factor_below_three() -> TestResult {
-    let (engine, header, n, _output) = find_verifiable_factorization_case()?;
+    let (engine, header, n, _output) = find_bounded_non_network_factorization_case()?;
     let solution = PorPuzzleSolution {
         header: header.clone(),
         output: packed_factor_solution(n, 1),
@@ -580,13 +570,13 @@ fn test_33_factorization_rejects_factor_below_three() -> TestResult {
         header.prev_block_hash,
     ))?;
 
-    assert!(message.contains("Factorization puzzle output mismatch"));
+    assert!(message.contains("does not match mandatory network kind"));
     Ok(())
 }
 
 #[test]
 fn test_34_factorization_rejects_non_dividing_factor() -> TestResult {
-    let (engine, header, n, _output) = find_verifiable_factorization_case()?;
+    let (engine, header, n, _output) = find_bounded_non_network_factorization_case()?;
     let non_dividing_factor = n
         .checked_add(2)
         .ok_or_else(|| test_error("factor overflowed in test"))?;
@@ -603,13 +593,13 @@ fn test_34_factorization_rejects_non_dividing_factor() -> TestResult {
         header.prev_block_hash,
     ))?;
 
-    assert!(message.contains("Factorization puzzle output mismatch"));
+    assert!(message.contains("does not match mandatory network kind"));
     Ok(())
 }
 
 #[test]
 fn test_35_factorization_rejects_wrong_expected_height() -> TestResult {
-    let (engine, header, _n, output) = find_verifiable_factorization_case()?;
+    let (engine, header, _n, output) = find_bounded_non_network_factorization_case()?;
     let solution = PorPuzzleSolution {
         header: header.clone(),
         output,
@@ -627,13 +617,14 @@ fn test_35_factorization_rejects_wrong_expected_height() -> TestResult {
         header.prev_block_hash,
     ))?;
 
-    assert!(message.contains("Puzzle header mismatch"));
+    assert!(message.contains("does not match mandatory network kind"));
     Ok(())
 }
 
 #[test]
-fn test_36_solve_factorization_normalizes_param_to_one_through_four() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FactorizationDelayDev);
+fn test_36_solve_factorization_rejects_non_network_family_with_param_to_one_through_four()
+-> TestResult {
+    let engine = network_duration_engine(PorPuzzleKind::FactorizationDelayDev);
     let header = PorPuzzleHeader {
         height: 36,
         validator: wallet(36),
@@ -642,16 +633,14 @@ fn test_36_solve_factorization_normalizes_param_to_one_through_four() -> TestRes
         param: 99,
     };
 
-    let solution = engine.solve_locally_checked(&header)?;
-
-    assert!((1..=4).contains(&solution.header.param));
-    assert_eq!(solution.header.kind, PorPuzzleKind::FactorizationDelayDev);
+    let message = validation_message(engine.solve_locally_checked(&header))?;
+    assert!(message.contains("does not match mandatory network kind"));
     Ok(())
 }
 
 #[test]
 fn test_37_adversarial_solution_with_huge_fib_param_rejects_against_derived_header() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(37);
     let hash = prev_hash(37);
     let mut header = engine.derive_puzzle(37, &validator, hash);
@@ -672,7 +661,7 @@ fn test_37_adversarial_solution_with_huge_fib_param_rejects_against_derived_head
 
 #[test]
 fn test_38_vector_multiple_fibonacci_heights_solve_and_verify() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(38);
 
     for height in [0_u64, 1, 2, 10, 100, 1_000, u64::MAX] {
@@ -688,7 +677,7 @@ fn test_38_vector_multiple_fibonacci_heights_solve_and_verify() -> TestResult {
 
 #[test]
 fn test_39_fuzz_invalid_wallet_inputs_all_use_same_marker() {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let invalid_wallets = [
         "",
         "r",
@@ -705,7 +694,7 @@ fn test_39_fuzz_invalid_wallet_inputs_all_use_same_marker() {
 
 #[test]
 fn test_40_load_repeated_fibonacci_derive_solve_verify_stays_consistent() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
 
     for seed in 0_u64..64_u64 {
         let validator = wallet(seed);
@@ -723,7 +712,7 @@ fn test_40_load_repeated_fibonacci_derive_solve_verify_stays_consistent() -> Tes
 
 #[test]
 fn test_41_derive_puzzle_accepts_height_zero() {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(41);
     let hash = prev_hash(41);
 
@@ -736,7 +725,7 @@ fn test_41_derive_puzzle_accepts_height_zero() {
 
 #[test]
 fn test_42_derive_puzzle_accepts_u64_max_height() {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(42);
     let hash = prev_hash(42);
 
@@ -749,7 +738,7 @@ fn test_42_derive_puzzle_accepts_u64_max_height() {
 
 #[test]
 fn test_43_vector_all_zero_prev_hash_solves_and_verifies() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(43);
     let hash = [0_u8; 64];
 
@@ -763,7 +752,7 @@ fn test_43_vector_all_zero_prev_hash_solves_and_verifies() -> TestResult {
 
 #[test]
 fn test_44_vector_all_ff_prev_hash_solves_and_verifies() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(44);
     let hash = [0xFF_u8; 64];
 
@@ -777,7 +766,7 @@ fn test_44_vector_all_ff_prev_hash_solves_and_verifies() -> TestResult {
 
 #[test]
 fn test_45_different_heights_are_reflected_in_headers() {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(45);
     let hash = prev_hash(45);
 
@@ -791,7 +780,7 @@ fn test_45_different_heights_are_reflected_in_headers() {
 
 #[test]
 fn test_46_different_validators_are_reflected_in_headers() {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let hash = prev_hash(46);
     let validator_a = wallet(46);
     let validator_b = wallet(47);
@@ -806,7 +795,7 @@ fn test_46_different_validators_are_reflected_in_headers() {
 
 #[test]
 fn test_47_zero_target_duration_uses_one_second_effective_fibonacci_range() {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let header = engine.derive_puzzle(47, &wallet(47), prev_hash(47));
 
     assert!((26..=33).contains(&header.param));
@@ -877,8 +866,8 @@ fn test_55_vector_fibonacci_target_above_60_seconds_uses_highest_base_range() {
 }
 
 #[test]
-fn test_56_manual_fibonacci_param_zero_outputs_zero() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+fn test_56_noncanonical_fibonacci_param_zero_is_rejected() -> TestResult {
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let header = PorPuzzleHeader {
         height: 56,
         validator: wallet(56),
@@ -887,16 +876,14 @@ fn test_56_manual_fibonacci_param_zero_outputs_zero() -> TestResult {
         param: 0,
     };
 
-    let solution = engine.solve_locally_checked(&header)?;
-
-    assert_eq!(solution.header.param, 0);
-    assert_eq!(solution.output, 0);
+    let message = validation_message(engine.solve_locally_checked(&header))?;
+    assert!(message.contains("Noncanonical local puzzle header"));
     Ok(())
 }
 
 #[test]
-fn test_57_manual_fibonacci_param_one_outputs_one() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+fn test_57_noncanonical_fibonacci_param_one_is_rejected() -> TestResult {
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let header = PorPuzzleHeader {
         height: 57,
         validator: wallet(57),
@@ -905,16 +892,14 @@ fn test_57_manual_fibonacci_param_one_outputs_one() -> TestResult {
         param: 1,
     };
 
-    let solution = engine.solve_locally_checked(&header)?;
-
-    assert_eq!(solution.header.param, 1);
-    assert_eq!(solution.output, 1);
+    let message = validation_message(engine.solve_locally_checked(&header))?;
+    assert!(message.contains("Noncanonical local puzzle header"));
     Ok(())
 }
 
 #[test]
-fn test_58_manual_fibonacci_param_two_outputs_one() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+fn test_58_noncanonical_fibonacci_param_two_is_rejected() -> TestResult {
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let header = PorPuzzleHeader {
         height: 58,
         validator: wallet(58),
@@ -923,16 +908,14 @@ fn test_58_manual_fibonacci_param_two_outputs_one() -> TestResult {
         param: 2,
     };
 
-    let solution = engine.solve_locally_checked(&header)?;
-
-    assert_eq!(solution.header.param, 2);
-    assert_eq!(solution.output, 1);
+    let message = validation_message(engine.solve_locally_checked(&header))?;
+    assert!(message.contains("Noncanonical local puzzle header"));
     Ok(())
 }
 
 #[test]
-fn test_59_manual_fibonacci_param_ten_outputs_known_vector() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+fn test_59_noncanonical_fibonacci_param_ten_is_rejected() -> TestResult {
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let header = PorPuzzleHeader {
         height: 59,
         validator: wallet(59),
@@ -941,16 +924,14 @@ fn test_59_manual_fibonacci_param_ten_outputs_known_vector() -> TestResult {
         param: 10,
     };
 
-    let solution = engine.solve_locally_checked(&header)?;
-
-    assert_eq!(solution.header.param, 10);
-    assert_eq!(solution.output, 55);
+    let message = validation_message(engine.solve_locally_checked(&header))?;
+    assert!(message.contains("Noncanonical local puzzle header"));
     Ok(())
 }
 
 #[test]
-fn test_60_manual_fibonacci_param_forty_four_outputs_helper_vector() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+fn test_60_noncanonical_fibonacci_param_forty_four_is_rejected() -> TestResult {
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let header = PorPuzzleHeader {
         height: 60,
         validator: wallet(60),
@@ -959,16 +940,14 @@ fn test_60_manual_fibonacci_param_forty_four_outputs_helper_vector() -> TestResu
         param: 44,
     };
 
-    let solution = engine.solve_locally_checked(&header)?;
-
-    assert_eq!(solution.header.param, 44);
-    assert_eq!(solution.output, fib_u128(44));
+    let message = validation_message(engine.solve_locally_checked(&header))?;
+    assert!(message.contains("Noncanonical local puzzle header"));
     Ok(())
 }
 
 #[test]
 fn test_61_header_clone_preserves_all_fields() {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let header = engine.derive_puzzle(61, &wallet(61), prev_hash(61));
     let cloned = header.clone();
 
@@ -981,7 +960,7 @@ fn test_61_header_clone_preserves_all_fields() {
 
 #[test]
 fn test_62_solution_clone_preserves_all_fields() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let header = engine.derive_puzzle(62, &wallet(62), prev_hash(62));
     let solution = engine.solve_locally_checked(&header)?;
     let cloned = solution.clone();
@@ -1001,7 +980,7 @@ fn test_62_solution_clone_preserves_all_fields() -> TestResult {
 
 #[test]
 fn test_63_header_debug_contains_type_and_fields() {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let header = engine.derive_puzzle(63, &wallet(63), prev_hash(63));
     let debug_text = format!("{header:?}");
 
@@ -1015,7 +994,7 @@ fn test_63_header_debug_contains_type_and_fields() {
 
 #[test]
 fn test_64_solution_debug_contains_type_and_fields() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let header = engine.derive_puzzle(64, &wallet(64), prev_hash(64));
     let solution = engine.solve_locally_checked(&header)?;
     let debug_text = format!("{solution:?}");
@@ -1029,7 +1008,7 @@ fn test_64_solution_debug_contains_type_and_fields() -> TestResult {
 
 #[test]
 fn test_65_verify_ignores_observational_solved_in_ms() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(65);
     let hash = prev_hash(65);
     let header = engine.derive_puzzle(65, &validator, hash);
@@ -1044,7 +1023,7 @@ fn test_65_verify_ignores_observational_solved_in_ms() -> TestResult {
 
 #[test]
 fn test_66_verify_accepts_uppercase_expected_validator() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(66);
     let hash = prev_hash(66);
     let header = engine.derive_puzzle(66, &validator, hash);
@@ -1056,7 +1035,7 @@ fn test_66_verify_accepts_uppercase_expected_validator() -> TestResult {
 
 #[test]
 fn test_67_verify_accepts_trimmed_uppercase_expected_validator() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(67);
     let hash = prev_hash(67);
     let header = engine.derive_puzzle(67, &validator, hash);
@@ -1068,56 +1047,62 @@ fn test_67_verify_accepts_trimmed_uppercase_expected_validator() -> TestResult {
 }
 
 #[test]
-fn test_68_invalid_expected_wallet_uses_same_deterministic_marker() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+fn test_68_verify_rejects_invalid_expected_wallet() -> TestResult {
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let hash = prev_hash(68);
-    let header = engine.derive_puzzle(68, "not-a-wallet", hash);
-    let solution = engine.solve_locally_checked(&header)?;
-
-    assert_eq!(solution.header.validator, "por:<invalid-wallet>");
-    engine.verify_checked(&solution, 68, "", hash)?;
+    let header = engine.derive_puzzle(68, &wallet(68), hash);
+    let solution = PorPuzzleSolution {
+        output: fib_u128(header.param),
+        header,
+        solved_in_ms: 0,
+    };
+    assert!(engine.verify_checked(&solution, 68, "", hash).is_err());
+    assert!(!engine.verify(&solution, 68, "", hash));
     Ok(())
 }
 
 #[test]
-fn test_69_factorization_valid_solution_verifies_with_uppercase_expected_validator() -> TestResult {
-    let (engine, header, _n, output) = find_verifiable_factorization_case()?;
+fn test_69_factorization_valid_solution_is_rejected_with_uppercase_expected_validator() -> TestResult
+{
+    let (engine, header, _n, output) = find_bounded_non_network_factorization_case()?;
     let solution = PorPuzzleSolution {
         header: header.clone(),
         output,
         solved_in_ms: 0,
     };
 
-    engine.verify_checked(
+    let message = validation_message(engine.verify_checked(
         &solution,
         header.height,
         &header.validator.to_ascii_uppercase(),
         header.prev_block_hash,
-    )?;
+    ))?;
+    assert!(message.contains("does not match mandatory network kind"));
     Ok(())
 }
 
 #[test]
-fn test_70_factorization_valid_solution_ignores_solved_in_ms() -> TestResult {
-    let (engine, header, _n, output) = find_verifiable_factorization_case()?;
+fn test_70_factorization_valid_rejected_regardless_of_solved_in_ms() -> TestResult {
+    let (engine, header, _n, output) = find_bounded_non_network_factorization_case()?;
     let solution = PorPuzzleSolution {
         header: header.clone(),
         output,
         solved_in_ms: u64::MAX,
     };
 
-    engine.verify_checked(
+    let message = validation_message(engine.verify_checked(
         &solution,
         header.height,
         &header.validator,
         header.prev_block_hash,
-    )?;
+    ))?;
+    assert!(message.contains("does not match mandatory network kind"));
     Ok(())
 }
 
 #[test]
 fn test_71_factorization_rejects_zero_factor_part() -> TestResult {
-    let (engine, header, n, _output) = find_verifiable_factorization_case()?;
+    let (engine, header, n, _output) = find_bounded_non_network_factorization_case()?;
     let solution = PorPuzzleSolution {
         header: header.clone(),
         output: packed_factor_solution(n, 0),
@@ -1131,13 +1116,13 @@ fn test_71_factorization_rejects_zero_factor_part() -> TestResult {
         header.prev_block_hash,
     ))?;
 
-    assert!(message.contains("Factorization puzzle output mismatch"));
+    assert!(message.contains("does not match mandatory network kind"));
     Ok(())
 }
 
 #[test]
 fn test_72_factorization_rejects_factor_two() -> TestResult {
-    let (engine, header, n, _output) = find_verifiable_factorization_case()?;
+    let (engine, header, n, _output) = find_bounded_non_network_factorization_case()?;
     let solution = PorPuzzleSolution {
         header: header.clone(),
         output: packed_factor_solution(n, 2),
@@ -1151,13 +1136,13 @@ fn test_72_factorization_rejects_factor_two() -> TestResult {
         header.prev_block_hash,
     ))?;
 
-    assert!(message.contains("Factorization puzzle output mismatch"));
+    assert!(message.contains("does not match mandatory network kind"));
     Ok(())
 }
 
 #[test]
 fn test_73_factorization_rejects_non_dividing_large_factor() -> TestResult {
-    let (engine, header, n, _output) = find_verifiable_factorization_case()?;
+    let (engine, header, n, _output) = find_bounded_non_network_factorization_case()?;
     let non_dividing = n
         .checked_add(4)
         .ok_or_else(|| test_error("non-dividing factor overflowed in test"))?;
@@ -1174,13 +1159,13 @@ fn test_73_factorization_rejects_non_dividing_large_factor() -> TestResult {
         header.prev_block_hash,
     ))?;
 
-    assert!(message.contains("Factorization puzzle output mismatch"));
+    assert!(message.contains("does not match mandatory network kind"));
     Ok(())
 }
 
 #[test]
 fn test_74_factorization_rejects_zero_packed_output() -> TestResult {
-    let (engine, header, _n, _output) = find_verifiable_factorization_case()?;
+    let (engine, header, _n, _output) = find_bounded_non_network_factorization_case()?;
     let solution = PorPuzzleSolution {
         header: header.clone(),
         output: 0,
@@ -1194,13 +1179,13 @@ fn test_74_factorization_rejects_zero_packed_output() -> TestResult {
         header.prev_block_hash,
     ))?;
 
-    assert!(message.contains("Factorization puzzle output mismatch"));
+    assert!(message.contains("does not match mandatory network kind"));
     Ok(())
 }
 
 #[test]
 fn test_75_factorization_rejects_modified_header_param() -> TestResult {
-    let (engine, mut header, _n, output) = find_verifiable_factorization_case()?;
+    let (engine, mut header, _n, output) = find_bounded_non_network_factorization_case()?;
     let original_header = header.clone();
 
     header.param = header
@@ -1221,13 +1206,13 @@ fn test_75_factorization_rejects_modified_header_param() -> TestResult {
         original_header.prev_block_hash,
     ))?;
 
-    assert!(message.contains("Puzzle header mismatch"));
+    assert!(message.contains("does not match mandatory network kind"));
     Ok(())
 }
 
 #[test]
 fn test_76_factorization_rejects_modified_header_kind() -> TestResult {
-    let (engine, mut header, _n, output) = find_verifiable_factorization_case()?;
+    let (engine, mut header, _n, output) = find_bounded_non_network_factorization_case()?;
     let original_header = header.clone();
 
     header.kind = PorPuzzleKind::FibonacciDelayDev;
@@ -1245,13 +1230,13 @@ fn test_76_factorization_rejects_modified_header_kind() -> TestResult {
         original_header.prev_block_hash,
     ))?;
 
-    assert!(message.contains("Puzzle header mismatch"));
+    assert!(message.contains("does not match mandatory network kind"));
     Ok(())
 }
 
 #[test]
-fn test_77_solve_factorization_normalizes_param_zero_to_one() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FactorizationDelayDev);
+fn test_77_solve_factorization_rejects_non_network_family_with_param_zero_to_one() -> TestResult {
+    let engine = network_duration_engine(PorPuzzleKind::FactorizationDelayDev);
     let header = PorPuzzleHeader {
         height: 77,
         validator: wallet(77),
@@ -1260,16 +1245,15 @@ fn test_77_solve_factorization_normalizes_param_zero_to_one() -> TestResult {
         param: 0,
     };
 
-    let solution = engine.solve_locally_checked(&header)?;
-
-    assert_eq!(solution.header.param, 1);
-    assert_eq!(solution.header.kind, PorPuzzleKind::FactorizationDelayDev);
+    let message = validation_message(engine.solve_locally_checked(&header))?;
+    assert!(message.contains("does not match mandatory network kind"));
     Ok(())
 }
 
 #[test]
-fn test_78_solve_factorization_normalizes_param_u32_max_to_four() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FactorizationDelayDev);
+fn test_78_solve_factorization_rejects_non_network_family_with_param_u32_max_to_four() -> TestResult
+{
+    let engine = network_duration_engine(PorPuzzleKind::FactorizationDelayDev);
     let header = PorPuzzleHeader {
         height: 78,
         validator: wallet(78),
@@ -1278,16 +1262,14 @@ fn test_78_solve_factorization_normalizes_param_u32_max_to_four() -> TestResult 
         param: u32::MAX,
     };
 
-    let solution = engine.solve_locally_checked(&header)?;
-
-    assert_eq!(solution.header.param, 4);
-    assert_eq!(solution.header.kind, PorPuzzleKind::FactorizationDelayDev);
+    let message = validation_message(engine.solve_locally_checked(&header))?;
+    assert!(message.contains("does not match mandatory network kind"));
     Ok(())
 }
 
 #[test]
-fn test_79_load_manual_factorization_verification_for_bounded_cases() -> TestResult {
-    let (engine, header, n, output) = find_verifiable_factorization_case()?;
+fn test_79_load_manual_factorization_rejection_for_bounded_cases() -> TestResult {
+    let (engine, header, n, output) = find_bounded_non_network_factorization_case()?;
 
     for solved_in_ms in 0_u64..64_u64 {
         let solution = PorPuzzleSolution {
@@ -1296,14 +1278,15 @@ fn test_79_load_manual_factorization_verification_for_bounded_cases() -> TestRes
             solved_in_ms,
         };
 
-        engine.verify_checked(
+        let message = validation_message(engine.verify_checked(
             &solution,
             header.height,
             &header.validator,
             header.prev_block_hash,
-        )?;
+        ))?;
+        assert!(message.contains("does not match mandatory network kind"));
 
-        assert!(engine.verify(
+        assert!(!engine.verify(
             &solution,
             header.height,
             &header.validator,
@@ -1319,8 +1302,8 @@ fn test_79_load_manual_factorization_verification_for_bounded_cases() -> TestRes
 
 #[test]
 fn test_80_adversarial_fibonacci_solution_rejected_by_factorization_engine() -> TestResult {
-    let fib_engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
-    let fact_engine = zero_delay_engine(PorPuzzleKind::FactorizationDelayDev);
+    let fib_engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
+    let fact_engine = network_duration_engine(PorPuzzleKind::FactorizationDelayDev);
     let validator = wallet(80);
     let hash = prev_hash(80);
     let header = fib_engine.derive_puzzle(80, &validator, hash);
@@ -1328,13 +1311,13 @@ fn test_80_adversarial_fibonacci_solution_rejected_by_factorization_engine() -> 
 
     let message = validation_message(fact_engine.verify_checked(&solution, 80, &validator, hash))?;
 
-    assert!(message.contains("Puzzle header mismatch"));
+    assert!(message.contains("does not match mandatory network kind"));
     Ok(())
 }
 
 #[test]
 fn test_81_edge_fibonacci_verify_accepts_solution_with_solved_in_ms_zero() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(81);
     let hash = prev_hash(81);
     let header = engine.derive_puzzle(81, &validator, hash);
@@ -1350,7 +1333,7 @@ fn test_81_edge_fibonacci_verify_accepts_solution_with_solved_in_ms_zero() -> Te
 #[test]
 fn test_82_edge_fibonacci_solution_with_output_zero_rejected_for_derived_nonzero_param()
 -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(82);
     let hash = prev_hash(82);
     let header = engine.derive_puzzle(82, &validator, hash);
@@ -1368,7 +1351,7 @@ fn test_82_edge_fibonacci_solution_with_output_zero_rejected_for_derived_nonzero
 
 #[test]
 fn test_83_edge_fibonacci_solution_with_u128_max_output_rejected() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(83);
     let hash = prev_hash(83);
     let header = engine.derive_puzzle(83, &validator, hash);
@@ -1386,7 +1369,7 @@ fn test_83_edge_fibonacci_solution_with_u128_max_output_rejected() -> TestResult
 
 #[test]
 fn test_84_edge_fibonacci_solution_with_prev_hash_one_byte_changed_rejected() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(84);
     let hash = prev_hash(84);
     let mut wrong_hash = hash;
@@ -1403,7 +1386,7 @@ fn test_84_edge_fibonacci_solution_with_prev_hash_one_byte_changed_rejected() ->
 
 #[test]
 fn test_85_edge_fibonacci_solution_with_last_prev_hash_byte_changed_rejected() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(85);
     let hash = prev_hash(85);
     let mut wrong_hash = hash;
@@ -1419,8 +1402,9 @@ fn test_85_edge_fibonacci_solution_with_last_prev_hash_byte_changed_rejected() -
 }
 
 #[test]
-fn test_86_vector_fibonacci_known_manual_outputs_zero_through_twelve() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+fn test_86_vector_fibonacci_manual_vectors_require_canonical_header_zero_through_twelve()
+-> TestResult {
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let vectors = [
         (0_u32, 0_u128),
         (1_u32, 1_u128),
@@ -1445,18 +1429,25 @@ fn test_86_vector_fibonacci_known_manual_outputs_zero_through_twelve() -> TestRe
             kind: PorPuzzleKind::FibonacciDelayDev,
             param,
         };
-        let solution = engine.solve_locally_checked(&header)?;
-
-        assert_eq!(solution.header.param, param);
-        assert_eq!(solution.output, expected_output);
+        assert_eq!(fib_u128(param), expected_output);
+        let derived =
+            engine.derive_puzzle(header.height, &header.validator, header.prev_block_hash);
+        if param == derived.param {
+            let solution = engine.solve_locally_checked(&header)?;
+            assert_eq!(solution.output, expected_output);
+        } else {
+            let message = validation_message(engine.solve_locally_checked(&header))?;
+            assert!(message.contains("Noncanonical local puzzle header"));
+        }
     }
 
     Ok(())
 }
 
 #[test]
-fn test_87_vector_fibonacci_manual_outputs_twenty_thirty_and_forty() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+fn test_87_vector_fibonacci_manual_vectors_require_canonical_header_twenty_thirty_forty()
+-> TestResult {
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let vectors = [
         (20_u32, 6_765_u128),
         (30_u32, 832_040_u128),
@@ -1471,18 +1462,24 @@ fn test_87_vector_fibonacci_manual_outputs_twenty_thirty_and_forty() -> TestResu
             kind: PorPuzzleKind::FibonacciDelayDev,
             param,
         };
-        let solution = engine.solve_locally_checked(&header)?;
-
-        assert_eq!(solution.header.param, param);
-        assert_eq!(solution.output, expected_output);
+        assert_eq!(fib_u128(param), expected_output);
+        let derived =
+            engine.derive_puzzle(header.height, &header.validator, header.prev_block_hash);
+        if param == derived.param {
+            let solution = engine.solve_locally_checked(&header)?;
+            assert_eq!(solution.output, expected_output);
+        } else {
+            let message = validation_message(engine.solve_locally_checked(&header))?;
+            assert!(message.contains("Noncanonical local puzzle header"));
+        }
     }
 
     Ok(())
 }
 
 #[test]
-fn test_88_edge_fibonacci_manual_param_u32_max_clamps_to_44() -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+fn test_88_edge_fibonacci_manual_param_u32_max_is_rejected() -> TestResult {
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let header = PorPuzzleHeader {
         height: 88,
         validator: wallet(88),
@@ -1491,16 +1488,14 @@ fn test_88_edge_fibonacci_manual_param_u32_max_clamps_to_44() -> TestResult {
         param: u32::MAX,
     };
 
-    let solution = engine.solve_locally_checked(&header)?;
-
-    assert_eq!(solution.header.param, 44);
-    assert_eq!(solution.output, fib_u128(44));
+    let message = validation_message(engine.solve_locally_checked(&header))?;
+    assert!(message.contains("Noncanonical local puzzle header"));
     Ok(())
 }
 
 #[test]
 fn test_89_edge_factorization_solution_with_u128_max_output_rejected() -> TestResult {
-    let (engine, header, _n, _output) = find_verifiable_factorization_case()?;
+    let (engine, header, _n, _output) = find_bounded_non_network_factorization_case()?;
     let solution = PorPuzzleSolution {
         header: header.clone(),
         output: u128::MAX,
@@ -1514,14 +1509,14 @@ fn test_89_edge_factorization_solution_with_u128_max_output_rejected() -> TestRe
         header.prev_block_hash,
     ))?;
 
-    assert!(message.contains("Factorization puzzle output mismatch"));
+    assert!(message.contains("does not match mandatory network kind"));
     Ok(())
 }
 
 #[test]
 fn test_90_edge_factorization_solution_with_n_part_correct_and_p_part_u64_max_rejected()
 -> TestResult {
-    let (engine, header, n, _output) = find_verifiable_factorization_case()?;
+    let (engine, header, n, _output) = find_bounded_non_network_factorization_case()?;
     let solution = PorPuzzleSolution {
         header: header.clone(),
         output: packed_factor_solution(n, u64::MAX),
@@ -1535,7 +1530,7 @@ fn test_90_edge_factorization_solution_with_n_part_correct_and_p_part_u64_max_re
         header.prev_block_hash,
     ))?;
 
-    assert!(message.contains("Factorization puzzle output mismatch"));
+    assert!(message.contains("does not match mandatory network kind"));
     Ok(())
 }
 
@@ -1570,7 +1565,7 @@ fn test_93_vector_factorization_packed_max_parts_round_trip() -> TestResult {
 
 #[test]
 fn test_94_edge_factorization_verify_rejects_wrong_prev_hash_first_byte() -> TestResult {
-    let (engine, header, _n, output) = find_verifiable_factorization_case()?;
+    let (engine, header, _n, output) = find_bounded_non_network_factorization_case()?;
     let mut wrong_hash = header.prev_block_hash;
     wrong_hash[0] ^= 0x01;
     let solution = PorPuzzleSolution {
@@ -1586,13 +1581,13 @@ fn test_94_edge_factorization_verify_rejects_wrong_prev_hash_first_byte() -> Tes
         wrong_hash,
     ))?;
 
-    assert!(message.contains("Puzzle header mismatch"));
+    assert!(message.contains("does not match mandatory network kind"));
     Ok(())
 }
 
 #[test]
 fn test_95_edge_factorization_verify_rejects_wrong_prev_hash_last_byte() -> TestResult {
-    let (engine, header, _n, output) = find_verifiable_factorization_case()?;
+    let (engine, header, _n, output) = find_bounded_non_network_factorization_case()?;
     let mut wrong_hash = header.prev_block_hash;
     wrong_hash[63] ^= 0x40;
     let solution = PorPuzzleSolution {
@@ -1608,41 +1603,53 @@ fn test_95_edge_factorization_verify_rejects_wrong_prev_hash_last_byte() -> Test
         wrong_hash,
     ))?;
 
-    assert!(message.contains("Puzzle header mismatch"));
+    assert!(message.contains("does not match mandatory network kind"));
     Ok(())
 }
 
 #[test]
-fn test_96_edge_solution_header_invalid_wallet_marker_verifies_when_expected_wallet_invalid()
--> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+fn test_96_invalid_wallet_marker_is_not_a_valid_solution_identity() -> TestResult {
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let hash = prev_hash(96);
     let header = engine.derive_puzzle(96, "bad-wallet", hash);
-    let solution = engine.solve_locally_checked(&header)?;
-
-    assert_eq!(solution.header.validator, "por:<invalid-wallet>");
-    engine.verify_checked(&solution, 96, "also-bad-wallet", hash)?;
+    assert_eq!(header.validator, "por:<invalid-wallet>");
+    assert!(engine.solve_locally_checked(&header).is_err());
+    let solution = PorPuzzleSolution {
+        output: fib_u128(header.param),
+        header,
+        solved_in_ms: 0,
+    };
+    assert!(
+        engine
+            .verify_checked(&solution, 96, "also-bad-wallet", hash)
+            .is_err()
+    );
+    assert!(!engine.verify(&solution, 96, "also-bad-wallet", hash));
     Ok(())
 }
 
 #[test]
-fn test_97_edge_solution_header_invalid_wallet_marker_rejects_when_expected_wallet_valid()
--> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+fn test_97_verify_rejects_invalid_solution_wallet() -> TestResult {
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let hash = prev_hash(97);
     let header = engine.derive_puzzle(97, "bad-wallet", hash);
-    let solution = engine.solve_locally_checked(&header)?;
-    let valid_validator = wallet(97);
-
-    let message = validation_message(engine.verify_checked(&solution, 97, &valid_validator, hash))?;
-
-    assert!(message.contains("Puzzle header mismatch"));
+    let solution = PorPuzzleSolution {
+        output: fib_u128(header.param),
+        header,
+        solved_in_ms: 0,
+    };
+    assert!(
+        engine
+            .verify_checked(&solution, 97, &wallet(97), hash)
+            .is_err()
+    );
+    assert!(!engine.verify(&solution, 97, &wallet(97), hash));
     Ok(())
 }
 
 #[test]
 fn test_98_vector_header_derivation_is_stable_across_cloned_engines() {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let cloned = engine.clone();
     let validator = wallet(98);
     let hash = prev_hash(98);
@@ -1659,7 +1666,7 @@ fn test_98_vector_header_derivation_is_stable_across_cloned_engines() {
 
 #[test]
 fn test_99_vector_factorization_header_derivation_is_stable_across_cloned_engines() {
-    let engine = zero_delay_engine(PorPuzzleKind::FactorizationDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FactorizationDelayDev);
     let cloned = engine.clone();
     let validator = wallet(99);
     let hash = prev_hash(99);
@@ -1677,7 +1684,7 @@ fn test_99_vector_factorization_header_derivation_is_stable_across_cloned_engine
 #[test]
 fn test_100_edge_repeated_verify_with_mutated_solved_in_ms_values_still_accepts_valid_proof()
 -> TestResult {
-    let engine = zero_delay_engine(PorPuzzleKind::FibonacciDelayDev);
+    let engine = network_duration_engine(PorPuzzleKind::FibonacciDelayDev);
     let validator = wallet(100);
     let hash = prev_hash(100);
     let header = engine.derive_puzzle(100, &validator, hash);

@@ -16,7 +16,10 @@ use remzar::{
         p2p_011_peerbook::PeerBook,
     },
     reorganization::reorg_006_manager::ReorgManager,
-    runtime::{p2p_001_sync_builders::P2pSync, p2p_006_sync_runtime::NodeOpts},
+    runtime::{
+        p2p_001_sync_builders::{P2pSync, PendingBatchRequest},
+        p2p_006_sync_runtime::NodeOpts,
+    },
     storage::rocksdb_005_manager::RockDBManager,
     utility::{
         alpha_001_global_configuration::GlobalConfiguration,
@@ -164,12 +167,19 @@ fn closed_loopback_addr_with_peer(peer: &PeerId) -> TestResult<Multiaddr> {
 }
 
 async fn next_listen_event(swarm: &mut Swarm<RemzarBehaviour>) -> TestResult<SwarmEvent<OutEvent>> {
-    let _listener_id = swarm.listen_on(loopback_tcp_zero()?).map_err(fmt_err)?;
+    let expected_listener = swarm.listen_on(loopback_tcp_zero()?).map_err(fmt_err)?;
 
     let wait = async {
         loop {
             match swarm.select_next_some().await {
-                event @ SwarmEvent::NewListenAddr { .. } => return Ok(event),
+                event @ SwarmEvent::NewListenAddr { listener_id, .. }
+                    if listener_id == expected_listener =>
+                {
+                    return Ok(event);
+                }
+                SwarmEvent::ListenerError {
+                    listener_id, error, ..
+                } if listener_id == expected_listener => return Err(fmt_err(error)),
                 SwarmEvent::IncomingConnectionError { error, .. } => {
                     return Err(format!(
                         "incoming connection failed while listening: {error:?}"
@@ -209,7 +219,12 @@ async fn next_outgoing_error_event(
     let wait = async {
         loop {
             match swarm.select_next_some().await {
-                event @ SwarmEvent::OutgoingConnectionError { .. } => return Ok(event),
+                // Other queued dials may fail before this test's dial. Only return
+                // the event for the requested peer; the caller checks it again.
+                event @ SwarmEvent::OutgoingConnectionError {
+                    peer_id: Some(actual),
+                    ..
+                } if actual == *peer => return Ok(event),
                 SwarmEvent::ConnectionEstablished { peer_id, .. } => {
                     return Err(format!(
                         "closed-port dial unexpectedly connected to {peer_id}"
@@ -387,7 +402,12 @@ fn p2p_07_003_sync_swarmevent_new_listen_addr_preserves_batch_work() -> TestResu
         let mut swarm = make_swarm()?;
         let peer = test_peer_id();
 
-        harness.sync.batch_queue.push_back((peer, 7u64, 2u8));
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx: 7u64,
+            retries_left: 2u8,
+            expected_block_hash: None,
+        });
         let before = tracked_batch_work(&harness.sync);
 
         let _addr = drive_one_listen_event(&mut harness.sync, &mut swarm).await?;
@@ -530,7 +550,12 @@ fn p2p_14_003_sync_swarmevent_outgoing_error_preserves_queued_or_pending_work_fo
         let failed_peer = test_peer_id();
 
         harness.sync.block_queue.push_back((queue_peer, 14u64, 3u8));
-        harness.sync.batch_queue.push_back((queue_peer, 14u64, 2u8));
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer: queue_peer,
+            idx: 14u64,
+            retries_left: 2u8,
+            expected_block_hash: None,
+        });
 
         let block_before = tracked_block_work(&harness.sync);
         let batch_before = tracked_batch_work(&harness.sync);
@@ -776,7 +801,12 @@ fn p2p_27_003_sync_swarmevent_edge_new_listen_with_large_queues_keeps_work_bound
 
         for index in 0u64..128u64 {
             harness.sync.block_queue.push_back((peer, index, 3u8));
-            harness.sync.batch_queue.push_back((peer, index, 2u8));
+            harness.sync.batch_queue.push_back(PendingBatchRequest {
+                peer,
+                idx: index,
+                retries_left: 2u8,
+                expected_block_hash: None,
+            });
         }
 
         let block_before = tracked_block_work(&harness.sync);
@@ -809,7 +839,12 @@ fn p2p_28_003_sync_swarmevent_edge_outgoing_error_with_large_queues_keeps_work_b
 
         for index in 0u64..128u64 {
             harness.sync.block_queue.push_back((queue_peer, index, 3u8));
-            harness.sync.batch_queue.push_back((queue_peer, index, 2u8));
+            harness.sync.batch_queue.push_back(PendingBatchRequest {
+                peer: queue_peer,
+                idx: index,
+                retries_left: 2u8,
+                expected_block_hash: None,
+            });
         }
 
         let block_before = tracked_block_work(&harness.sync);
@@ -1041,7 +1076,12 @@ fn p2p_40_003_sync_swarmevent_end_to_end_event_stress_public_state_invariants() 
 
         for index in 0u64..32u64 {
             harness.sync.block_queue.push_back((queue_peer, index, 3u8));
-            harness.sync.batch_queue.push_back((queue_peer, index, 2u8));
+            harness.sync.batch_queue.push_back(PendingBatchRequest {
+                peer: queue_peer,
+                idx: index,
+                retries_left: 2u8,
+                expected_block_hash: None,
+            });
             harness.sync.mark_pq_ready(test_peer_id());
         }
 
@@ -1477,7 +1517,12 @@ fn p2p_64_003_sync_swarmevent_unknown_event_keeps_mixed_work_bounded() -> TestRe
 
         for index in 0u64..128u64 {
             harness.sync.block_queue.push_back((peer, index, 3u8));
-            harness.sync.batch_queue.push_back((peer, index, 2u8));
+            harness.sync.batch_queue.push_back(PendingBatchRequest {
+                peer,
+                idx: index,
+                retries_left: 2u8,
+                expected_block_hash: None,
+            });
         }
 
         let block_before = tracked_block_work(&harness.sync);
@@ -2177,7 +2222,12 @@ fn p2p_98_003_sync_swarmevent_final_vector_state_after_mixed_events() -> TestRes
 
         for index in 0u64..16u64 {
             harness.sync.block_queue.push_back((queue_peer, index, 3u8));
-            harness.sync.batch_queue.push_back((queue_peer, index, 2u8));
+            harness.sync.batch_queue.push_back(PendingBatchRequest {
+                peer: queue_peer,
+                idx: index,
+                retries_left: 2u8,
+                expected_block_hash: None,
+            });
         }
 
         let block_before = tracked_block_work(&harness.sync);
@@ -2252,7 +2302,12 @@ fn p2p_100_003_sync_swarmevent_final_public_event_stress_invariants() -> TestRes
 
         for index in 0u64..24u64 {
             harness.sync.block_queue.push_back((queue_peer, index, 3u8));
-            harness.sync.batch_queue.push_back((queue_peer, index, 2u8));
+            harness.sync.batch_queue.push_back(PendingBatchRequest {
+                peer: queue_peer,
+                idx: index,
+                retries_left: 2u8,
+                expected_block_hash: None,
+            });
         }
 
         let block_before = tracked_block_work(&harness.sync);
@@ -2281,6 +2336,53 @@ fn p2p_100_003_sync_swarmevent_final_public_event_stress_invariants() -> TestRes
         assert!(harness.sync.chain.get_balances().is_empty());
         assert!(!harness.sync.has_synced());
         assert!(harness.sync.is_syncing());
+        Ok(())
+    })
+}
+
+#[test]
+fn p2p_101_003_sync_swarmevent_listen_events_preserve_deferred_branch_requests() -> TestResult {
+    run_async(async {
+        let mut harness = build_sync_harness("p2p_101")?;
+        let mut swarm = make_swarm()?;
+        let peer = test_peer_id();
+        // PQ readiness alone does not establish transport connectivity.
+        harness.sync.mark_pq_ready(peer);
+        let fixtures = [
+            (77u64, None, 0u8),
+            (77u64, Some([0xaau8; 64]), 1u8),
+            (77u64, Some([0xbbu8; 64]), 3u8),
+            (0u64, Some([0xccu8; 64]), 2u8),
+        ];
+        // Applied canonical height zero can be discarded; a hash-bound request
+        // at that same height must survive for competing-branch recovery.
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx: 0,
+            retries_left: 3,
+            expected_block_hash: None,
+        });
+        for (idx, expected_block_hash, retries_left) in fixtures {
+            harness.sync.batch_queue.push_back(PendingBatchRequest {
+                peer,
+                idx,
+                retries_left,
+                expected_block_hash,
+            });
+        }
+        for _ in 0..3 {
+            let _addr = drive_one_listen_event(&mut harness.sync, &mut swarm).await?;
+            assert!(!swarm.is_connected(&peer));
+            assert!(harness.sync.pending_batches.is_empty());
+            assert_eq!(harness.sync.batch_queue.len(), fixtures.len());
+            for (request, (idx, hash, retries)) in harness.sync.batch_queue.iter().zip(fixtures) {
+                assert_eq!(request.peer, peer);
+                assert_eq!(request.idx, idx);
+                assert_eq!(request.expected_block_hash, hash);
+                assert_eq!(request.retries_left, retries);
+            }
+            assert!(harness.sync.has_background_sync_work());
+        }
         Ok(())
     })
 }

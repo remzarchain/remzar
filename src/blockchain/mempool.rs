@@ -10,10 +10,39 @@ use crate::utility::alpha_003_detection_system::DetectionSystem;
 use crate::utility::hash_system_remzarhash::RemzarHash;
 use crate::utility::time_policy::TimePolicy;
 
+use parking_lot::Mutex;
 use postcard::to_allocvec;
 use rust_rocksdb::{IteratorMode, WriteBatch};
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+
+/// All MemPool instances backed by the same open RocksDB handle must serialize
+/// read-modify-write operations on the byte counter and the two indexes.
+#[derive(Default)]
+struct WriterState {
+    transfer_index_checked: bool,
+}
+
+struct OpenPool {
+    db: Weak<rust_rocksdb::DB>,
+    writer: Arc<Mutex<WriterState>>,
+}
+
+fn writer_for(db: &Arc<rust_rocksdb::DB>) -> Arc<Mutex<WriterState>> {
+    static POOLS: Mutex<Vec<OpenPool>> = Mutex::new(Vec::new());
+    let handle = Arc::downgrade(db);
+    let mut pools = POOLS.lock();
+    pools.retain(|pool| pool.db.strong_count() != 0);
+    if let Some(pool) = pools.iter().find(|pool| pool.db.ptr_eq(&handle)) {
+        return Arc::clone(&pool.writer);
+    }
+    let writer = Arc::new(Mutex::new(WriterState::default()));
+    pools.push(OpenPool {
+        db: handle,
+        writer: Arc::clone(&writer),
+    });
+    writer
+}
 
 /// Production-ready mempool manager.
 pub struct MemPool {
@@ -31,7 +60,7 @@ impl MemPool {
     }
 
     // ────────────────────────────────────────────────────────────────────
-    // Wiring-only safety helpers (no crypto changes)
+    // Wiring-only safety helpers
     // ────────────────────────────────────────────────────────────────────
 
     /// Key used to persist mempool byte usage (prevents O(N) scan per insert).
@@ -67,16 +96,12 @@ impl MemPool {
 
     /// Runtime-only mempool admission validation.
     fn validate_txkind_for_mempool(kind: &TxKind) -> Result<(), ErrorDetection> {
-        // First run the enum-level validation that already exists in the project.
-        kind.validate()?;
-
-        // Then run variant-specific runtime timestamp hygiene for variants that
-        // expose it. Other variants keep their structural validation from kind.validate().
+        // Each runtime validator includes its variant's structural checks.
         match kind {
             TxKind::Transfer(tx) => tx.validate_for_mempool(),
             TxKind::RegisterNode(tx) => tx.validate_for_mempool(),
             TxKind::Reward(tx) => tx.validate_for_runtime(),
-            _ => Ok(()),
+            _ => kind.validate(),
         }
     }
 
@@ -152,7 +177,6 @@ impl MemPool {
     /// Add an arbitrary `TxKind` into the mempool.
     pub fn add_tx_kind(&self, kind: &TxKind) -> Result<(), ErrorDetection> {
         Self::validate_txkind_for_mempool(kind)?;
-
         // Serialize TxKind using the CANONICAL encoding (must match BlockMint signature slices).
         let serialized = Self::canonical_txkind_bytes(kind)?;
         let new_size_u64: u64 = serialized.len() as u64;
@@ -183,6 +207,23 @@ impl MemPool {
 
         // Compute current buffer usage (persisted counter w/ graceful fallback).
         let db = self.db_manager.open_db_blockchain()?;
+        let writer = writer_for(&db);
+        let mut writer_state = writer.lock();
+        if let TxKind::Transfer(tx) = kind {
+            let sender =
+                std::str::from_utf8(&tx.sender).map_err(|_| ErrorDetection::ValidationError {
+                    message: "Invalid sender".into(),
+                    tx_id: None,
+                })?;
+            let state = self.db_manager.load_state()?;
+            if tx.sequence < state.get_sequence(sender) {
+                return Err(ErrorDetection::ValidationError {
+                    message: "Consumed transfer sequence".into(),
+                    tx_id: None,
+                });
+            }
+        }
+
         let cf_tx = db
             .cf_handle(GlobalConfiguration::TRANSACTION_COLUMN_NAME)
             .ok_or_else(|| ErrorDetection::DatabaseError {
@@ -219,24 +260,19 @@ impl MemPool {
             });
         }
 
-        // Existing replay-attack check — ONLY for balance-changing transfers.
-        if let TxKind::Transfer(tx) = kind {
-            let tx_id = tx.id()?;
-            let existing_pairs = self.collect_existing_id_sig_pairs()?;
-            self.detection.detect_replay(
-                existing_pairs
-                    .into_iter()
-                    .chain(std::iter::once((tx_id, Vec::new()))),
-            )?;
-        }
-
-        // Runtime storage key and column handles.
-        let timestamp_key = Self::generate_unique_key()?;
         let cf_hash = db
             .cf_handle(GlobalConfiguration::TX_TO_HASH_COLUMN_NAME)
             .ok_or_else(|| ErrorDetection::DatabaseError {
                 details: format!("{} CF missing", GlobalConfiguration::TX_TO_HASH_COLUMN_NAME),
             })?;
+
+        // A transfer ID hashes the entire signed transaction. The existing index
+        // hashes the same canonical serialization with the fixed Transfer enum tag.
+        // These are different keys but detect the same duplicate signed transfer.
+        if matches!(kind, TxKind::Transfer(_)) && !writer_state.transfer_index_checked {
+            self.check_transfer_index(&db, cf_tx, cf_hash)?;
+            writer_state.transfer_index_checked = true;
+        }
 
         // Canonical mempool hash = hash(canonical TxKind bytes).
         let hash: Hash = RemzarHash::compute_bytes_hash(&serialized);
@@ -249,15 +285,30 @@ impl MemPool {
             })?
             .is_some()
         {
-            let tx_id_opt = if let TxKind::Transfer(tx) = kind {
-                Some(tx.id()?)
-            } else {
-                None
-            };
-
+            if let TxKind::Transfer(tx) = kind {
+                return Err(ErrorDetection::InvalidOperation {
+                    operation: format!(
+                        "Replay attack (duplicate signed transfer: tx_id = {})",
+                        tx.id()?
+                    ),
+                });
+            }
             return Err(ErrorDetection::ValidationError {
                 message: "Duplicate transaction (hash already in mempool)".into(),
-                tx_id: tx_id_opt,
+                tx_id: None,
+            });
+        }
+
+        let timestamp_key = Self::generate_unique_key()?;
+        if db
+            .get_pinned_cf(cf_tx, timestamp_key.as_bytes())
+            .map_err(|e| ErrorDetection::StorageError {
+                message: format!("Failed checking mempool key: {e}"),
+            })?
+            .is_some()
+        {
+            return Err(ErrorDetection::StorageError {
+                message: "Generated mempool key already exists; retry admission".into(),
             });
         }
 
@@ -279,45 +330,56 @@ impl MemPool {
             })
     }
 
-    // ────────────────────────────────────────────────────────────────────
-    // Helper: Collect existing (tx_id, signature) pairs from the mempool
-    // ────────────────────────────────────────────────────────────────────
-    fn collect_existing_id_sig_pairs(&self) -> Result<Vec<(String, Vec<u8>)>, ErrorDetection> {
-        let db = self.db_manager.open_db_blockchain()?;
-        let cf = db
-            .cf_handle(GlobalConfiguration::TRANSACTION_COLUMN_NAME)
-            .ok_or_else(|| ErrorDetection::DatabaseError {
-                details: format!(
-                    "{} CF missing",
-                    GlobalConfiguration::TRANSACTION_COLUMN_NAME
-                ),
+    /// On first transfer admission after opening a DB, recover canonical legacy
+    /// transfers written without a hash entry. Validate before publishing repairs.
+    fn check_transfer_index(
+        &self,
+        db: &rust_rocksdb::DB,
+        cf_tx: &rust_rocksdb::ColumnFamily,
+        cf_hash: &rust_rocksdb::ColumnFamily,
+    ) -> Result<(), ErrorDetection> {
+        let mut seen = Vec::new();
+        let mut repairs = WriteBatch::default();
+        let mut needs_repair = false;
+        for item in db.iterator_cf(cf_tx, IteratorMode::Start) {
+            let (key, value) = item.map_err(|e| ErrorDetection::StorageError {
+                message: format!("Failed reading mempool for index check: {e}"),
             })?;
-
-        db.iterator_cf(cf, IteratorMode::Start)
-            .filter_map(|item| item.ok())
-            .filter_map(|(k, v)| {
-                // Skip internal counter key.
-                if k.as_ref() == Self::MEMPOOL_BYTES_KEY {
-                    return None;
-                }
-                Some((k, v))
-            })
-            .filter_map(|(_k, v)| {
-                // Defensive: refuse to deserialize unbounded entries.
-                if Self::check_entry_size_bound(v.len()).is_err() {
-                    return None;
-                }
-                TxKind::deserialize(&v).ok()
-            })
-            .filter_map(|kind| {
-                if let TxKind::Transfer(tx) = kind {
-                    Some(tx)
-                } else {
-                    None
-                }
-            })
-            .map(|t| Ok((t.id()?, Vec::new()))) // We are only checking tx_id here.
-            .collect()
+            if key.as_ref() == Self::MEMPOOL_BYTES_KEY
+                || Self::check_entry_size_bound(value.len()).is_err()
+            {
+                continue;
+            }
+            let Ok(TxKind::Transfer(tx)) = TxKind::deserialize(&value) else {
+                continue;
+            };
+            seen.push((tx.id()?, Vec::new()));
+            if seen.len() as u64 > GlobalConfiguration::MAX_TXS_PER_BLOCK {
+                return Err(ErrorDetection::ValidationError {
+                    message: "Too many persisted transfers for replay check".into(),
+                    tx_id: None,
+                });
+            }
+            let hash = RemzarHash::compute_bytes_hash(&value);
+            if db
+                .get_pinned_cf(cf_hash, hash)
+                .map_err(|e| ErrorDetection::StorageError {
+                    message: format!("Failed reading transfer hash index: {e}"),
+                })?
+                .is_none()
+            {
+                repairs.put_cf(cf_hash, hash, value.as_ref());
+                needs_repair = true;
+            }
+        }
+        self.detection.detect_replay(seen)?;
+        if needs_repair {
+            db.write_opt(&repairs, &RockDBManager::sync_write_options())
+                .map_err(|e| ErrorDetection::StorageError {
+                    message: format!("Failed repairing transfer hash index: {e}"),
+                })?;
+        }
+        Ok(())
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -335,6 +397,10 @@ impl MemPool {
                 ),
             })?;
 
+        let state = self.db_manager.load_state()?;
+        let mut balances = state.get_balances();
+        let mut spendable = balances.clone();
+        let mut sequences = std::collections::HashMap::<String, u64>::new();
         let mut entries = Vec::new();
         let mut total_size = 0usize;
         let max_count = Self::max_batch_txs();
@@ -371,8 +437,6 @@ impl MemPool {
                 let size = canonical_bytes.len();
 
                 // If a single item exceeds the budget, it cannot fit in ANY block.
-                // We do not include it; it should have been rejected on admission
-                // (add_tx_kind guard), but this is defensive for old DB contents.
                 if size > budget {
                     continue;
                 }
@@ -385,6 +449,44 @@ impl MemPool {
                     break;
                 }
 
+                if let TxKind::Transfer(tx) = &kind {
+                    let sender = String::from_utf8_lossy(&tx.sender).to_string();
+                    let receiver = String::from_utf8_lossy(&tx.receiver).to_string();
+                    let expected = *sequences
+                        .entry(sender.clone())
+                        .or_insert_with(|| state.get_sequence(&sender));
+                    if tx.sequence != expected {
+                        continue;
+                    }
+                    let available = spendable.get(&sender).copied().unwrap_or(0);
+                    let Some(remaining) = available.checked_sub(tx.amount) else {
+                        continue;
+                    };
+                    let Some(debit) = balances
+                        .get(&sender)
+                        .copied()
+                        .unwrap_or(0)
+                        .checked_sub(tx.amount)
+                    else {
+                        continue;
+                    };
+                    let Some(credit) = balances
+                        .get(&receiver)
+                        .copied()
+                        .unwrap_or(0)
+                        .checked_add(tx.amount)
+                        .filter(|v| *v <= GlobalConfiguration::MAX_SUPPLY)
+                    else {
+                        continue;
+                    };
+                    let Some(next) = expected.checked_add(1) else {
+                        continue;
+                    };
+                    spendable.insert(sender.clone(), remaining);
+                    balances.insert(sender.clone(), debit);
+                    balances.insert(receiver, credit);
+                    sequences.insert(sender, next);
+                }
                 total_size = total_size.saturating_add(size);
                 entries.push((key.to_vec(), kind));
             }
@@ -399,6 +501,8 @@ impl MemPool {
     pub fn remove_transactions(&self, tx_keys: &[Vec<u8>]) -> Result<(), ErrorDetection> {
         let db = self.db_manager.open_db_blockchain()?;
 
+        let writer = writer_for(&db);
+        let _guard = writer.lock();
         let cf_tx = db
             .cf_handle(GlobalConfiguration::TRANSACTION_COLUMN_NAME)
             .ok_or_else(|| ErrorDetection::DatabaseError {
@@ -424,12 +528,18 @@ impl MemPool {
         let mut batch = WriteBatch::default();
 
         // Delete both the timestamp-keyed entry and its hash-index entry.
+        let mut removed = HashSet::new();
         for key in tx_keys {
-            if key.as_slice() == Self::MEMPOOL_BYTES_KEY {
+            if key.as_slice() == Self::MEMPOOL_BYTES_KEY || !removed.insert(key.as_slice()) {
                 continue;
             }
 
-            if let Ok(Some(val)) = db.get_pinned_cf(cf_tx, key) {
+            if let Some(val) =
+                db.get_pinned_cf(cf_tx, key)
+                    .map_err(|e| ErrorDetection::StorageError {
+                        message: format!("Failed reading mempool entry for removal: {e}"),
+                    })?
+            {
                 // Update bytes counter (subtract stored len, checked).
                 new_buffer = new_buffer.saturating_sub(val.len() as u64);
 
@@ -472,6 +582,8 @@ impl MemPool {
 
         // Open DB and column families.
         let db = self.db_manager.open_db_blockchain()?;
+        let writer = writer_for(&db);
+        let _guard = writer.lock();
         let cf_tx = db
             .cf_handle(GlobalConfiguration::TRANSACTION_COLUMN_NAME)
             .ok_or_else(|| ErrorDetection::DatabaseError {
@@ -603,4 +715,43 @@ impl MemPool {
 
         Ok(format!("tx_{}_{}", now_microsish, rand_suffix))
     }
+}
+
+/// Choose the first unused sequence after the contiguous locally queued prefix.
+/// Admission races can create conflicts; consensus still accepts only one per sequence.
+pub fn next_transfer_sequence(
+    manager: &RockDBManager,
+    sender: &str,
+) -> Result<u64, ErrorDetection> {
+    let state = manager.load_state()?;
+    let mut next = state.get_sequence(sender);
+    let db = manager.open_db_blockchain()?;
+    let cf = db
+        .cf_handle(GlobalConfiguration::TRANSACTION_COLUMN_NAME)
+        .ok_or_else(|| ErrorDetection::DatabaseError {
+            details: "Missing transaction CF".into(),
+        })?;
+    let mut pending = std::collections::BTreeSet::new();
+    for entry in db.iterator_cf(cf, IteratorMode::Start) {
+        let (_, bytes) = entry.map_err(|e| ErrorDetection::StorageError {
+            message: e.to_string(),
+        })?;
+        if bytes.len() > GlobalConfiguration::MAX_ITEM_BYTES {
+            continue;
+        }
+        if let Ok(TxKind::Transfer(tx)) = TxKind::deserialize(&bytes)
+            && tx.sender.as_slice() == sender.as_bytes()
+        {
+            pending.insert(tx.sequence);
+        }
+    }
+    while pending.contains(&next) {
+        next = next
+            .checked_add(1)
+            .ok_or_else(|| ErrorDetection::ValidationError {
+                message: "Transfer sequence exhausted".into(),
+                tx_id: None,
+            })?;
+    }
+    Ok(next)
 }

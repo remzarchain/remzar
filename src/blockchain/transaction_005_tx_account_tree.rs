@@ -18,12 +18,13 @@ use crate::utility::alpha_001_global_configuration::GlobalConfiguration;
 use crate::utility::alpha_002_error_detection_system::ErrorDetection;
 use crate::utility::helper::STATE_KEY;
 pub use crate::utility::helper::{from_micro_units, to_micro_units};
+use crate::utility::resource_monitor::{StateSampler, StateSnapshot};
 use parking_lot::RwLock;
 use postcard::{take_from_bytes, to_allocvec};
 use serde::{Deserialize, Serialize};
 use serde_big_array::BigArray;
 
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 /// **AccountModelTree**
 #[derive(Debug, Clone)]
@@ -42,6 +43,8 @@ fn zero_hash() -> Hash {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub(crate) struct InnerTree {
     pub balances: HashMap<String, u64>,
+    #[serde(with = "sequence_map")]
+    pub sequences: HashMap<String, u64>,
 
     #[serde(default)]
     pub tip_height: u64,
@@ -76,6 +79,8 @@ pub(crate) struct InnerTree {
 struct AccountStateSnapshot {
     version: u64,
     balances: HashMap<String, u64>,
+    #[serde(with = "sequence_map")]
+    sequences: HashMap<String, u64>,
 
     #[serde(default)]
     tip_height: u64,
@@ -99,34 +104,17 @@ struct AccountStateSnapshot {
     reserved_issued_micro: u64,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-struct LegacyInnerTree {
-    pub balances: HashMap<String, u64>,
-    pub blocks: Vec<Block>,
-
-    #[serde(default)]
-    pub total_issued_micro: u64,
-
-    #[serde(default)]
-    pub rewards_issued_micro: u64,
-
-    #[serde(default)]
-    pub reserved_issued_micro: u64,
-}
-
-const ACCOUNT_STATE_SNAPSHOT_VERSION: u64 = 2;
+const ACCOUNT_STATE_SNAPSHOT_VERSION: u64 = 3;
 const MAX_RECENT_BLOCKS_IN_RAM: usize = 512;
 const MAX_PENDING_BLOCKS: usize = 4_096;
 const MAX_PENDING_BLOCK_DISTANCE: u64 = 1_024;
 const MAX_ACCOUNT_STATE_SNAPSHOT_BYTES: usize = 512 * 1024 * 1024;
-const RSS_WARN_MB: u64 = 512;
-const RSS_CRITICAL_MB: u64 = 1_024;
-const RSS_EMERGENCY_MB: u64 = 2_048;
 
 impl InnerTree {
     pub(crate) fn empty() -> Self {
         Self {
             balances: HashMap::new(),
+            sequences: HashMap::new(),
             tip_height: 0,
             tip_hash: [0u8; 64],
             prev_tip_hash: [0u8; 64],
@@ -183,32 +171,15 @@ impl AccountModelTree {
             return Ok(inner);
         }
 
-        let (legacy, remaining): (LegacyInnerTree, &[u8]) =
-            take_from_bytes(data).map_err(|e| ErrorDetection::SerializationError {
-                details: format!("Deserialize account state failed as compact or legacy: {e}"),
-            })?;
-
-        if !remaining.is_empty() {
-            return Err(ErrorDetection::SerializationError {
-                details: "Deserialize legacy account state failed: trailing bytes rejected"
-                    .to_string(),
-            });
-        }
-
-        let mut inner = Self::inner_from_legacy(legacy);
-        Self::backfill_total_issued_if_missing(&mut inner)?;
-        Self::verify_compact_state_invariants(&inner, None, None, None)?;
-
-        warn!(
-            "[STATE][MIGRATION] loaded legacy STATE_KEY containing block history; compact rewrite will remove serialized blocks"
-        );
-
-        Ok(inner)
+        Err(ErrorDetection::SerializationError {
+            details: "Invalid signed-transfer account snapshot; fresh-chain format required".into(),
+        })
     }
 
     fn inner_from_snapshot(snapshot: AccountStateSnapshot) -> InnerTree {
         InnerTree {
             balances: snapshot.balances,
+            sequences: snapshot.sequences,
             tip_height: snapshot.tip_height,
             tip_hash: snapshot.tip_hash,
             prev_tip_hash: snapshot.prev_tip_hash,
@@ -224,6 +195,7 @@ impl AccountModelTree {
         AccountStateSnapshot {
             version: ACCOUNT_STATE_SNAPSHOT_VERSION,
             balances: inner.balances.clone(),
+            sequences: inner.sequences.clone(),
             tip_height: inner.tip_height,
             tip_hash: inner.tip_hash,
             prev_tip_hash: inner.prev_tip_hash,
@@ -231,37 +203,6 @@ impl AccountModelTree {
             total_issued_micro: inner.total_issued_micro,
             rewards_issued_micro: inner.rewards_issued_micro,
             reserved_issued_micro: inner.reserved_issued_micro,
-        }
-    }
-
-    fn inner_from_legacy(mut legacy: LegacyInnerTree) -> InnerTree {
-        let (has_tip, tip_height, tip_hash, prev_tip_hash) =
-            match (legacy.blocks.last(), legacy.blocks.iter().rev().nth(1)) {
-                (Some(tip), prev) => (
-                    true,
-                    tip.metadata.index,
-                    tip.block_hash,
-                    prev.map(|b| b.block_hash)
-                        .unwrap_or(tip.metadata.previous_hash),
-                ),
-                (None, _) => (false, 0, [0u8; 64], [0u8; 64]),
-            };
-
-        if legacy.blocks.len() > MAX_RECENT_BLOCKS_IN_RAM {
-            let drain_to = legacy.blocks.len().saturating_sub(MAX_RECENT_BLOCKS_IN_RAM);
-            legacy.blocks.drain(0..drain_to);
-        }
-
-        InnerTree {
-            balances: legacy.balances,
-            tip_height,
-            tip_hash,
-            prev_tip_hash,
-            has_tip,
-            blocks: legacy.blocks,
-            total_issued_micro: legacy.total_issued_micro,
-            rewards_issued_micro: legacy.rewards_issued_micro,
-            reserved_issued_micro: legacy.reserved_issued_micro,
         }
     }
 
@@ -310,6 +251,63 @@ impl AccountModelTree {
         }
 
         Ok(())
+    }
+
+    /// Check the next block against the parent represented by this account state.
+    /// Uses stored timestamps only; schedule/proposer authentication belongs to
+    /// consensus validation, not the local wall clock or account-state replay.
+    fn validate_next_block_context(
+        &self,
+        inner: &InnerTree,
+        block: &Block,
+    ) -> Result<(), ErrorDetection> {
+        Self::validate_next_block_link(inner, block)?;
+
+        if !inner.has_tip {
+            // The linkage check permits only height zero in an empty tree.
+            // Genesis has no parent timestamp; dedicated genesis rules still apply.
+            return block.validate_structural();
+        }
+
+        // Use the supplied state, including the isolated replay state. Do not
+        // reacquire self.inner here: insertion may already hold its write lock.
+        if let Some(parent) = inner.blocks.iter().rev().find(|candidate| {
+            candidate.metadata.index == inner.tip_height && candidate.block_hash == inner.tip_hash
+        }) {
+            return block.validate_with_parent(parent);
+        }
+
+        // Compact snapshots deliberately omit the recent-block cache. Resolve
+        // their parent from storage, but never trust a height lookup alone.
+        let parent = self
+            .db_manager
+            .get_block_by_index(inner.tip_height)?
+            .ok_or_else(|| ErrorDetection::ValidationError {
+                message: format!(
+                    "Cannot validate block {}: account-state parent missing at height {} (hash={})",
+                    block.metadata.index,
+                    inner.tip_height,
+                    hex::encode(inner.tip_hash)
+                ),
+                tx_id: None,
+            })?;
+
+        if parent.metadata.index != inner.tip_height || parent.block_hash != inner.tip_hash {
+            return Err(ErrorDetection::ValidationError {
+                message: format!(
+                    "Account-state parent mismatch: expected height={} hash={}, found height={} hash={}",
+                    inner.tip_height,
+                    hex::encode(inner.tip_hash),
+                    parent.metadata.index,
+                    hex::encode(parent.block_hash)
+                ),
+                tx_id: None,
+            });
+        }
+
+        // Includes consecutive heights, parent identity, structural/hash checks,
+        // and the shared strictly-increasing parent timestamp rule (not +30s).
+        block.validate_with_parent(&parent)
     }
 
     fn verify_compact_state_invariants(
@@ -462,460 +460,31 @@ impl AccountModelTree {
         Ok(())
     }
 
-    fn trace_state_resource_usage(&self, block_height: u64) {
-        let inner = self.inner.read();
-        let balances_len = inner.balances.len();
-        let recent_blocks_len = inner.blocks.len();
-        let tip_height = inner.tip_height;
-        let has_tip = inner.has_tip;
-        drop(inner);
+    /// Returns a nonblocking STATE sampler without retaining the chain or database.
+    pub fn resource_state_sampler(&self) -> StateSampler {
+        let inner = Arc::downgrade(&self.inner);
+        let pending_blocks = Arc::downgrade(&self.pending_blocks);
 
-        let pending_len = self.pending_blocks.read().len();
+        Arc::new(move || {
+            let inner = inner.upgrade()?;
+            let pending_blocks = pending_blocks.upgrade()?;
+            let snapshot = {
+                let inner = inner.try_read()?;
+                let pending_blocks = pending_blocks.try_read()?;
 
-        tracing::debug!(
-            "[RESOURCE][STATE] block={} balances={} recent_blocks={} recent_blocks_cap={} pending_blocks={} pending_blocks_cap={} tip_height={} has_tip={} state_serializes_blocks=false",
-            block_height,
-            balances_len,
-            recent_blocks_len,
-            MAX_RECENT_BLOCKS_IN_RAM,
-            pending_len,
-            MAX_PENDING_BLOCKS,
-            tip_height,
-            has_tip
-        );
-    }
-
-    fn trace_rss_threshold_guard(block_height: u64, rss_mb: Option<u64>) {
-        use std::sync::{Mutex, OnceLock};
-
-        static LAST_RSS_SEVERITY: OnceLock<Mutex<Option<&'static str>>> = OnceLock::new();
-
-        let Some(rss_mb) = rss_mb else {
-            return;
-        };
-
-        let severity = if rss_mb >= RSS_EMERGENCY_MB {
-            "emergency"
-        } else if rss_mb >= RSS_CRITICAL_MB {
-            "critical"
-        } else if rss_mb >= RSS_WARN_MB {
-            "warning"
-        } else {
-            let lock = LAST_RSS_SEVERITY.get_or_init(|| Mutex::new(None));
-            let mut previous = match lock.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
+                StateSnapshot {
+                    balances: inner.balances.len(),
+                    recent_blocks: inner.blocks.len(),
+                    recent_blocks_cap: MAX_RECENT_BLOCKS_IN_RAM,
+                    pending_blocks: pending_blocks.len(),
+                    pending_blocks_cap: MAX_PENDING_BLOCKS,
+                    tip_height: inner.tip_height,
+                    has_tip: inner.has_tip,
+                }
             };
 
-            *previous = None;
-            return;
-        };
-
-        let lock = LAST_RSS_SEVERITY.get_or_init(|| Mutex::new(None));
-        let mut previous = match lock.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-
-        if *previous == Some(severity) {
-            return;
-        }
-
-        *previous = Some(severity);
-
-        match severity {
-            "warning" => warn!(
-                "[RESOURCE][MEMORY][RSS_GUARD] severity=warning block={} rss_mb={} threshold_mb={} action=observe_only",
-                block_height, rss_mb, RSS_WARN_MB
-            ),
-            "critical" => tracing::error!(
-                "[RESOURCE][MEMORY][RSS_GUARD] severity=critical block={} rss_mb={} threshold_mb={} action=observe_only",
-                block_height,
-                rss_mb,
-                RSS_CRITICAL_MB
-            ),
-            "emergency" => tracing::error!(
-                "[RESOURCE][MEMORY][RSS_GUARD] severity=emergency block={} rss_mb={} threshold_mb={} action=observe_only",
-                block_height,
-                rss_mb,
-                RSS_EMERGENCY_MB
-            ),
-            _ => {}
-        }
-    }
-
-    fn format_resource_percent(value: Option<f64>, fallback: &'static str) -> String {
-        value
-            .map(|value| format!("{value:.2}"))
-            .unwrap_or_else(|| fallback.to_string())
-    }
-
-    fn format_resource_u64(value: Option<u64>, fallback: &'static str) -> String {
-        value
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| fallback.to_string())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn read_proc_file(path: &str) -> Option<String> {
-        std::fs::read_to_string(path).ok()
-    }
-
-    #[cfg(target_os = "linux")]
-    fn current_rss_mb() -> Option<u64> {
-        let status = Self::read_proc_file("/proc/self/status")?;
-
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("VmRSS:") {
-                let kb = rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|value| value.parse::<u64>().ok())?;
-
-                return Some(kb / 1024);
-            }
-        }
-
-        None
-    }
-
-    #[cfg(target_os = "linux")]
-    fn memory_used_percent() -> Option<f64> {
-        let meminfo = Self::read_proc_file("/proc/meminfo")?;
-
-        let mut mem_total_kb = None;
-        let mut mem_available_kb = None;
-
-        for line in meminfo.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                mem_total_kb = rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|value| value.parse::<u64>().ok());
-            }
-
-            if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                mem_available_kb = rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|value| value.parse::<u64>().ok());
-            }
-        }
-
-        let total = mem_total_kb?;
-        let available = mem_available_kb?;
-
-        if total == 0 || available > total {
-            return None;
-        }
-
-        let used = total.saturating_sub(available);
-        Some((used as f64 / total as f64) * 100.0)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn disk_used_percent() -> Option<f64> {
-        let output = std::process::Command::new("df")
-            .arg("-P")
-            .arg(".")
-            .output()
-            .ok()?;
-
-        if !output.status.success() {
-            return None;
-        }
-
-        let stdout = String::from_utf8(output.stdout).ok()?;
-        let line = stdout.lines().nth(1)?;
-
-        line.split_whitespace()
-            .nth(4)?
-            .trim_end_matches('%')
-            .parse::<f64>()
-            .ok()
-    }
-
-    #[cfg(target_os = "linux")]
-    fn cpu_used_percent_snapshot() -> Option<f64> {
-        use std::sync::{Mutex, OnceLock};
-
-        static LAST_CPU_SAMPLE: OnceLock<Mutex<Option<(u64, u64)>>> = OnceLock::new();
-
-        let stat = Self::read_proc_file("/proc/stat")?;
-        let cpu_line = stat.lines().find(|line| line.starts_with("cpu "))?;
-
-        let values: Vec<u64> = cpu_line
-            .split_whitespace()
-            .skip(1)
-            .filter_map(|value| value.parse::<u64>().ok())
-            .collect();
-
-        if values.len() < 4 {
-            return None;
-        }
-
-        let idle = values.get(3).copied().unwrap_or(0) + values.get(4).copied().unwrap_or(0);
-        let total = values.iter().copied().sum::<u64>();
-
-        let sample_lock = LAST_CPU_SAMPLE.get_or_init(|| Mutex::new(None));
-        let mut previous = match sample_lock.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-
-        let Some((previous_total, previous_idle)) = *previous else {
-            *previous = Some((total, idle));
-            return None;
-        };
-
-        *previous = Some((total, idle));
-
-        let total_delta = total.saturating_sub(previous_total);
-        let idle_delta = idle.saturating_sub(previous_idle);
-
-        if total_delta == 0 || idle_delta > total_delta {
-            return None;
-        }
-
-        Some(((total_delta - idle_delta) as f64 / total_delta as f64) * 100.0)
-    }
-
-    #[cfg(target_os = "windows")]
-    fn run_powershell_scalar(command: &str) -> Option<String> {
-        let output = std::process::Command::new("powershell.exe")
-            .arg("-NoProfile")
-            .arg("-NonInteractive")
-            .arg("-ExecutionPolicy")
-            .arg("Bypass")
-            .arg("-Command")
-            .arg(command)
-            .output()
-            .ok()?;
-
-        if !output.status.success() {
-            return None;
-        }
-
-        let stdout = String::from_utf8(output.stdout).ok()?;
-        let value = stdout.trim();
-
-        if value.is_empty() {
-            None
-        } else {
-            Some(value.to_string())
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    fn parse_powershell_f64(command: &str) -> Option<f64> {
-        Self::run_powershell_scalar(command)?.parse::<f64>().ok()
-    }
-
-    #[cfg(target_os = "windows")]
-    fn parse_powershell_u64(command: &str) -> Option<u64> {
-        Self::run_powershell_scalar(command)?.parse::<u64>().ok()
-    }
-
-    #[cfg(target_os = "windows")]
-    fn current_rss_mb() -> Option<u64> {
-        let pid = std::process::id();
-
-        let command = format!(
-            r#"$p = Get-Process -Id {pid}; [Console]::WriteLine([UInt64][Math]::Floor($p.WorkingSet64 / 1MB))"#
-        );
-
-        Self::parse_powershell_u64(&command)
-    }
-
-    #[cfg(target_os = "windows")]
-    fn memory_used_percent() -> Option<f64> {
-        Self::parse_powershell_f64(
-            r#"$os = Get-CimInstance Win32_OperatingSystem; $used = (($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / $os.TotalVisibleMemorySize) * 100; [Console]::WriteLine(([double]$used).ToString([Globalization.CultureInfo]::InvariantCulture))"#,
-        )
-    }
-
-    #[cfg(target_os = "windows")]
-    fn disk_used_percent() -> Option<f64> {
-        Self::parse_powershell_f64(
-            r#"$drive = [System.IO.Path]::GetPathRoot((Get-Location).Path).TrimEnd('\'); $disk = Get-CimInstance Win32_LogicalDisk | Where-Object { $_.DeviceID -eq $drive }; if ($null -eq $disk -or $disk.Size -eq 0) { exit 1 }; $used = (($disk.Size - $disk.FreeSpace) / $disk.Size) * 100; [Console]::WriteLine(([double]$used).ToString([Globalization.CultureInfo]::InvariantCulture))"#,
-        )
-    }
-
-    #[cfg(target_os = "windows")]
-    fn cpu_used_percent_snapshot() -> Option<f64> {
-        Self::parse_powershell_f64(
-            r#"$cpu = Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average; [Console]::WriteLine(([double]$cpu.Average).ToString([Globalization.CultureInfo]::InvariantCulture))"#,
-        )
-    }
-
-    #[cfg(target_os = "macos")]
-    fn command_stdout(command: &str, args: &[&str]) -> Option<String> {
-        let output = std::process::Command::new(command)
-            .args(args)
-            .output()
-            .ok()?;
-
-        if !output.status.success() {
-            return None;
-        }
-
-        String::from_utf8(output.stdout).ok()
-    }
-
-    #[cfg(target_os = "macos")]
-    fn current_rss_mb() -> Option<u64> {
-        let pid = std::process::id().to_string();
-        let output = Self::command_stdout("ps", &["-o", "rss=", "-p", pid.as_str()])?;
-        let kb = output.trim().parse::<u64>().ok()?;
-
-        Some(kb / 1024)
-    }
-
-    #[cfg(target_os = "macos")]
-    fn memory_used_percent() -> Option<f64> {
-        let memsize = Self::command_stdout("sysctl", &["-n", "hw.memsize"])?
-            .trim()
-            .parse::<u64>()
-            .ok()?;
-
-        let vm_stat = Self::command_stdout("vm_stat", &[])?;
-
-        let mut page_size = 4096_u64;
-        let mut free_pages = 0_u64;
-        let mut inactive_pages = 0_u64;
-        let mut speculative_pages = 0_u64;
-
-        for line in vm_stat.lines() {
-            if let Some(start) = line.find("page size of ") {
-                let after = &line[start + "page size of ".len()..];
-                if let Some(value) = after.split_whitespace().next() {
-                    if let Ok(parsed) = value.parse::<u64>() {
-                        page_size = parsed;
-                    }
-                }
-            }
-
-            let parse_pages = |prefix: &str, line: &str| -> Option<u64> {
-                let rest = line.strip_prefix(prefix)?;
-                rest.trim()
-                    .trim_end_matches('.')
-                    .replace('.', "")
-                    .parse::<u64>()
-                    .ok()
-            };
-
-            if let Some(value) = parse_pages("Pages free:", line) {
-                free_pages = value;
-            } else if let Some(value) = parse_pages("Pages inactive:", line) {
-                inactive_pages = value;
-            } else if let Some(value) = parse_pages("Pages speculative:", line) {
-                speculative_pages = value;
-            }
-        }
-
-        if memsize == 0 {
-            return None;
-        }
-
-        let available_bytes = free_pages
-            .saturating_add(inactive_pages)
-            .saturating_add(speculative_pages)
-            .saturating_mul(page_size);
-
-        let used_bytes = memsize.saturating_sub(available_bytes.min(memsize));
-        Some((used_bytes as f64 / memsize as f64) * 100.0)
-    }
-
-    #[cfg(target_os = "macos")]
-    fn disk_used_percent() -> Option<f64> {
-        let output = Self::command_stdout("df", &["-Pk", "."])?;
-        let line = output.lines().nth(1)?;
-
-        line.split_whitespace()
-            .nth(4)?
-            .trim_end_matches('%')
-            .parse::<f64>()
-            .ok()
-    }
-
-    #[cfg(target_os = "macos")]
-    fn cpu_used_percent_snapshot() -> Option<f64> {
-        let output = Self::command_stdout("top", &["-l", "1", "-n", "0"])?;
-        let line = output.lines().find(|line| line.contains("CPU usage:"))?;
-
-        let mut percent_values = Vec::new();
-
-        for part in line.split_whitespace() {
-            if let Some(raw) = part.strip_suffix('%') {
-                if let Ok(value) = raw.parse::<f64>() {
-                    percent_values.push(value);
-                }
-            }
-        }
-
-        let user = *percent_values.first()?;
-        let system = *percent_values.get(1).unwrap_or(&0.0);
-
-        Some(user + system)
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-    fn trace_block_resource_usage(block_height: u64) {
-        let cpu_fallback = if cfg!(target_os = "linux") {
-            "warming_up"
-        } else {
-            "unavailable"
-        };
-
-        let cpu_percent =
-            Self::format_resource_percent(Self::cpu_used_percent_snapshot(), cpu_fallback);
-
-        let memory_percent =
-            Self::format_resource_percent(Self::memory_used_percent(), "unavailable");
-
-        let rss_mb_value = Self::current_rss_mb();
-        let rss_mb = Self::format_resource_u64(rss_mb_value, "unavailable");
-
-        let disk_percent = Self::format_resource_percent(Self::disk_used_percent(), "unavailable");
-
-        tracing::debug!(
-            "[RESOURCE][CPU] block={} cpu_percent={}",
-            block_height,
-            cpu_percent
-        );
-
-        tracing::debug!(
-            "[RESOURCE][MEMORY] block={} memory_percent={} rss_mb={}",
-            block_height,
-            memory_percent,
-            rss_mb
-        );
-
-        Self::trace_rss_threshold_guard(block_height, rss_mb_value);
-
-        tracing::debug!(
-            "[RESOURCE][DISK] block={} disk_percent={}",
-            block_height,
-            disk_percent
-        );
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-    fn trace_block_resource_usage(block_height: u64) {
-        tracing::debug!(
-            "[RESOURCE][CPU] block={} cpu_percent=unavailable",
-            block_height
-        );
-
-        tracing::debug!(
-            "[RESOURCE][MEMORY] block={} memory_percent=unavailable rss_mb=unavailable",
-            block_height
-        );
-
-        tracing::debug!(
-            "[RESOURCE][DISK] block={} disk_percent=unavailable",
-            block_height
-        );
+            Some(snapshot)
+        })
     }
 
     pub fn latest_block_height_u64(&self) -> u64 {
@@ -967,6 +536,8 @@ impl AccountModelTree {
                         "🔄 Processing previously queued block #{}.",
                         block.metadata.index
                     );
+                    // Re-enter parent-aware insertion now that the parent exists.
+                    // A queued block has passed only structural validation so far.
                     if let Err(e) = self.add_block(block) {
                         tracing::error!("Failed to process queued block: {:?}", e);
                         break;
@@ -978,17 +549,16 @@ impl AccountModelTree {
     }
 
     pub fn add_block(&mut self, block: Block) -> Result<(), ErrorDetection> {
+        // Future blocks may be staged without a parent, never accepted without one.
+        block.validate_structural()?;
         let expected_index = self.inner.read().expected_next_height();
         let block_index = block.metadata.index;
 
         if block_index == expected_index {
             {
-                let inner = self.inner.read();
-                Self::validate_next_block_link(&inner, &block)?;
-            }
-
-            {
                 let mut inner = self.inner.write();
+                // Keep contextual validation and tip insertion under the same lock.
+                self.validate_next_block_context(&inner, &block)?;
                 Self::remember_recent_block(&mut inner, block);
                 Self::verify_compact_state_invariants(
                     &inner,
@@ -1014,11 +584,6 @@ impl AccountModelTree {
                 new_tip_present,
                 self.inner.read().blocks.len()
             );
-
-            if tracing::enabled!(tracing::Level::DEBUG) {
-                Self::trace_block_resource_usage(expected_index);
-                self.trace_state_resource_usage(expected_index);
-            }
 
             self.process_pending_blocks();
             Ok(())
@@ -1087,7 +652,9 @@ impl AccountModelTree {
                 }
             })?;
 
-            Self::validate_next_block_link(&new_inner, &block)?;
+            // Validate against the preceding replay block before advancing the
+            // replay tip or applying this block's batch/NFT effects.
+            self.validate_next_block_context(&new_inner, &block)?;
 
             let previous_hash_for_ctx = new_inner
                 .current_tip_hash()
@@ -1231,9 +798,6 @@ impl AccountModelTree {
     }
 
     /// Compatibility/debug accessor.
-    ///
-    /// This no longer returns every canonical block. It returns only the bounded
-    /// recent-block cache. Use `get_block_by_index()` for historical reads.
     pub fn get_blocks(&self) -> Vec<Block> {
         self.inner.read().blocks.clone()
     }
@@ -1243,47 +807,109 @@ impl AccountModelTree {
     // ─────────────────────────────────────────────────────────────
 
     pub fn apply_transaction(&mut self, transaction: &Transaction) -> Result<(), ErrorDetection> {
-        let sender = String::from_utf8_lossy(&transaction.sender).to_string();
-        let receiver = String::from_utf8_lossy(&transaction.receiver).to_string();
-
-        if transaction.amount == 0 {
-            return Err(ErrorDetection::ValidationError {
-                message: "Transaction amount must be non-zero".to_string(),
-                tx_id: None,
-            });
-        }
-
-        if sender == receiver {
-            return Err(ErrorDetection::ValidationError {
-                message: "Sender and receiver cannot be the same".to_string(),
-                tx_id: None,
-            });
-        }
-
-        if transaction.amount > GlobalConfiguration::MAX_TX_AMOUNT {
-            return Err(ErrorDetection::ValidationError {
-                message: format!(
-                    "Transaction amount {} exceeds the allowed maximum {}",
-                    transaction.amount,
-                    GlobalConfiguration::MAX_TX_AMOUNT
-                ),
-                tx_id: None,
-            });
-        }
-
-        let sender_balance = self.get_balance(&sender);
-        if sender_balance < transaction.amount {
-            return Err(ErrorDetection::ValidationError {
-                message: "Insufficient balance".to_string(),
-                tx_id: None,
-            });
-        }
-
-        self.decrement_balance(&sender, transaction.amount)?;
-        self.increment_balance(&receiver, transaction.amount)?;
-        self.commit()?;
-
+        let mut state = self.inner.write();
+        let mut next = state.clone();
+        let ctx = ApplyContext {
+            mode: ApplyMode::Live,
+            block_height: next.expected_next_height(),
+            block_hash: next.tip_hash,
+            previous_hash: next.prev_tip_hash,
+            allow_duplicate_reward_in_batch: false,
+        };
+        AccountGuard::new().apply_txkind_to_state(
+            &mut next,
+            &TxKind::Transfer(transaction.clone()),
+            &ctx,
+            &mut BTreeSet::new(),
+        )?;
+        let bytes = to_allocvec(&Self::snapshot_from_inner(&next)).map_err(|e| {
+            ErrorDetection::SerializationError {
+                details: e.to_string(),
+            }
+        })?;
+        self.db_manager
+            .write(GlobalConfiguration::STATE_COLUMN_NAME, STATE_KEY, &bytes)?;
+        *state = next;
         Ok(())
+    }
+
+    /// Validate transfer state for an entire replacement branch before canonical writes.
+    /// This replay touches no database state, NFT state, or live in-memory state.
+    pub(crate) fn validate_replacement_transfer_state(
+        &self,
+        ancestor: u64,
+        replacements: &[(u64, Vec<u8>)],
+    ) -> Result<(), ErrorDetection> {
+        let guard = AccountGuard::new();
+        let mut state = InnerTree::empty();
+        let mut apply = |height: u64, bytes: &[u8]| -> Result<(), ErrorDetection> {
+            let batch = TransactionBatch::deserialize(bytes)?;
+            if batch.index != height {
+                return Err(ErrorDetection::ValidationError {
+                    message: "Branch batch height mismatch".into(),
+                    tx_id: None,
+                });
+            }
+            guard.validate_batch_structure(&batch)?;
+            let ctx = ApplyContext {
+                mode: ApplyMode::Replay,
+                block_height: height,
+                block_hash: [0; 64],
+                previous_hash: [0; 64],
+                allow_duplicate_reward_in_batch: false,
+            };
+            for kind in &batch.transactions {
+                guard.apply_txkind_to_state(&mut state, kind, &ctx, &mut BTreeSet::new())?;
+            }
+            guard.verify_state_invariants(&state, None, None, None)?;
+            Ok(())
+        };
+        for height in 0..=ancestor {
+            match self.db_manager.get_batch_bytes_by_index(height)? {
+                Some(bytes) => apply(height, &bytes)?,
+                None if height == 0 => {}
+                None => {
+                    return Err(ErrorDetection::ValidationError {
+                        message: format!(
+                            "Missing canonical batch {} during branch validation",
+                            height
+                        ),
+                        tx_id: None,
+                    });
+                }
+            }
+        }
+        for (height, bytes) in replacements {
+            apply(*height, bytes)?;
+        }
+        Ok(())
+    }
+
+    pub fn validate_batch_against_state(
+        &self,
+        batch: &TransactionBatch,
+        block_hash: Hash,
+        previous_hash: Hash,
+    ) -> Result<(), ErrorDetection> {
+        let mut candidate = self.inner.read().clone();
+        let ctx = ApplyContext {
+            mode: ApplyMode::Live,
+            block_height: batch.index,
+            block_hash,
+            previous_hash,
+            allow_duplicate_reward_in_batch: false,
+        };
+        AccountGuard::new().apply_batch_to_state(&mut candidate, batch, &ctx)?;
+        Ok(())
+    }
+
+    pub fn get_sequence(&self, sender: &str) -> u64 {
+        self.inner
+            .read()
+            .sequences
+            .get(sender)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn apply_batch(&mut self, batch: &TransactionBatch) -> Result<(), ErrorDetection> {
@@ -1483,9 +1109,7 @@ impl AccountModelTree {
             pending_blocks: Arc::new(RwLock::new(HashMap::new())),
         };
 
-        // Always rewrite as compact v2 snapshot. If the input was already v2,
-        // this is idempotent. If it was legacy, this removes serialized blocks
-        // from STATE_KEY immediately.
+        // Persist the validated signed-transfer snapshot.
         tree.commit()?;
 
         Ok(tree)
@@ -1763,7 +1387,7 @@ impl ChainLogic for AccountModelTree {
 
         let out = (|| -> Result<(), String> {
             block
-                .validate(None)
+                .validate_structural()
                 .map_err(|e| format!("Block validation failed: {:?}", e))?;
 
             {
@@ -1782,8 +1406,8 @@ impl ChainLogic for AccountModelTree {
                     return Ok(());
                 }
 
-                Self::validate_next_block_link(&inner, block)
-                    .map_err(|e| format!("Block linkage failed: {:?}", e))?;
+                self.validate_next_block_context(&inner, block)
+                    .map_err(|e| format!("Block parent/timestamp validation failed: {:?}", e))?;
             }
 
             let batch_key = block
@@ -1840,11 +1464,6 @@ impl ChainLogic for AccountModelTree {
                 )
                 .map_err(|e| format!("ACCOUNT CF verification failed: {:?}", e))?;
 
-            if tracing::enabled!(tracing::Level::DEBUG) {
-                Self::trace_block_resource_usage(block.metadata.index);
-                self.trace_state_resource_usage(block.metadata.index);
-            }
-
             Ok(())
         })();
 
@@ -1854,5 +1473,31 @@ impl ChainLogic for AccountModelTree {
         }
 
         out
+    }
+}
+
+mod sequence_map {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::{BTreeMap, HashMap};
+    pub fn serialize<S: Serializer>(map: &HashMap<String, u64>, s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            map.serialize(s)
+        } else {
+            map.iter()
+                .map(|(k, v)| (k, v.to_be_bytes()))
+                .collect::<BTreeMap<_, _>>()
+                .serialize(s)
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<HashMap<String, u64>, D::Error> {
+        if d.is_human_readable() {
+            HashMap::deserialize(d)
+        } else {
+            BTreeMap::<String, [u8; 8]>::deserialize(d).map(|m| {
+                m.into_iter()
+                    .map(|(k, v)| (k, u64::from_be_bytes(v)))
+                    .collect()
+            })
+        }
     }
 }

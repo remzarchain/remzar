@@ -2,7 +2,6 @@
 //! 05. Send Coins – write to mempool & broadcast (non-blocking CLI)
 
 use crate::blockchain::transaction_001_tx::Transaction;
-use crate::blockchain::transaction_004_tx_kind::TxKind;
 use crate::blockchain::transaction_005_tx_account_tree::AccountModelTree;
 use crate::cryptography::ml_dsa_65_005_encryption::Cryption;
 use crate::network::p2p_010_netcmd::NetCmd;
@@ -13,22 +12,19 @@ use crate::storage::rocksdb_000_directory::DirectoryDB;
 use crate::storage::rocksdb_005_manager::RockDBManager;
 use crate::utility::alpha_001_global_configuration::GlobalConfiguration;
 use crate::utility::alpha_002_error_detection_system::ErrorDetection;
-use crate::utility::hash_system_remzarhash::RemzarHash;
 use crate::utility::helper::{
     canon_wallet_id_checked, derive_wallet_id_from_pubkey_bytes, from_micro_units,
     to_micro_units_str,
 };
 use crate::utility::logging_data::JsonLogger;
-use crate::utility::time_policy::TimePolicy;
 
 use colored::Colorize;
 use dialoguer::Password;
-use rust_rocksdb::WriteBatch;
 use std::fs;
 use std::io::{self, Write};
 use std::sync::Arc;
 use tokio::sync::mpsc::Sender;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub struct S05SendRemzar<'a> {
     db_manager: Arc<RockDBManager>,
@@ -110,7 +106,7 @@ impl<'a> S05SendRemzar<'a> {
         Self::flush_stdout(json_logger, "SendRemzarFlushStdoutFailed")?;
 
         let mut s = String::new();
-        io::stdin().read_line(&mut s).map_err(|e| {
+        let bytes_read = io::stdin().read_line(&mut s).map_err(|e| {
             let msg = format!("Failed to read input: {}", e);
             json_logger.log_error_event("tx", log_code, &msg).ok();
             ErrorDetection::IoError {
@@ -119,6 +115,17 @@ impl<'a> S05SendRemzar<'a> {
                 source: Some(Box::new(e)),
             }
         })?;
+
+        if bytes_read == 0 {
+            return Err(ErrorDetection::IoError {
+                message: "Input ended; send operation canceled.".to_string(),
+                code: None,
+                source: Some(Box::new(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Standard input reached EOF.",
+                ))),
+            });
+        }
 
         if s.len() > cap {
             let msg = format!("Input too long (max {} chars)", cap);
@@ -132,6 +139,19 @@ impl<'a> S05SendRemzar<'a> {
         }
 
         Ok(s.trim().to_string())
+    }
+
+    /// Identify EOF without treating ordinary invalid input as cancellation.
+    fn is_input_eof(error: &ErrorDetection) -> bool {
+        match error {
+            ErrorDetection::IoError {
+                source: Some(source),
+                ..
+            } => source
+                .downcast_ref::<io::Error>()
+                .is_some_and(|io_error| io_error.kind() == io::ErrorKind::UnexpectedEof),
+            _ => false,
+        }
     }
 
     fn read_yes_no(
@@ -188,26 +208,6 @@ impl<'a> S05SendRemzar<'a> {
         Ok(amount_u)
     }
 
-    fn make_ts_key() -> Result<String, ErrorDetection> {
-        use rand::RngExt as _;
-
-        // Runtime-only CLI/mempool storage key.
-        let now_millis = TimePolicy::now_unix_millis_runtime()?;
-
-        let now_microsish =
-            now_millis
-                .checked_mul(1_000)
-                .ok_or_else(|| ErrorDetection::TimestampError {
-                    message: "Failed to generate timestamp key".into(),
-                    details: "milliseconds-to-microseconds multiplication overflowed".into(),
-                    source: None,
-                })?;
-
-        let rnd: u32 = rand::rng().random();
-
-        Ok(format!("tx_{}_{}", now_microsish, rnd))
-    }
-
     fn read_private_receive_target(
         sender: &str,
         json_logger: &JsonLogger,
@@ -220,6 +220,7 @@ impl<'a> S05SendRemzar<'a> {
                 "SendRemzarPrivateReceiveInvoiceReadFailed",
             ) {
                 Ok(v) => v,
+                Err(e) if Self::is_input_eof(&e) => return Err(e),
                 Err(e) => {
                     println!("{}", format!("❌ {}", e).red());
                     continue;
@@ -316,6 +317,7 @@ impl<'a> S05SendRemzar<'a> {
             .with_prompt("🔒 Enter passphrase for this wallet")
             .allow_empty_password(false)
             .interact()
+            .map(Zeroizing::new)
             .map_err(|e| ErrorDetection::IoError {
                 message: format!("Failed to read passphrase: {e}"),
                 code: None,
@@ -326,6 +328,7 @@ impl<'a> S05SendRemzar<'a> {
             .with_prompt("🔒 Confirm your passphrase")
             .allow_empty_password(false)
             .interact()
+            .map(Zeroizing::new)
             .map_err(|e| ErrorDetection::IoError {
                 message: format!("Failed to read passphrase confirmation: {e}"),
                 code: None,
@@ -367,7 +370,7 @@ impl<'a> S05SendRemzar<'a> {
             return Err(ErrorDetection::NotFound { resource: msg });
         }
 
-        let mut encrypted_secret = fs::read(&wallet_file).map_err(|e| {
+        let mut encrypted_secret = fs::read(&wallet_file).map(Zeroizing::new).map_err(|e| {
             passphrase.zeroize();
             let msg = format!("Failed to read wallet file: {e}");
             json_logger
@@ -380,12 +383,13 @@ impl<'a> S05SendRemzar<'a> {
             }
         })?;
 
-        // 5) Decrypt wallet and verify sender binding
-        {
+        // 5) Retain the verified sender key until all transfers are signed.
+        let signing_key = {
             use fips204::ml_dsa_65;
             use fips204::traits::{SerDes, Signer};
 
             let mut decrypted = Cryption::decrypt_private_key_bytes(&encrypted_secret, &passphrase)
+                .map(Zeroizing::new)
                 .map_err(|e| {
                     let msg = format!("Wallet decryption failed: {e}");
                     json_logger
@@ -394,7 +398,7 @@ impl<'a> S05SendRemzar<'a> {
                     ErrorDetection::DecryptionError { message: msg }
                 })?;
 
-            let mut sk_raw: Vec<u8> = if decrypted.len() == ml_dsa_65::SK_LEN {
+            let mut sk_raw: Zeroizing<Vec<u8>> = if decrypted.len() == ml_dsa_65::SK_LEN {
                 decrypted
             } else if decrypted.len() == Cryption::ML_DSA_65_SECRET_HEX_CHARS {
                 let hex_str = match std::str::from_utf8(&decrypted) {
@@ -416,7 +420,7 @@ impl<'a> S05SendRemzar<'a> {
                 };
 
                 let mut raw = match hex::decode(hex_str) {
-                    Ok(v) => v,
+                    Ok(v) => Zeroizing::new(v),
                     Err(e) => {
                         decrypted.zeroize();
                         passphrase.zeroize();
@@ -476,8 +480,9 @@ impl<'a> S05SendRemzar<'a> {
                 });
             };
 
-            let sk_arr: [u8; ml_dsa_65::SK_LEN] = match sk_raw.as_slice().try_into() {
-                Ok(a) => a,
+            let mut sk_arr: Zeroizing<[u8; ml_dsa_65::SK_LEN]> = match sk_raw.as_slice().try_into()
+            {
+                Ok(a) => Zeroizing::new(a),
                 Err(_) => {
                     sk_raw.zeroize();
                     passphrase.zeroize();
@@ -497,7 +502,9 @@ impl<'a> S05SendRemzar<'a> {
 
             sk_raw.zeroize();
 
-            let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).map_err(|e| {
+            let sk_result = ml_dsa_65::PrivateKey::try_from_bytes(*sk_arr);
+            sk_arr.zeroize();
+            let sk = sk_result.map_err(|e| {
                 let msg = format!("Invalid ML-DSA-65 secret key bytes: {e}");
                 json_logger
                     .log_error_event("tx", "SendRemzarWalletKeyReconstructFailed", &msg)
@@ -526,7 +533,8 @@ impl<'a> S05SendRemzar<'a> {
                     tx_id: None,
                 });
             }
-        }
+            sk
+        };
 
         passphrase.zeroize();
         encrypted_secret.zeroize();
@@ -561,6 +569,7 @@ impl<'a> S05SendRemzar<'a> {
                 "SendRemzarModeMenuReadFailed",
             ) {
                 Ok(v) => v,
+                Err(e) if Self::is_input_eof(&e) => return Err(e),
                 Err(e) => {
                     println!("{}", format!("❌ {}", e).red());
                     continue;
@@ -576,6 +585,7 @@ impl<'a> S05SendRemzar<'a> {
                             "SendRemzarRecipientReadFailed",
                         ) {
                             Ok(v) => v,
+                            Err(e) if Self::is_input_eof(&e) => return Err(e),
                             Err(e) => {
                                 println!("{}", format!("❌ {}", e).red());
                                 continue;
@@ -597,6 +607,7 @@ impl<'a> S05SendRemzar<'a> {
                             "SendRemzarAmountReadFailed",
                         ) {
                             Ok(v) => break v,
+                            Err(e) if Self::is_input_eof(&e) => return Err(e),
                             Err(e) => {
                                 println!("{}", format!("❌ {}", e).red());
                                 continue;
@@ -635,6 +646,7 @@ impl<'a> S05SendRemzar<'a> {
                             "SendRemzarPrivateReceiveAmountReadFailed",
                         ) {
                             Ok(v) => break v,
+                            Err(e) if Self::is_input_eof(&e) => return Err(e),
                             Err(e) => {
                                 println!("{}", format!("❌ {}", e).red());
                                 continue;
@@ -659,6 +671,7 @@ impl<'a> S05SendRemzar<'a> {
                             "SendRemzarBatchCountReadFailed",
                         ) {
                             Ok(v) => v,
+                            Err(e) if Self::is_input_eof(&e) => return Err(e),
                             Err(e) => {
                                 println!("{}", format!("❌ {}", e).red());
                                 continue;
@@ -704,6 +717,7 @@ impl<'a> S05SendRemzar<'a> {
                                 "SendRemzarRecipientReadFailed",
                             ) {
                                 Ok(v) => v,
+                                Err(e) if Self::is_input_eof(&e) => return Err(e),
                                 Err(e) => {
                                     println!("{}", format!("❌ {}", e).red());
                                     continue;
@@ -736,6 +750,7 @@ impl<'a> S05SendRemzar<'a> {
                             "SendRemzarAmountReadFailed",
                         ) {
                             Ok(v) => break v,
+                            Err(e) if Self::is_input_eof(&e) => return Err(e),
                             Err(e) => {
                                 println!("{}", format!("❌ {}", e).red());
                                 continue;
@@ -924,82 +939,32 @@ impl<'a> S05SendRemzar<'a> {
             return Ok(());
         }
 
-        // 10) Open DB + CFs
-        let db = self.db_manager.open_db_blockchain().map_err(|e| {
-            let msg = format!("Failed to open blockchain DB: {}", e);
-            json_logger
-                .log_error_event("tx", "SendRemzarOpenDbFailed", &msg)
-                .ok();
-            ErrorDetection::DatabaseError { details: msg }
-        })?;
-
-        let cf_tx = db
-            .cf_handle(GlobalConfiguration::TRANSACTION_COLUMN_NAME)
-            .ok_or_else(|| {
-                let msg = format!(
-                    "{} CF missing",
-                    GlobalConfiguration::TRANSACTION_COLUMN_NAME
-                );
-                json_logger
-                    .log_error_event("tx", "SendRemzarCfMissingTx", &msg)
-                    .ok();
-                ErrorDetection::DatabaseError { details: msg }
-            })?;
-
-        let cf_hash = db
-            .cf_handle(GlobalConfiguration::TX_TO_HASH_COLUMN_NAME)
-            .ok_or_else(|| {
-                let msg = format!("{} CF missing", GlobalConfiguration::TX_TO_HASH_COLUMN_NAME);
-                json_logger
-                    .log_error_event("tx", "SendRemzarCfMissingHash", &msg)
-                    .ok();
-                ErrorDetection::DatabaseError { details: msg }
-            })?;
+        let mempool = crate::blockchain::mempool::MemPool::new(
+            self.db_manager.clone(),
+            Arc::new(crate::utility::alpha_003_detection_system::DetectionSystem::new()),
+        );
 
         // 11) Queue each tx
         let mut queued = 0usize;
 
+        let mut sequence =
+            crate::blockchain::mempool::next_transfer_sequence(&self.db_manager, &sender)?;
         for recipient in &recipients {
-            let tx = Transaction::new(sender.clone(), recipient.clone(), amount_each)?;
+            let tx = Transaction::new(
+                sender.clone(),
+                recipient.clone(),
+                amount_each,
+                sequence,
+                &signing_key,
+            )?;
+            sequence = sequence
+                .checked_add(1)
+                .ok_or_else(|| ErrorDetection::ValidationError {
+                    message: "Transfer sequence exhausted".into(),
+                    tx_id: None,
+                })?;
 
-            let tx_kind = TxKind::Transfer(tx.clone());
-            let tx_bytes = postcard::to_allocvec(&tx_kind).map_err(|e| {
-                let msg = format!("TxKind serialize failed: {e}");
-                json_logger
-                    .log_error_event("tx", "SendRemzarSerializeTxFailed", &msg)
-                    .ok();
-                ErrorDetection::SerializationError { details: msg }
-            })?;
-
-            let hash = RemzarHash::compute_bytes_hash(&tx_bytes);
-
-            if db
-                .get_pinned_cf(&cf_hash, hash.as_slice())
-                .map_err(|e| ErrorDetection::StorageError {
-                    message: format!("Failed to check existing tx hash: {}", e),
-                })?
-                .is_none()
-            {
-                let ts_key = Self::make_ts_key()?;
-
-                let mut wb = WriteBatch::default();
-                wb.put_cf(&cf_tx, ts_key.as_bytes(), &tx_bytes);
-                wb.put_cf(&cf_hash, hash.as_slice(), &tx_bytes);
-
-                db.write_opt(&wb, &RockDBManager::sync_write_options())
-                    .map_err(|e| {
-                        let msg = format!("Failed adding tx to mempool: {}", e);
-                        json_logger
-                            .log_error_event("tx", "SendRemzarWriteMempoolFailed", &msg)
-                            .ok();
-                        ErrorDetection::StorageError { message: msg }
-                    })?;
-            } else {
-                let msg = format!("Duplicate tx hash detected for {}", recipient);
-                json_logger
-                    .log_error_event("tx", "SendRemzarDuplicateTxHash", &msg)
-                    .ok();
-            }
+            mempool.add_transaction(&tx)?;
 
             self.send_net_cmd(NetCmd::SendTx(tx)).map_err(|e| {
                 let msg = format!("Failed to queue TX broadcast: {}", e);

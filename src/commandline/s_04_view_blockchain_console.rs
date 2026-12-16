@@ -215,7 +215,7 @@ impl BlockchainConsoleView {
         let hash_p = parts.next()?;
 
         let h = block_p.strip_prefix("block:")?.trim();
-        let txs = txs_p.strip_prefix("txs:")?.trim();
+        let txs = format!("{:>4}", txs_p.strip_prefix("txs:")?.trim());
 
         let reward_vals = reward_p.strip_prefix("reward:")?.trim();
         let (reward_a, reward_b) = reward_vals.split_once('/')?;
@@ -321,7 +321,8 @@ impl BlockchainConsoleView {
                 "\n⏳ Enter choice (1–6, press 6 to exit): ",
                 Self::MAX_MENU_INPUT_LEN,
             ) {
-                Ok(v) => v,
+                Ok(Some(v)) => v,
+                Ok(None) => return Ok(()),
                 Err(e) => {
                     println!("{}", format!("⚠️ {}", e).yellow());
                     continue;
@@ -709,7 +710,8 @@ impl BlockchainConsoleView {
     ) -> Result<(), ErrorDetection> {
         let start_s =
             match Self::read_line_capped("Enter start block index: ", Self::MAX_INDEX_INPUT_LEN) {
-                Ok(v) => v,
+                Ok(Some(v)) => v,
+                Ok(None) => return Ok(()),
                 Err(e) => {
                     println!("{}", format!("⚠️ {}", e).yellow());
                     return Ok(());
@@ -725,7 +727,8 @@ impl BlockchainConsoleView {
 
         let end_s =
             match Self::read_line_capped("Enter end block index: ", Self::MAX_INDEX_INPUT_LEN) {
-                Ok(v) => v,
+                Ok(Some(v)) => v,
+                Ok(None) => return Ok(()),
                 Err(e) => {
                     println!("{}", format!("⚠️ {}", e).yellow());
                     return Ok(());
@@ -839,18 +842,24 @@ impl BlockchainConsoleView {
         if tokio::runtime::Handle::try_current().is_ok() {
             let bus = self.bus.clone();
 
-            let join = std::thread::spawn(move || -> Result<(), ErrorDetection> {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| ErrorDetection::IoError {
-                        message: format!("Failed to build tokio runtime: {}", e),
-                        code: None,
-                        source: None,
-                    })?;
+            let join = std::thread::Builder::new()
+                .spawn(move || -> Result<(), ErrorDetection> {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| ErrorDetection::IoError {
+                            message: format!("Failed to build tokio runtime: {}", e),
+                            code: None,
+                            source: None,
+                        })?;
 
-                rt.block_on(Self::live_chain_view_async_inner(bus))
-            });
+                    rt.block_on(Self::live_chain_view_async_inner(bus))
+                })
+                .map_err(|e| ErrorDetection::IoError {
+                    message: format!("Failed to start live chain view thread: {}", e),
+                    code: e.raw_os_error(),
+                    source: Some(Box::new(e)),
+                })?;
 
             match join.join() {
                 Ok(r) => r,
@@ -907,11 +916,14 @@ impl BlockchainConsoleView {
                 }
 
                 let mut s = String::new();
-                if io::stdin().read_line(&mut s).is_err() {
-                    match stop_tx.send(()) {
-                        Ok(()) | Err(()) => {}
+                match io::stdin().read_line(&mut s) {
+                    Ok(0) | Err(_) => {
+                        match stop_tx.send(()) {
+                            Ok(()) | Err(()) => {}
+                        }
+                        break;
                     }
-                    break;
+                    Ok(_) => {}
                 }
 
                 if s.trim().eq_ignore_ascii_case("q") {
@@ -1149,7 +1161,7 @@ impl BlockchainConsoleView {
     // Safe input helper
     // ──────────────────────────────────────────────────────────────
 
-    fn read_line_capped(prompt: &str, cap: usize) -> Result<String, ErrorDetection> {
+    fn read_line_capped(prompt: &str, cap: usize) -> Result<Option<String>, ErrorDetection> {
         use std::io::{self, Write};
 
         print!("{prompt}");
@@ -1160,13 +1172,17 @@ impl BlockchainConsoleView {
         })?;
 
         let mut s = String::new();
-        io::stdin()
+        let bytes_read = io::stdin()
             .read_line(&mut s)
             .map_err(|e| ErrorDetection::IoError {
                 message: format!("Failed to read input: {}", e),
                 code: None,
                 source: None,
             })?;
+
+        if bytes_read == 0 {
+            return Ok(None);
+        }
 
         if s.len() > cap {
             return Err(ErrorDetection::ValidationError {
@@ -1175,7 +1191,7 @@ impl BlockchainConsoleView {
             });
         }
 
-        Ok(s.trim().to_string())
+        Ok(Some(s.trim().to_string()))
     }
 
     // ──────────────────────────────────────────────────────────────
@@ -1230,7 +1246,7 @@ impl BlockchainConsoleView {
             .map(|(head, _)| head.trim().to_string())
             .unwrap_or_else(|| "?".to_string());
 
-        format!("Block #{block} | time: {ts} | txs: {txs} | reward: {reward} | hash: {hash}\n")
+        format!("Block #{block} | time: {ts} | txs: {txs:>4} | reward: {reward} | hash: {hash}\n")
     }
 
     fn extract_pipe_field(line: &str, field: &str) -> Option<String> {

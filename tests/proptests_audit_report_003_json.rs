@@ -153,6 +153,12 @@ fn tx_from_spec(spec: TxSpec) -> AuditTransaction {
         sender: spec.sender,
         receiver: spec.receiver,
         amount: spec.amount,
+        public_key: None,
+        signature: None,
+        authorization_version: None,
+        genesis_hash: None,
+        sequence: None,
+        timestamp: None,
     }
 }
 
@@ -202,7 +208,7 @@ fn total_tx_from_specs(specs: &[BlockSpec]) -> u64 {
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]

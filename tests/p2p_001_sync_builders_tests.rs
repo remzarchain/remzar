@@ -412,7 +412,12 @@ fn p2p_23_001_sync_builders_batch_queue_sets_background_work_true() -> TestResul
     let mut harness = build_sync_harness("p2p_23")?;
     let peer = test_peer_id();
 
-    harness.sync.batch_queue.push_back((peer, 1, 3));
+    harness.sync.batch_queue.push_back(PendingBatchRequest {
+        peer,
+        idx: 1,
+        retries_left: 3,
+        expected_block_hash: None,
+    });
 
     assert!(harness.sync.has_background_sync_work());
     Ok(())
@@ -424,7 +429,12 @@ fn p2p_24_001_sync_builders_background_work_clears_after_queues_clear() -> TestR
     let peer = test_peer_id();
 
     harness.sync.block_queue.push_back((peer, 1, 3));
-    harness.sync.batch_queue.push_back((peer, 1, 3));
+    harness.sync.batch_queue.push_back(PendingBatchRequest {
+        peer,
+        idx: 1,
+        retries_left: 3,
+        expected_block_hash: None,
+    });
 
     assert!(harness.sync.has_background_sync_work());
 
@@ -663,7 +673,12 @@ fn p2p_39_001_sync_builders_adversarial_large_queue_backlog_reports_work() -> Te
 
     for index in 0u64..256u64 {
         harness.sync.block_queue.push_back((peer, index, 3));
-        harness.sync.batch_queue.push_back((peer, index, 3));
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx: index,
+            retries_left: 3,
+            expected_block_hash: None,
+        });
     }
 
     assert!(harness.sync.has_background_sync_work());
@@ -776,7 +791,12 @@ fn p2p_46_001_sync_builders_batch_queue_only_counts_as_background_work() -> Test
     let mut harness = build_sync_harness("p2p_46")?;
     let peer = test_peer_id();
 
-    harness.sync.batch_queue.push_back((peer, 42u64, 3u8));
+    harness.sync.batch_queue.push_back(PendingBatchRequest {
+        peer,
+        idx: 42u64,
+        retries_left: 3u8,
+        expected_block_hash: None,
+    });
 
     assert!(harness.sync.has_background_sync_work());
     assert_eq!(harness.sync.batch_queue.len(), 1usize);
@@ -814,18 +834,25 @@ fn p2p_48_001_sync_builders_batch_queue_preserves_fifo_order() -> TestResult {
     let peer = test_peer_id();
 
     for index in 0u64..8u64 {
-        harness.sync.batch_queue.push_back((peer, index, 2u8));
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx: index,
+            retries_left: 2u8,
+            expected_block_hash: None,
+        });
     }
 
     for expected_index in 0u64..8u64 {
-        let (_, actual_index, retries_left) = harness
+        let request = harness
             .sync
             .batch_queue
             .pop_front()
             .ok_or_else(|| "missing queued batch request".to_string())?;
 
-        assert_eq!(actual_index, expected_index);
-        assert_eq!(retries_left, 2u8);
+        assert_eq!(request.idx, expected_index);
+        assert_eq!(request.peer, peer);
+        assert!(request.expected_block_hash.is_none());
+        assert_eq!(request.retries_left, 2u8);
     }
 
     assert!(harness.sync.batch_queue.is_empty());
@@ -852,7 +879,12 @@ fn p2p_50_001_sync_builders_clearing_block_queue_keeps_work_when_batch_remains()
     let peer = test_peer_id();
 
     harness.sync.block_queue.push_back((peer, 1u64, 3u8));
-    harness.sync.batch_queue.push_back((peer, 1u64, 3u8));
+    harness.sync.batch_queue.push_back(PendingBatchRequest {
+        peer,
+        idx: 1u64,
+        retries_left: 3u8,
+        expected_block_hash: None,
+    });
 
     harness.sync.block_queue.clear();
 
@@ -1187,7 +1219,12 @@ fn p2p_75_001_sync_builders_adversarial_large_batch_queue_backlog() -> TestResul
     let peer = test_peer_id();
 
     for index in 0u64..512u64 {
-        harness.sync.batch_queue.push_back((peer, index, 3u8));
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx: index,
+            retries_left: 3u8,
+            expected_block_hash: None,
+        });
     }
 
     assert!(harness.sync.has_background_sync_work());
@@ -1227,7 +1264,12 @@ fn p2p_77_001_sync_builders_queue_pop_until_empty_removes_background_work() -> T
 
     for index in 0u64..16u64 {
         harness.sync.block_queue.push_back((peer, index, 3u8));
-        harness.sync.batch_queue.push_back((peer, index, 3u8));
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx: index,
+            retries_left: 3u8,
+            expected_block_hash: None,
+        });
     }
 
     while harness.sync.block_queue.pop_front().is_some() {}
@@ -1271,7 +1313,12 @@ fn p2p_80_001_sync_builders_stress_mixed_queue_and_pq_state() -> TestResult {
 
     for index in 0u64..128u64 {
         harness.sync.block_queue.push_back((queue_peer, index, 3u8));
-        harness.sync.batch_queue.push_back((queue_peer, index, 2u8));
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer: queue_peer,
+            idx: index,
+            retries_left: 2u8,
+            expected_block_hash: None,
+        });
         harness.sync.mark_pq_ready(test_peer_id());
     }
 
@@ -1507,10 +1554,12 @@ fn p2p_91_001_sync_builders_queue_vectors_mixed_retry_values_preserved() -> Test
             .sync
             .block_queue
             .push_back((peer, u64::from(retry), retry));
-        harness
-            .sync
-            .batch_queue
-            .push_back((peer, u64::from(retry), retry));
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx: u64::from(retry),
+            retries_left: retry,
+            expected_block_hash: None,
+        });
     }
 
     for retry in 0u8..=10u8 {
@@ -1519,16 +1568,18 @@ fn p2p_91_001_sync_builders_queue_vectors_mixed_retry_values_preserved() -> Test
             .block_queue
             .pop_front()
             .ok_or_else(|| "missing block queue entry".to_string())?;
-        let (_, batch_index, batch_retry) = harness
+        let batch_request = harness
             .sync
             .batch_queue
             .pop_front()
             .ok_or_else(|| "missing batch queue entry".to_string())?;
 
         assert_eq!(block_index, u64::from(retry));
-        assert_eq!(batch_index, u64::from(retry));
+        assert_eq!(batch_request.peer, peer);
+        assert!(batch_request.expected_block_hash.is_none());
+        assert_eq!(batch_request.idx, u64::from(retry));
         assert_eq!(block_retry, retry);
-        assert_eq!(batch_retry, retry);
+        assert_eq!(batch_request.retries_left, retry);
     }
 
     Ok(())
@@ -1543,10 +1594,12 @@ fn p2p_92_001_sync_builders_queue_accepts_u64_max_indices() -> TestResult {
         .sync
         .block_queue
         .push_back((peer, u64::MAX, u8::MAX));
-    harness
-        .sync
-        .batch_queue
-        .push_back((peer, u64::MAX, u8::MAX));
+    harness.sync.batch_queue.push_back(PendingBatchRequest {
+        peer,
+        idx: u64::MAX,
+        retries_left: u8::MAX,
+        expected_block_hash: None,
+    });
 
     assert!(harness.sync.has_background_sync_work());
 
@@ -1555,16 +1608,18 @@ fn p2p_92_001_sync_builders_queue_accepts_u64_max_indices() -> TestResult {
         .block_queue
         .pop_front()
         .ok_or_else(|| "missing max block queue entry".to_string())?;
-    let (_, batch_index, batch_retry) = harness
+    let batch_request = harness
         .sync
         .batch_queue
         .pop_front()
         .ok_or_else(|| "missing max batch queue entry".to_string())?;
 
     assert_eq!(block_index, u64::MAX);
-    assert_eq!(batch_index, u64::MAX);
+    assert_eq!(batch_request.peer, peer);
+    assert!(batch_request.expected_block_hash.is_none());
+    assert_eq!(batch_request.idx, u64::MAX);
     assert_eq!(block_retry, u8::MAX);
-    assert_eq!(batch_retry, u8::MAX);
+    assert_eq!(batch_request.retries_left, u8::MAX);
     Ok(())
 }
 
@@ -1578,7 +1633,12 @@ fn p2p_93_001_sync_builders_pq_ready_set_survives_queue_operations() -> TestResu
 
     for index in 0u64..20u64 {
         harness.sync.block_queue.push_back((queue_peer, index, 3u8));
-        harness.sync.batch_queue.push_back((queue_peer, index, 2u8));
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer: queue_peer,
+            idx: index,
+            retries_left: 2u8,
+            expected_block_hash: None,
+        });
     }
 
     harness.sync.block_queue.clear();
@@ -1672,7 +1732,12 @@ fn p2p_98_001_sync_builders_adversarial_alternate_queue_push_clear_cycles() -> T
 
     for cycle in 0u64..25u64 {
         harness.sync.block_queue.push_back((peer, cycle, 3u8));
-        harness.sync.batch_queue.push_back((peer, cycle, 2u8));
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx: cycle,
+            retries_left: 2u8,
+            expected_block_hash: None,
+        });
 
         assert!(harness.sync.has_background_sync_work());
 
@@ -1721,7 +1786,12 @@ fn p2p_100_001_sync_builders_end_to_end_public_state_stress() -> TestResult {
         pq_peers.push(peer);
 
         harness.sync.block_queue.push_back((queue_peer, index, 3u8));
-        harness.sync.batch_queue.push_back((queue_peer, index, 2u8));
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer: queue_peer,
+            idx: index,
+            retries_left: 2u8,
+            expected_block_hash: None,
+        });
     }
 
     assert_eq!(harness.sync.pq_ready_peers.len(), 100usize);
@@ -1741,5 +1811,98 @@ fn p2p_100_001_sync_builders_end_to_end_public_state_stress() -> TestResult {
     assert!(harness.sync.pq_ready_peers.is_empty());
     assert!(!harness.sync.has_synced());
     assert!(harness.sync.is_syncing());
+    Ok(())
+}
+
+#[test]
+fn p2p_101_001_sync_builders_pq_cleanup_preserves_branch_requests_and_progress() -> TestResult {
+    let mut harness = build_sync_harness("p2p_101")?;
+    let peer = test_peer_id();
+    let survivor = test_peer_id();
+    let fixtures = [
+        (peer, None, 0u8),
+        (peer, Some(filled_hash(0xaa)), 1u8),
+        (survivor, Some(filled_hash(0xbb)), 3u8),
+    ];
+    for (request_peer, expected_block_hash, retries_left) in fixtures {
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer: request_peer,
+            idx: 77,
+            retries_left,
+            expected_block_hash,
+        });
+    }
+    harness.sync.mark_pq_ready(peer);
+    harness.sync.mark_pq_ready(survivor);
+    harness.sync.total_to_download = 100;
+    harness.sync.downloaded = 25;
+
+    for _ in 0..2 {
+        harness.sync.clear_pq_peer_state(&peer);
+        harness.sync.update_sync_state();
+        assert!(!harness.sync.is_pq_ready(&peer));
+        assert!(harness.sync.is_pq_ready(&survivor));
+        assert_eq!(harness.sync.total_to_download, 100);
+        assert_eq!(harness.sync.downloaded, 25);
+        assert_eq!(harness.sync.batch_queue.len(), fixtures.len());
+        for (request, (request_peer, hash, retries)) in
+            harness.sync.batch_queue.iter().zip(fixtures)
+        {
+            assert_eq!(request.peer, request_peer);
+            assert_eq!(request.idx, 77);
+            assert_eq!(request.retries_left, retries);
+            assert_eq!(request.expected_block_hash, hash);
+        }
+        assert!(harness.sync.has_background_sync_work());
+        assert!(harness.sync.is_syncing());
+        assert!(!harness.sync.has_synced());
+    }
+    Ok(())
+}
+
+#[test]
+fn p2p_102_001_sync_builders_queue_cap_keeps_oldest_branch_identities() -> TestResult {
+    let mut harness = build_sync_harness("p2p_102")?;
+    let peer = test_peer_id();
+    // Current builder cap is 1,024. Direct insertion deliberately exercises
+    // defensive maintenance, rather than private enqueue admission helpers.
+    for idx in 0u64..1_025 {
+        harness.sync.block_queue.push_back((peer, idx, 3));
+        let expected_block_hash = match idx % 3 {
+            0 => None,
+            1 => Some(filled_hash(0xaa)),
+            _ => Some(filled_hash(0xbb)),
+        };
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx,
+            retries_left: 0,
+            expected_block_hash,
+        });
+    }
+    for _ in 0..2 {
+        harness.sync.update_sync_state();
+        assert_eq!(harness.sync.block_queue.len(), 1_024);
+        assert_eq!(harness.sync.batch_queue.len(), 1_024);
+        for (idx, (request_peer, request_idx, retries)) in
+            (0u64..1_024).zip(harness.sync.block_queue.iter())
+        {
+            assert_eq!(*request_peer, peer);
+            assert_eq!(*request_idx, idx);
+            assert_eq!(*retries, 3);
+        }
+        for (idx, request) in (0u64..1_024).zip(harness.sync.batch_queue.iter()) {
+            let expected_hash = match idx % 3 {
+                0 => None,
+                1 => Some(filled_hash(0xaa)),
+                _ => Some(filled_hash(0xbb)),
+            };
+            assert_eq!(request.peer, peer);
+            assert_eq!(request.idx, idx);
+            assert_eq!(request.retries_left, 0);
+            assert_eq!(request.expected_block_hash, expected_hash);
+        }
+        assert!(harness.sync.has_background_sync_work());
+    }
     Ok(())
 }

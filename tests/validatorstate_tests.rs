@@ -275,6 +275,32 @@ fn store_founder_genesis(manager: &RockDBManager, founder: &str) -> Result<Block
     Ok(block)
 }
 
+// Store a complete canonical replay fixture with matching block/batch commitments.
+fn store_replay_chain(
+    manager: &RockDBManager,
+    founder: &str,
+    batches: &[TransactionBatch],
+) -> Result<(), ErrorDetection> {
+    let genesis = store_founder_genesis(manager, founder)?;
+    let mut parent = genesis.block_hash;
+    for (offset, batch) in batches.iter().enumerate() {
+        assert_eq!(batch.index, offset as u64 + 1);
+        let mut metadata = test_metadata(batch.index, parent);
+        metadata.timestamp = batch.timestamp;
+        metadata.merkle_root = batch.compute_merkle_root()?;
+        let block = Block::new(
+            metadata,
+            Some(format!("tx_batch_{:010}", batch.index)),
+            founder.to_owned(),
+            0,
+        )?;
+        store_block(manager, &block)?;
+        store_batch(manager, batch)?;
+        parent = block.block_hash;
+    }
+    Ok(())
+}
+
 fn assert_meta_core(
     meta: &ValidatorMeta,
     join_height: u64,
@@ -868,13 +894,30 @@ fn test_038_register_tx_self_reported_future_timestamp_uses_block_time_for_lifec
 }
 
 #[test]
-fn test_039_rebuild_from_empty_chain_commits_empty_snapshot() -> TestResult {
-    let mut test = new_test_state("rebuild_empty_chain")?;
-
-    test.state.rebuild_from_chain(Some(0))?;
-
+fn test_039_rebuild_without_genesis_rejects_and_preserves_snapshot() -> TestResult {
+    let mut test = new_test_state("rebuild_without_genesis")?;
+    test.state.seed_genesis_founder(&wallet(39), now_ts()?)?;
+    test.state.commit()?;
+    let before = test.state.all();
+    let stored = test.manager()?.read(
+        GlobalConfiguration::STATE_COLUMN_NAME,
+        VALIDATOR_STATE_KEY_TEST,
+    )?;
+    let result = test.state.rebuild_from_chain(Some(0));
+    assert!(
+        matches!(result, Err(ErrorDetection::NotFound { ref resource })
+        if resource == "ValidatorState replay tip block at height 0")
+    );
+    assert_eq!(test.state.all(), before);
+    assert_eq!(
+        test.manager()?.read(
+            GlobalConfiguration::STATE_COLUMN_NAME,
+            VALIDATOR_STATE_KEY_TEST
+        )?,
+        stored
+    );
     let loaded = ValidatorState::load_state(test.manager()?.clone())?;
-    assert!(loaded.is_empty());
+    assert_eq!(loaded.all(), before);
     Ok(())
 }
 
@@ -927,36 +970,46 @@ fn test_042_rebuild_from_chain_up_to_height_excludes_later_register() -> TestRes
     let first = wallet(4201);
     let second = wallet(4202);
 
-    store_block_at_height(test.manager()?, 1)?;
-    store_block_at_height(test.manager()?, 2)?;
-
+    let founder = wallet(4200);
     let batch_one = tx_batch(1, vec![TxKind::RegisterNode(reg_tx(4201)?)])?;
     let batch_two = tx_batch(2, vec![TxKind::RegisterNode(reg_tx(4202)?)])?;
-    store_batch(test.manager()?, &batch_one)?;
-    store_batch(test.manager()?, &batch_two)?;
+    store_replay_chain(test.manager()?, &founder, &[batch_one, batch_two])?;
 
     test.state.rebuild_from_chain(Some(1))?;
 
-    assert_eq!(test.state.len(), 1);
+    assert_eq!(test.state.len(), 2);
+    assert_eq!(test.state.join_height(&founder), Some(0));
     assert_eq!(test.state.join_height(&first), Some(1));
     assert_eq!(test.state.join_height(&second), None);
     Ok(())
 }
 
 #[test]
-fn test_043_rebuild_from_chain_skips_missing_batch_heights() -> TestResult {
+fn test_043_rebuild_from_chain_rejects_missing_batch_heights_and_preserves_state() -> TestResult {
     let mut test = new_test_state("rebuild_missing_batches")?;
     let only = wallet(4302);
 
-    store_block_at_height(test.manager()?, 2)?;
+    let existing = wallet(4300);
+    apply_register_for_test(&mut test, 1, &reg_tx(4300)?)?;
+    let genesis = store_founder_genesis(test.manager()?, &wallet(4399))?;
+    let block_one = test_block(1, genesis.block_hash)?;
+    let block_two = test_block(2, block_one.block_hash)?;
+    store_block(test.manager()?, &block_one)?;
+    store_block(test.manager()?, &block_two)?;
+    // Deliberately omit only height one's batch, not its canonical block.
 
     let batch_two = tx_batch(2, vec![TxKind::RegisterNode(reg_tx(4302)?)])?;
     store_batch(test.manager()?, &batch_two)?;
 
-    test.state.rebuild_from_chain(Some(2))?;
+    let result = test.state.rebuild_from_chain(Some(2));
+    assert!(
+        matches!(result, Err(ErrorDetection::NotFound { ref resource })
+        if resource == "ValidatorState canonical batch at height 1")
+    );
 
     assert_eq!(test.state.len(), 1);
-    assert_eq!(test.state.join_height(&only), Some(2));
+    assert_eq!(test.state.join_height(&only), None);
+    assert_eq!(test.state.join_height(&existing), Some(1));
     Ok(())
 }
 
@@ -1101,17 +1154,19 @@ fn test_049_load_test_apply_block_with_100_registers_sets_latch_and_all_active()
 fn test_050_load_test_rebuild_100_registers_from_chain_batches() -> TestResult {
     let mut test = new_test_state("load_rebuild_100")?;
 
+    let founder = wallet(5000);
+    let mut batches = Vec::new();
     for height in 1u64..=100u64 {
-        store_block_at_height(test.manager()?, height)?;
-
         let seed = 5_000u64.saturating_add(height);
         let batch = tx_batch(height, vec![TxKind::RegisterNode(reg_tx(seed)?)])?;
-        store_batch(test.manager()?, &batch)?;
+        batches.push(batch);
     }
 
+    store_replay_chain(test.manager()?, &founder, &batches)?;
     test.state.rebuild_from_chain(Some(100))?;
 
-    assert_eq!(test.state.len(), 100);
+    assert_eq!(test.state.len(), 101);
+    assert_eq!(test.state.join_height(&founder), Some(0));
     assert!(test.state.multi_validator_ever_seen()?);
 
     for height in 1u64..=100u64 {
@@ -1123,7 +1178,7 @@ fn test_050_load_test_rebuild_100_registers_from_chain_batches() -> TestResult {
     }
 
     let all_wallets: Vec<String> = test.state.all().keys().cloned().collect();
-    assert_eq!(all_wallets.len(), 100);
+    assert_eq!(all_wallets.len(), 101);
     assert_string_vec_sorted(&all_wallets);
 
     Ok(())
@@ -1698,15 +1753,17 @@ fn test_077_rebuild_from_chain_none_uses_tip_height_metadata() -> TestResult {
     let mut test = new_test_state("rebuild_none_uses_tip")?;
     let wallet_value = wallet(77);
 
-    test.manager()?.set_tip_height(2)?;
-    store_block_at_height(test.manager()?, 2)?;
+    let founder = wallet(7700);
+    let batch_one = tx_batch(1, vec![])?;
 
     let batch_two = tx_batch(2, vec![TxKind::RegisterNode(reg_tx(77)?)])?;
-    store_batch(test.manager()?, &batch_two)?;
+    store_replay_chain(test.manager()?, &founder, &[batch_one, batch_two])?;
+    assert_eq!(test.manager()?.get_tip_height()?, 2);
 
     test.state.rebuild_from_chain(None)?;
 
-    assert_eq!(test.state.len(), 1);
+    assert_eq!(test.state.len(), 2);
+    assert_eq!(test.state.join_height(&founder), Some(0));
     assert_eq!(test.state.join_height(&wallet_value), Some(2));
     Ok(())
 }
@@ -1778,7 +1835,7 @@ fn test_080_rebuild_founder_late_register_preserves_founder_join_height_zero() -
 }
 
 #[test]
-fn test_081_load_or_new_corrupt_snapshot_without_chain_rebuilds_empty() -> TestResult {
+fn test_081_load_or_new_corrupt_snapshot_without_chain_returns_not_found() -> TestResult {
     let test = new_test_state("load_or_new_corrupt_empty_rebuild")?;
 
     test.manager()?.write(
@@ -1787,10 +1844,19 @@ fn test_081_load_or_new_corrupt_snapshot_without_chain_rebuilds_empty() -> TestR
         b"corrupt validator snapshot",
     )?;
 
-    let loaded = ValidatorState::load_or_new(test.manager()?.clone())?;
-
-    assert!(loaded.is_empty());
-    assert_eq!(loaded.len(), 0);
+    let result = ValidatorState::load_or_new(test.manager()?.clone());
+    assert!(
+        matches!(result, Err(ErrorDetection::NotFound { ref resource })
+        if resource == "ValidatorState replay tip block at height 0")
+    );
+    // Failed recovery must not silently overwrite a corrupt snapshot with empty state.
+    assert_eq!(
+        test.manager()?.read(
+            GlobalConfiguration::STATE_COLUMN_NAME,
+            VALIDATOR_STATE_KEY_TEST
+        )?,
+        Some(b"corrupt validator snapshot".to_vec())
+    );
     Ok(())
 }
 

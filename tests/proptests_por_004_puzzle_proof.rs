@@ -8,8 +8,6 @@ use remzar::consensus::por_002_puzzle_engine::{
 use remzar::consensus::por_003_puzzle_pool::PorPuzzlePool;
 use remzar::consensus::por_004_puzzle_proof::PorPuzzleProof;
 
-use std::time::Duration;
-
 const MAX_VALID_PROOF_HEIGHT: u64 = 10_000_000;
 
 fn wallet(seed: u64) -> String {
@@ -58,14 +56,11 @@ fn valid_output(seed: u128) -> u128 {
     seed.saturating_add(1)
 }
 
-fn fib_engine_with_secs(secs: u64) -> PorPuzzleEngine {
-    let secs = secs.max(1);
-
-    PorPuzzleEngine::new(PorConsensusConfig {
-        target_block_time: Duration::from_secs(secs),
-        puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
-        max_local_puzzle_ms: secs.saturating_mul(1_000),
-    })
+fn network_engine(soft_ms: u64) -> PorPuzzleEngine {
+    let mut cfg = PorConsensusConfig::from_globals();
+    cfg.max_local_puzzle_ms = soft_ms;
+    assert!(cfg.validate().is_ok(), "invalid verification fixture");
+    PorPuzzleEngine::new(cfg)
 }
 
 fn fib_iter_for_test(n: u32) -> u128 {
@@ -146,9 +141,9 @@ proptest! {
         height_seed in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in any::<u64>(),
-        secs in 1u64..=120u64,
+        soft_ms in 1u64..=3_600_000u64,
     ) {
-        let engine = fib_engine_with_secs(secs);
+        let engine = network_engine(soft_ms);
         let height = valid_height(height_seed);
         let validator = wallet(validator_seed);
         let prev_hash = valid_hash(hash_seed);
@@ -446,9 +441,9 @@ proptest! {
         height_seed in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in any::<u64>(),
-        secs in 1u64..=120u64,
+        soft_ms in 1u64..=3_600_000u64,
     ) {
-        let engine = fib_engine_with_secs(secs);
+        let engine = network_engine(soft_ms);
         let proof = valid_fib_proof(&engine, height_seed, validator_seed, hash_seed);
 
         let verified = proof
@@ -467,9 +462,9 @@ proptest! {
         height_seed in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in any::<u64>(),
-        secs in 1u64..=120u64,
+        soft_ms in 1u64..=3_600_000u64,
     ) {
-        let engine = fib_engine_with_secs(secs);
+        let engine = network_engine(soft_ms);
         let proof = valid_fib_proof(&engine, height_seed, validator_seed, hash_seed);
 
         prop_assert!(
@@ -484,11 +479,12 @@ proptest! {
         height_seed in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in any::<u64>(),
-        secs in 1u64..=120u64,
+        soft_ms in 1u64..=3_600_000u64,
         delta in 1u128..=1_000_000u128,
     ) {
-        let engine = fib_engine_with_secs(secs);
+        let engine = network_engine(soft_ms);
         let mut proof = valid_fib_proof(&engine, height_seed, validator_seed, hash_seed);
+        prop_assert!(proof.verify_with_engine(&engine), "baseline proof must verify");
 
         proof.output = proof.output.saturating_add(delta);
 
@@ -508,11 +504,12 @@ proptest! {
         height_seed in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in any::<u64>(),
-        secs in 1u64..=120u64,
+        soft_ms in 1u64..=3_600_000u64,
         delta in 1u128..=1_000_000u128,
     ) {
-        let engine = fib_engine_with_secs(secs);
+        let engine = network_engine(soft_ms);
         let mut proof = valid_fib_proof(&engine, height_seed, validator_seed, hash_seed);
+        prop_assert!(proof.verify_with_engine(&engine), "baseline proof must verify");
 
         proof.output = proof.output.saturating_add(delta);
 
@@ -528,9 +525,9 @@ proptest! {
         height_seed in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in any::<u64>(),
-        secs in 1u64..=120u64,
+        soft_ms in 1u64..=3_600_000u64,
     ) {
-        let engine = fib_engine_with_secs(secs);
+        let engine = network_engine(soft_ms);
 
         let proof = PorPuzzleProof {
             height: valid_height(height_seed),
@@ -556,9 +553,9 @@ proptest! {
         height_seed in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in any::<u64>(),
-        secs in 1u64..=120u64,
+        soft_ms in 1u64..=3_600_000u64,
     ) {
-        let engine = fib_engine_with_secs(secs);
+        let engine = network_engine(soft_ms);
         let proof = valid_fib_proof(&engine, height_seed, validator_seed, hash_seed);
         let mut pool = PorPuzzlePool::new();
 
@@ -589,9 +586,9 @@ proptest! {
         height_seed in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in any::<u64>(),
-        secs in 1u64..=120u64,
+        soft_ms in 1u64..=3_600_000u64,
     ) {
-        let engine = fib_engine_with_secs(secs);
+        let engine = network_engine(soft_ms);
         let proof = valid_fib_proof(&engine, height_seed, validator_seed, hash_seed);
         let mut pool = PorPuzzlePool::new();
 
@@ -613,11 +610,12 @@ proptest! {
         height_seed in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in any::<u64>(),
-        secs in 1u64..=120u64,
+        soft_ms in 1u64..=3_600_000u64,
         delta in 1u128..=1_000_000u128,
     ) {
-        let engine = fib_engine_with_secs(secs);
+        let engine = network_engine(soft_ms);
         let mut proof = valid_fib_proof(&engine, height_seed, validator_seed, hash_seed);
+        prop_assert!(proof.verify_with_engine(&engine), "baseline proof must verify");
         let mut pool = PorPuzzlePool::new();
 
         proof.output = proof.output.saturating_add(delta);
@@ -648,9 +646,9 @@ proptest! {
         height_seed in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in any::<u64>(),
-        secs in 1u64..=120u64,
+        soft_ms in 1u64..=3_600_000u64,
     ) {
-        let engine = fib_engine_with_secs(secs);
+        let engine = network_engine(soft_ms);
         let mut pool = PorPuzzlePool::new();
 
         let proof = PorPuzzleProof {
@@ -768,10 +766,10 @@ proptest! {
         validator in ".{0,512}",
         hash_seed in any::<u64>(),
         output in any::<u128>(),
-        secs in 1u64..=120u64,
+        soft_ms in 1u64..=3_600_000u64,
         bytes in proptest::collection::vec(any::<u8>(), 0..4096),
     ) {
-        let engine = fib_engine_with_secs(secs);
+        let engine = network_engine(soft_ms);
         let mut pool = PorPuzzlePool::new();
 
         let proof = PorPuzzleProof {

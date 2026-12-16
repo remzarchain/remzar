@@ -23,6 +23,43 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+// Serialize fixture opens within this test binary to reduce Windows startup contention.
+static DB_OPEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn open_fixture_db(opts: &NodeOpts, path: &str) -> Result<RockDBManager, ErrorDetection> {
+    let _guard = DB_OPEN_LOCK
+        .lock()
+        .map_err(|_| ErrorDetection::StorageError {
+            message: "test database open lock poisoned".to_owned(),
+        })?;
+    let mut retries = 0_u32;
+    loop {
+        match RockDBManager::new_blockchain(opts, path) {
+            Ok(manager) => return Ok(manager),
+            Err(error) => {
+                let transient = match &error {
+                    ErrorDetection::DatabaseError { details } if cfg!(windows) => {
+                        let text = details.to_ascii_lowercase();
+                        text.contains("failed to rename")
+                            && text.contains("current")
+                            && text.contains("access is denied")
+                    }
+                    _ => false,
+                };
+                if !transient || retries >= 3 {
+                    return Err(error);
+                }
+                let delay_ms = 250_u64 << retries;
+                retries += 1;
+                eprintln!(
+                    "retrying Windows fixture DB open after CURRENT rename denial ({retries}/3)"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+        }
+    }
+}
+
 type TestResult = Result<(), Box<dyn Error>>;
 type ColumnRow = (Vec<u8>, Vec<u8>);
 type ColumnRows = Vec<ColumnRow>;
@@ -62,6 +99,92 @@ impl TestChain {
     fn manager(&self) -> Result<&RockDBManager, Box<dyn Error>> {
         self.db.manager()
     }
+}
+
+thread_local! {
+    static FIXTURE_SEEDS: std::cell::RefCell<std::collections::HashMap<String, [u8; 32]>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn fixture_wallet(label: &str) -> String {
+    use fips204::traits::{KeyGen, SerDes};
+    let seed = *blake3::hash(label.as_bytes()).as_bytes();
+    let (public, _) = fips204::ml_dsa_65::KG::keygen_from_seed(&seed);
+    let address = remzar::utility::helper::derive_wallet_id_from_pubkey_bytes(&public.into_bytes());
+    FIXTURE_SEEDS.with(|seeds| {
+        seeds.borrow_mut().insert(address.clone(), seed);
+    });
+    address
+}
+
+fn fixture_key(sender: &str) -> fips204::ml_dsa_65::PrivateKey {
+    use fips204::traits::KeyGen;
+    let address = sender.trim().to_ascii_lowercase();
+    // Malformed sender cases still need a key to exercise the constructor.
+    let seed = FIXTURE_SEEDS
+        .with(|seeds| seeds.borrow().get(&address).copied())
+        .unwrap_or([0; 32]);
+    fips204::ml_dsa_65::KG::keygen_from_seed(&seed).1
+}
+
+fn fixture_transaction(
+    sender: [u8; REMZAR_WALLET_LEN],
+    receiver: [u8; REMZAR_WALLET_LEN],
+    amount: u64,
+    timestamp: u64,
+) -> Transaction {
+    use remzar::blockchain::transaction_007_authorization::{
+        TRANSFER_AUTH_VERSION, TransferAuthorization, TransferSigningPayload, sign_transfer,
+    };
+    use remzar::utility::alpha_001_global_configuration::GlobalConfiguration;
+    use remzar::utility::helper::{decode_hex_to_64, parse_wallet_address_bytes};
+    let genesis_hash =
+        decode_hex_to_64(GlobalConfiguration::GENESIS_HASH_HEX).expect("genesis hash");
+    let authorization = match (
+        parse_wallet_address_bytes(&sender),
+        parse_wallet_address_bytes(&receiver),
+    ) {
+        (Ok(from), Ok(to))
+            if from != to && (1..=GlobalConfiguration::MAX_TX_AMOUNT).contains(&amount) =>
+        {
+            let payload = TransferSigningPayload {
+                version: TRANSFER_AUTH_VERSION,
+                genesis_hash: &genesis_hash,
+                sender: from,
+                receiver: to,
+                amount_atomic: amount,
+                sequence: 0,
+                timestamp,
+            };
+            sign_transfer(&payload, &genesis_hash, &fixture_key(from)).expect("sign fixture")
+        }
+        // Deliberately malformed fields cannot produce a valid proof.
+        _ => TransferAuthorization {
+            public_key: [0; fips204::ml_dsa_65::PK_LEN],
+            signature: [0; fips204::ml_dsa_65::SIG_LEN],
+        },
+    };
+    Transaction {
+        sender,
+        receiver,
+        amount,
+        timestamp,
+        genesis_hash,
+        sequence: 0,
+        version: TRANSFER_AUTH_VERSION,
+        authorization: Box::new(authorization),
+    }
+}
+
+fn transfer_at_sequence(
+    sender: u64,
+    receiver: u64,
+    amount: u64,
+    sequence: u64,
+) -> Result<Transaction, ErrorDetection> {
+    let address = wallet(sender);
+    let key = fixture_key(&address);
+    Transaction::new(address, wallet(receiver), amount, sequence, &key)
 }
 
 fn store_replay_block_41(manager: &RockDBManager, block: &Block) -> Result<(), ErrorDetection> {
@@ -141,7 +264,11 @@ fn unique_root(label: &str) -> PathBuf {
     let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
 
-    std::env::temp_dir().join(format!("remzar_account_tree_{label}_{pid}_{id}"))
+    let label: String = label.chars().take(24).collect();
+    std::env::temp_dir().join(format!(
+        "remzar_at_{label}_{pid}_{id}_{}",
+        uuid::Uuid::new_v4()
+    ))
 }
 
 fn path_to_string(path: &Path) -> Result<String, Box<dyn Error>> {
@@ -151,7 +278,7 @@ fn path_to_string(path: &Path) -> Result<String, Box<dyn Error>> {
 }
 
 fn wallet(seed: u64) -> String {
-    format!("r{seed:0128x}")
+    fixture_wallet(&format!("{seed:0128x}"))
 }
 
 fn wallet_arr(seed: u64) -> Result<[u8; REMZAR_WALLET_LEN], Box<dyn Error>> {
@@ -186,7 +313,7 @@ fn new_blockchain_db(label: &str) -> Result<TestDb, Box<dyn Error>> {
     let opts = node_opts(&root)?;
     let blockchain_path = root.join(GlobalConfiguration::BLOCKCHAIN_DATABASE_DIR);
     let blockchain_path_string = path_to_string(&blockchain_path)?;
-    let manager = RockDBManager::new_blockchain(&opts, &blockchain_path_string)?;
+    let manager = open_fixture_db(&opts, &blockchain_path_string)?;
 
     Ok(TestDb {
         manager: Some(manager),
@@ -309,16 +436,16 @@ fn tx_batch(index: u64, transactions: Vec<TxKind>) -> Result<TransactionBatch, E
 }
 
 fn transfer_tx(sender: u64, receiver: u64, amount: u64) -> Result<Transaction, ErrorDetection> {
-    Transaction::new(wallet(sender), wallet(receiver), amount)
+    transfer_at_sequence(sender, receiver, amount, 0)
 }
 
 fn manual_tx(sender: u64, receiver: u64, amount: u64) -> Result<Transaction, Box<dyn Error>> {
-    Ok(Transaction {
-        sender: wallet_arr(sender)?,
-        receiver: wallet_arr(receiver)?,
+    Ok(fixture_transaction(
+        wallet_arr(sender)?,
+        wallet_arr(receiver)?,
         amount,
-        timestamp: 1_800_020_000,
-    })
+        1_800_020_000,
+    ))
 }
 
 fn fund_with_reward(
@@ -724,7 +851,7 @@ fn test_023_property_many_valid_transfers_conserve_total_balance() -> TestResult
     for step in 0usize..100usize {
         let amount = u64::try_from(step.rem_euclid(5).saturating_add(1))
             .map_err(|_| boxed_error("step amount conversion failed"))?;
-        let tx = transfer_tx(29, 30, amount)?;
+        let tx = transfer_at_sequence(29, 30, amount, chain.tree.get_sequence(&sender))?;
         chain.tree.apply_transaction(&tx)?;
     }
 
@@ -1301,7 +1428,7 @@ fn test_054_apply_block_wrong_next_index_fails_without_mutation() -> TestResult 
 
     let result = chain.tree.apply_block(&block);
 
-    assert_string_error_contains(result, "Block linkage failed")?;
+    assert_string_error_contains(result, "Block height mismatch: expected next 0, got 1")?;
     assert!(chain.tree.get_blocks().is_empty());
     Ok(())
 }
@@ -1593,7 +1720,12 @@ fn test_070_property_batch_many_receivers_preserves_total_issued() -> TestResult
 
     let mut txs = Vec::with_capacity(10);
     for receiver_seed in 80u64..90u64 {
-        txs.push(TxKind::Transfer(transfer_tx(71, receiver_seed, 10)?));
+        txs.push(TxKind::Transfer(transfer_at_sequence(
+            71,
+            receiver_seed,
+            10,
+            receiver_seed - 80,
+        )?));
     }
 
     let batch = tx_batch(2, txs)?;
@@ -1641,7 +1773,7 @@ fn test_072_load_test_many_apply_transaction_commits() -> TestResult {
     chain.tree.set_balance(&sender, 1_000);
 
     for _ in 0usize..100usize {
-        let tx = transfer_tx(72, 73, 1)?;
+        let tx = transfer_at_sequence(72, 73, 1, chain.tree.get_sequence(&sender))?;
         chain.tree.apply_transaction(&tx)?;
     }
 
@@ -2542,7 +2674,7 @@ fn test_120_load_test_large_reward_transfer_replay_and_balance_sum_property() ->
 
     for height in 2u64..=11u64 {
         let receiver_seed = height.saturating_add(1_000);
-        let tx = transfer_tx(120, receiver_seed, 100)?;
+        let tx = transfer_at_sequence(120, receiver_seed, 100, height - 2)?;
         let batch = tx_batch(height, vec![TxKind::Transfer(tx)])?;
         store_batch_by_index_41(chain.manager()?, &batch)?;
     }

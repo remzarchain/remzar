@@ -10,23 +10,7 @@ mod network {
 
 mod utility {
     pub mod alpha_001_global_configuration {
-        use crate::utility::helper::UNIT_DIVISOR;
-
-        pub struct GlobalConfiguration;
-
-        impl GlobalConfiguration {
-            pub const MAX_BLOCK_SIZE: u64 = 2 * 1024 * 1024;
-            pub const MIN_BLOCK_SIZE: u64 = 1;
-            pub const MAX_BLOCK_REWARD: u64 = 20 * UNIT_DIVISOR;
-            pub const MAX_TX_AMOUNT: u64 = 10_000_000_000_000_000;
-            pub const MAX_BATCH_SERIALIZED_OVERHEAD: usize = 2048;
-            pub const TRANSACTION_BATCH_COLUMN_NAME: &'static str = "transaction_batch_data";
-
-            // Required by the real src/utility/time_policy.rs.
-            pub const BLOCK_CREATION_INTERVAL_SECS: u64 = 30;
-            pub const SLOT_GATE_DRIFT_SECS: u64 = 2;
-            pub const MAX_FUTURE_SKEW_SECS: u64 = 2 * 60 * 60;
-        }
+        include!("../../src/utility/alpha_001_global_configuration.rs");
     }
 
     pub mod alpha_002_error_detection_system {
@@ -34,6 +18,8 @@ mod utility {
 
         #[derive(Debug)]
         pub enum ErrorDetection {
+            CryptographicError { message: String },
+            SignatureVerificationFailed { message: String },
             ValidationError {
                 message: String,
                 tx_id: Option<String>,
@@ -57,6 +43,7 @@ mod utility {
         impl fmt::Display for ErrorDetection {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 match self {
+                    Self::CryptographicError { message } | Self::SignatureVerificationFailed { message } => write!(f, "{message}"),
                     ErrorDetection::ValidationError { message, tx_id } => {
                         write!(f, "Validation error: {message}, Transaction ID: {tx_id:?}")
                     }
@@ -91,6 +78,44 @@ mod utility {
     }
 
     pub mod helper {
+        pub fn decode_hex_to_64(hex_str: &str) -> Result<[u8; 64], ErrorDetection> {
+            let bytes = hex::decode(hex_str).map_err(|e| ErrorDetection::ValidationError {
+                message: format!("Invalid hex in configuration: {:?}", e),
+                tx_id: None,
+            })?;
+        
+            if bytes.len() != 64 {
+                return Err(ErrorDetection::ValidationError {
+                    message: format!(
+                        "Expected a 64-byte value in configuration (128 hex chars), got {} bytes",
+                        bytes.len()
+                    ),
+                    tx_id: None,
+                });
+            }
+        
+            let array: [u8; 64] =
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| ErrorDetection::ValidationError {
+                        message: "Expected a 64-byte value in configuration".to_string(),
+                        tx_id: None,
+                    })?;
+        
+            Ok(array)
+        }
+        pub fn derive_wallet_id_from_pubkey_bytes(pk_bytes: &[u8]) -> String {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(pk_bytes);
+        
+            let mut out = [0u8; 64];
+            hasher.finalize_xof().fill(&mut out);
+        
+            // hex::encode outputs lowercase
+            format!("r{}", hex::encode(out))
+        }
+
         use super::alpha_002_error_detection_system::ErrorDetection;
 
         pub const UNIT_DIVISOR: u64 = 100_000_000;
@@ -150,7 +175,7 @@ mod utility {
         }
 
         #[inline]
-        pub fn parse_wallet_address_bytes(bytes: &[u8]) -> Result<String, ErrorDetection> {
+        pub fn parse_wallet_address_bytes(bytes: &[u8]) -> Result<&str, ErrorDetection> {
             if bytes.iter().any(|&b| b == 0) {
                 return Err(ErrorDetection::ValidationError {
                     message: "Wallet address contains NUL byte".into(),
@@ -191,7 +216,7 @@ mod utility {
                 });
             }
 
-            Ok(s.to_string())
+            Ok(s)
         }
 
         #[inline]
@@ -359,6 +384,12 @@ mod utility {
         pub struct RemzarHash;
 
         impl RemzarHash {
+            pub fn compute_bytes_hash(bytes: &[u8]) -> [u8; 64] {
+                let mut out = [0; 64];
+                blake3::Hasher::new().update(bytes).finalize_xof().fill(&mut out);
+                out
+            }
+
             fn blake3_xof64(bytes: &[u8]) -> [u8; 64] {
                 let mut h = Hasher::new();
                 h.update(bytes);
@@ -521,6 +552,7 @@ mod cryptography {
 }
 
 mod blockchain {
+    pub mod transaction_007_authorization { pub use crate::real_transaction_authorization::*; }
     pub mod block_001_metadata {
         use fips204::ml_dsa_65;
         use serde::{Deserialize, Serialize};
@@ -645,6 +677,17 @@ fn fuzz_valid_batch(index: u64, timestamp: u64, transactions: Vec<TxKind>) {
         .expect("valid batch deserialize must work");
 
     assert_eq!(decoded, batch);
+    // A batch must retain and verify the sender's complete authorization.
+    if let Some(index) = batch.transactions.iter().position(|k| matches!(k, TxKind::Transfer(_))) {
+        let mut tampered = batch.clone();
+        if let TxKind::Transfer(tx) = &mut tampered.transactions[index] {
+            tx.sequence ^= 1;
+        }
+        let wire = postcard::to_allocvec(&tampered).expect("encode hostile batch");
+        assert!(TransactionBatch::deserialize(&wire).is_err(), "tampered sender proof accepted in batch");
+        assert!(tampered.compute_merkle_root().is_err(), "invalid transfer must not produce an accepted commitment");
+    }
+
 
     fuzz_tx_kind_roundtrip(&batch.transactions);
 
@@ -843,7 +886,7 @@ fn fuzz_tx_kind_roundtrip(transactions: &[TxKind]) {
 }
 
 fn build_tx_kinds(data: &[u8]) -> Vec<TxKind> {
-    let sender = wallet_from_input(0xA1, data);
+    let sender = signing_wallet();
     let receiver = wallet_from_input(0xB2, data);
     let nft_owner = wallet_from_input(0xC3, data);
 
@@ -853,7 +896,7 @@ fn build_tx_kinds(data: &[u8]) -> Vec<TxKind> {
 
     let reward_height = read_u64(data, 48).max(1);
 
-    let transfer = Transaction::new(sender.clone(), receiver.clone(), transfer_amount)
+    let transfer = Transaction::new(sender.clone(), receiver.clone(), transfer_amount, read_u64(data, 24) % u64::MAX, signing_key())
         .expect("valid transfer must construct");
 
     let register = RegisterNodeTx::new(sender)
@@ -970,4 +1013,18 @@ fn read_u64(data: &[u8], offset: usize) -> u64 {
     }
 
     u64::from_le_bytes(out)
+}
+#[path = "../../src/blockchain/transaction_007_authorization.rs"]
+mod real_transaction_authorization;
+
+// Reproducible test identity only. Production authorization and transaction
+// verification remain real; no authorization-success stub is used.
+fn signing_key() -> &'static fips204::ml_dsa_65::PrivateKey {
+    use fips204::traits::KeyGen;
+    static KEY: std::sync::OnceLock<fips204::ml_dsa_65::PrivateKey> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| fips204::ml_dsa_65::KG::keygen_from_seed(&[0x51; 32]).1)
+}
+fn signing_wallet() -> String {
+    use fips204::traits::{Signer, SerDes};
+    utility::helper::derive_wallet_id_from_pubkey_bytes(&signing_key().get_public_key().into_bytes())
 }

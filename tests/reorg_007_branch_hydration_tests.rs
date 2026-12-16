@@ -412,7 +412,12 @@ fn test_024_repeated_note_same_hash_dedupes_queue_vector() {
     }
 
     assert_eq!(hydration.next_request(), Some((origin, hash)));
+    // Selection rotates unsent work; sending is the consuming operation.
+    assert_eq!(hydration.next_request(), Some((origin, hash)));
+    assert_eq!(hydration.tracked_len(), 1);
+    hydration.mark_issued(request_id(24), hash);
     assert!(hydration.next_request().is_none());
+    assert_eq!(hydration.inflight_len(), 1);
 }
 
 #[test]
@@ -963,9 +968,10 @@ fn test_055_peer_disconnect_requeues_pending_hash_vector() {
         "disconnect",
     );
     hydration.on_peer_disconnected(origin);
+    hydration.on_peer_disconnected(origin); // Repeated unsent disconnects cost no retries.
 
     assert_eq!(hydration.next_request(), Some((origin, hash)));
-    assert_snapshot_contains_line(&hydration, "retries_left=2");
+    assert_snapshot_contains_line(&hydration, "retries_left=3");
 }
 
 #[test]
@@ -1014,6 +1020,7 @@ fn test_058_peer_disconnect_exhausts_when_one_retry_left_vector() {
         HydrationReason::Explicit,
         "disconnect exhaust",
     );
+    hydration.mark_issued(request_id(58), hash);
     hydration.on_peer_disconnected(origin);
 
     assert_snapshot_contains_line(&hydration, "exhausted=true");
@@ -1045,9 +1052,10 @@ fn test_059_peer_disconnect_multiple_hashes_same_peer_vector() {
     );
 
     hydration.on_peer_disconnected(origin);
+    hydration.on_peer_disconnected(origin); // Repeated unsent disconnects cost no retries.
 
     assert_eq!(hydration.tracked_len(), 2);
-    assert_snapshot_contains_line(&hydration, "retries_left=2");
+    assert_snapshot_contains_line(&hydration, "retries_left=3");
 }
 
 #[test]
@@ -1521,8 +1529,9 @@ fn test_082_property_next_request_drains_many_hashes_fifo() {
         );
     }
 
-    for hash in hashes {
+    for (offset, hash) in hashes.into_iter().enumerate() {
         assert_eq!(hydration.next_request(), Some((origin, hash)));
+        hydration.mark_issued(request_id(8_200 + offset as u64), hash);
     }
 
     assert!(hydration.next_request().is_none());
@@ -1598,9 +1607,10 @@ fn test_085_property_peer_disconnect_many_hashes_same_peer_requeues() {
     }
 
     hydration.on_peer_disconnected(origin);
+    hydration.on_peer_disconnected(origin); // Repeated unsent disconnects cost no retries.
 
     assert_eq!(hydration.tracked_len(), 16);
-    assert_snapshot_contains_line(&hydration, "retries_left=2");
+    assert_snapshot_contains_line(&hydration, "retries_left=3");
 }
 
 #[test]
@@ -1781,6 +1791,7 @@ fn test_092_adversarial_peer_disconnect_exhausted_hash_remains_tracked() {
         HydrationReason::Explicit,
         "exhaust remains",
     );
+    hydration.mark_issued(request_id(92), hash);
     hydration.on_peer_disconnected(origin);
 
     assert!(hydration.is_tracking(&hash));
@@ -1801,6 +1812,7 @@ fn test_093_adversarial_clear_exhausted_hash_removes_it() {
         HydrationReason::Explicit,
         "clear exhausted",
     );
+    hydration.mark_issued(request_id(93), hash);
     hydration.on_peer_disconnected(origin);
     hydration.clear_if_known(&hash);
 

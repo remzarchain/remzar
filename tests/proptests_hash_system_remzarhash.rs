@@ -71,7 +71,7 @@ fn manual_legacy_merkle_root_hex<T: serde::Serialize>(transactions: &[T]) -> Str
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]

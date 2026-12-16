@@ -71,7 +71,15 @@ fn make_batch_bytes(index: u64, salt: u64) -> TestResult<Vec<u8>> {
     batch.serialize().map_err(fmt_err)
 }
 
-fn make_block(index: u64, prev_hash: Hash, merkle_byte: u8) -> TestResult<Block> {
+fn make_block(
+    index: u64,
+    prev_hash: Hash,
+    merkle_byte: u8,
+    batch_bytes: &[u8],
+) -> TestResult<Block> {
+    let batch = TransactionBatch::deserialize(batch_bytes).map_err(fmt_err)?;
+    assert_eq!(batch.index, index, "fixture batch must match block height");
+    let merkle_root = batch.compute_merkle_root().map_err(fmt_err)?;
     let merkle_fill = if merkle_byte == 0 { 1 } else { merkle_byte };
 
     let guardian_signature = if index == 0 {
@@ -84,7 +92,7 @@ fn make_block(index: u64, prev_hash: Hash, merkle_byte: u8) -> TestResult<Block>
         index,
         now_secs(index),
         prev_hash,
-        [merkle_fill; 64],
+        merkle_root,
         guardian_signature,
         None,
         GlobalConfiguration::MAX_BLOCK_SIZE,
@@ -201,8 +209,8 @@ fn make_branch(base: &Block, start_height: u64, len: u64, salt: u8) -> TestResul
 
     for i in 0..len {
         let h = start_height + i;
-        let block = make_block(h, prev, salt.wrapping_add(i as u8).max(1))?;
         let batch = make_batch_bytes(h, (salt as u64) * 100 + i)?;
+        let block = make_block(h, prev, salt.wrapping_add(i as u8).max(1), &batch)?;
         prev = block.block_hash;
         blocks.push(block);
         batches.push(batch);
@@ -216,8 +224,8 @@ fn seed_canonical_prefix(node: &Arc<RockDBManager>, prefix_len: u64) -> TestResu
     let chain_view = ReorgChainView::new(Arc::clone(node));
     let batch_index = ReorgBatchIndex::new(Arc::clone(node));
 
-    let genesis = make_block(0, [0u8; 64], 0x11)?;
     let genesis_batch = make_batch_bytes(0, 0)?;
+    let genesis = make_block(0, [0u8; 64], 0x11, &genesis_batch)?;
     ingest_block(
         node,
         &block_index,
@@ -232,8 +240,8 @@ fn seed_canonical_prefix(node: &Arc<RockDBManager>, prefix_len: u64) -> TestResu
     let mut canonical = vec![genesis.clone()];
     let mut prev = genesis;
     for h in 1..=prefix_len {
-        let b = make_block(h, prev.block_hash, 0x20u8.wrapping_add(h as u8))?;
         let batch = make_batch_bytes(h, h)?;
+        let b = make_block(h, prev.block_hash, 0x20u8.wrapping_add(h as u8), &batch)?;
         ingest_block(
             node,
             &block_index,

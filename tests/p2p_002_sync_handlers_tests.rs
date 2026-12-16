@@ -1,12 +1,18 @@
 #![cfg(test)]
 #![deny(unsafe_code)]
 
+// These tests cover handle_fork's unknown-block rejection and state preservation.
+// They do not exercise successful fork choice, hydration, or canonical reorg commits.
+
 use libp2p::{PeerId, identity};
 use remzar::{
     blockchain::{mempool::MemPool, transaction_005_tx_account_tree::AccountModelTree},
     network::{p2p_006_reqresp::Hash, p2p_011_peerbook::PeerBook},
     reorganization::reorg_006_manager::ReorgManager,
-    runtime::{p2p_001_sync_builders::P2pSync, p2p_006_sync_runtime::NodeOpts},
+    runtime::{
+        p2p_001_sync_builders::{P2pSync, PendingBatchRequest},
+        p2p_006_sync_runtime::NodeOpts,
+    },
     storage::rocksdb_005_manager::RockDBManager,
     utility::{
         alpha_001_global_configuration::GlobalConfiguration,
@@ -321,7 +327,12 @@ fn p2p_16_002_sync_handlers_unknown_fork_preserves_batch_queue() -> TestResult {
     let mut harness = build_sync_harness("p2p_16")?;
     let peer = test_peer_id();
 
-    harness.sync.batch_queue.push_back((peer, 16u64, 2u8));
+    harness.sync.batch_queue.push_back(PendingBatchRequest {
+        peer,
+        idx: 16u64,
+        retries_left: 2u8,
+        expected_block_hash: None,
+    });
 
     let _err = unknown_fork_error(&mut harness.sync, filled_hash(0x10))?;
 
@@ -336,7 +347,12 @@ fn p2p_17_002_sync_handlers_unknown_fork_preserves_both_queues() -> TestResult {
     let peer = test_peer_id();
 
     harness.sync.block_queue.push_back((peer, 17u64, 3u8));
-    harness.sync.batch_queue.push_back((peer, 17u64, 2u8));
+    harness.sync.batch_queue.push_back(PendingBatchRequest {
+        peer,
+        idx: 17u64,
+        retries_left: 2u8,
+        expected_block_hash: None,
+    });
 
     let _err = unknown_fork_error(&mut harness.sync, filled_hash(0x11))?;
 
@@ -646,7 +662,12 @@ fn p2p_40_002_sync_handlers_end_to_end_unknown_fork_state_stress() -> TestResult
 
     for index in 0u64..32u64 {
         harness.sync.block_queue.push_back((queue_peer, index, 3u8));
-        harness.sync.batch_queue.push_back((queue_peer, index, 2u8));
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer: queue_peer,
+            idx: index,
+            retries_left: 2u8,
+            expected_block_hash: None,
+        });
     }
 
     for seed in 0u8..64u8 {
@@ -940,22 +961,30 @@ fn p2p_61_002_sync_handlers_unknown_fork_preserves_batch_queue_fifo_content() ->
     let peer = test_peer_id();
 
     for index in 0u64..10u64 {
-        harness.sync.batch_queue.push_back((peer, index, 2u8));
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx: index,
+            retries_left: 2u8,
+            expected_block_hash: None,
+        });
     }
 
     let _err = unknown_fork_error(&mut harness.sync, filled_hash(0x61))?;
 
     for expected_index in 0u64..10u64 {
-        let (_, actual_index, retries_left) = harness
+        let request = harness
             .sync
             .batch_queue
             .pop_front()
             .ok_or_else(|| "missing batch queue item after unknown fork".to_string())?;
 
-        assert_eq!(actual_index, expected_index);
-        assert_eq!(retries_left, 2u8);
+        assert_eq!(request.idx, expected_index);
+        assert_eq!(request.peer, peer);
+        assert!(request.expected_block_hash.is_none());
+        assert_eq!(request.retries_left, 2u8);
     }
 
+    assert!(harness.sync.batch_queue.is_empty());
     Ok(())
 }
 
@@ -981,7 +1010,12 @@ fn p2p_63_002_sync_handlers_unknown_fork_preserves_large_batch_queue_len() -> Te
     let peer = test_peer_id();
 
     for index in 0u64..256u64 {
-        harness.sync.batch_queue.push_back((peer, index, 2u8));
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx: index,
+            retries_left: 2u8,
+            expected_block_hash: None,
+        });
     }
 
     let _err = unknown_fork_error(&mut harness.sync, filled_hash(0x63))?;
@@ -998,7 +1032,12 @@ fn p2p_64_002_sync_handlers_unknown_fork_preserves_mixed_queues_len() -> TestRes
 
     for index in 0u64..128u64 {
         harness.sync.block_queue.push_back((peer, index, 3u8));
-        harness.sync.batch_queue.push_back((peer, index, 2u8));
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx: index,
+            retries_left: 2u8,
+            expected_block_hash: None,
+        });
     }
 
     let _err = unknown_fork_error(&mut harness.sync, filled_hash(0x64))?;
@@ -1015,7 +1054,12 @@ fn p2p_65_002_sync_handlers_unknown_fork_after_queue_clear_has_no_background_wor
     let peer = test_peer_id();
 
     harness.sync.block_queue.push_back((peer, 1u64, 3u8));
-    harness.sync.batch_queue.push_back((peer, 1u64, 2u8));
+    harness.sync.batch_queue.push_back(PendingBatchRequest {
+        peer,
+        idx: 1u64,
+        retries_left: 2u8,
+        expected_block_hash: None,
+    });
     harness.sync.block_queue.clear();
     harness.sync.batch_queue.clear();
 
@@ -1200,10 +1244,12 @@ fn p2p_77_002_sync_handlers_adversarial_unknown_fork_with_max_queue_indices() ->
         .sync
         .block_queue
         .push_back((peer, u64::MAX, u8::MAX));
-    harness
-        .sync
-        .batch_queue
-        .push_back((peer, u64::MAX, u8::MAX));
+    harness.sync.batch_queue.push_back(PendingBatchRequest {
+        peer,
+        idx: u64::MAX,
+        retries_left: u8::MAX,
+        expected_block_hash: None,
+    });
 
     let _err = unknown_fork_error(&mut harness.sync, filled_hash(0x77))?;
 
@@ -1212,16 +1258,18 @@ fn p2p_77_002_sync_handlers_adversarial_unknown_fork_with_max_queue_indices() ->
         .block_queue
         .pop_front()
         .ok_or_else(|| "missing max block queue entry".to_string())?;
-    let (_, batch_idx, batch_retries) = harness
+    let request = harness
         .sync
         .batch_queue
         .pop_front()
         .ok_or_else(|| "missing max batch queue entry".to_string())?;
 
     assert_eq!(block_idx, u64::MAX);
-    assert_eq!(batch_idx, u64::MAX);
+    assert_eq!(request.idx, u64::MAX);
+    assert_eq!(request.peer, peer);
+    assert!(request.expected_block_hash.is_none());
     assert_eq!(block_retries, u8::MAX);
-    assert_eq!(batch_retries, u8::MAX);
+    assert_eq!(request.retries_left, u8::MAX);
     Ok(())
 }
 
@@ -1534,7 +1582,12 @@ fn p2p_95_002_sync_handlers_handle_fork_after_queue_pop_to_empty() -> TestResult
 
     for index in 0u64..20u64 {
         harness.sync.block_queue.push_back((peer, index, 3u8));
-        harness.sync.batch_queue.push_back((peer, index, 2u8));
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx: index,
+            retries_left: 2u8,
+            expected_block_hash: None,
+        });
     }
 
     while harness.sync.block_queue.pop_front().is_some() {}
@@ -1576,7 +1629,12 @@ fn p2p_97_002_sync_handlers_handle_fork_stress_then_clear_state() -> TestResult 
     for index in 0u64..100u64 {
         harness.sync.mark_pq_ready(test_peer_id());
         harness.sync.block_queue.push_back((queue_peer, index, 3u8));
-        harness.sync.batch_queue.push_back((queue_peer, index, 2u8));
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer: queue_peer,
+            idx: index,
+            retries_left: 2u8,
+            expected_block_hash: None,
+        });
     }
 
     let _err = unknown_fork_error(&mut harness.sync, filled_hash(0x97))?;
@@ -1603,7 +1661,12 @@ fn p2p_98_002_sync_handlers_handle_fork_end_to_end_vector_state_preservation() -
 
     for index in 0u64..16u64 {
         harness.sync.block_queue.push_back((queue_peer, index, 3u8));
-        harness.sync.batch_queue.push_back((queue_peer, index, 2u8));
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer: queue_peer,
+            idx: index,
+            retries_left: 2u8,
+            expected_block_hash: None,
+        });
     }
 
     let _err = unknown_fork_error(&mut harness.sync, patterned_hash(0x98)?)?;
@@ -1655,7 +1718,12 @@ fn p2p_100_002_sync_handlers_final_public_handler_stress_state_invariants() -> T
     for index in 0u64..100u64 {
         harness.sync.mark_pq_ready(test_peer_id());
         harness.sync.block_queue.push_back((queue_peer, index, 3u8));
-        harness.sync.batch_queue.push_back((queue_peer, index, 2u8));
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer: queue_peer,
+            idx: index,
+            retries_left: 2u8,
+            expected_block_hash: None,
+        });
     }
 
     for seed in 0u8..=127u8 {
@@ -1670,5 +1738,46 @@ fn p2p_100_002_sync_handlers_final_public_handler_stress_state_invariants() -> T
     assert!(harness.sync.has_background_sync_work());
     assert!(!harness.sync.has_synced());
     assert!(harness.sync.is_syncing());
+    Ok(())
+}
+
+#[test]
+fn p2p_101_002_sync_handlers_unknown_fork_preserves_exact_branch_queue_content() -> TestResult {
+    let mut harness = build_sync_harness("p2p_101")?;
+    let first_peer = test_peer_id();
+    let second_peer = test_peer_id();
+    let hash_a = filled_hash(0xaa);
+    let hash_b = filled_hash(0xbb);
+    let fixtures = [
+        (first_peer, 77u64, 0u8, None),
+        (first_peer, 77u64, 1u8, Some(hash_a)),
+        (second_peer, 77u64, 3u8, Some(hash_b)),
+        (second_peer, u64::MAX, u8::MAX, Some(filled_hash(0))),
+    ];
+    for (peer, idx, retries_left, expected_block_hash) in fixtures {
+        harness.sync.batch_queue.push_back(PendingBatchRequest {
+            peer,
+            idx,
+            retries_left,
+            expected_block_hash,
+        });
+    }
+    // Queued hash references alone do not make a block available in storage.
+    for unknown_hash in [hash_a, hash_b, hash_a] {
+        let err = unknown_fork_error(&mut harness.sync, unknown_hash)?;
+        assert_unknown_fork_error_shape(&err);
+        assert!(harness.sync.db.get_block_by_hash(&unknown_hash).is_none());
+        assert_eq!(harness.sync.batch_queue.len(), fixtures.len());
+        for (request, (peer, idx, retries, expected_hash)) in
+            harness.sync.batch_queue.iter().zip(fixtures)
+        {
+            assert_eq!(request.peer, peer);
+            assert_eq!(request.idx, idx);
+            assert_eq!(request.retries_left, retries);
+            assert_eq!(request.expected_block_hash, expected_hash);
+        }
+        assert!(harness.sync.pending_batches.is_empty());
+        assert!(harness.sync.has_background_sync_work());
+    }
     Ok(())
 }

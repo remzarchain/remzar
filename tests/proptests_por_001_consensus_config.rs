@@ -13,11 +13,11 @@ fn slot_secs() -> u64 {
 }
 
 fn raw_puzzle_secs() -> u64 {
-    GlobalConfiguration::PUZZLE_CREATION_INTERVAL_SECS.max(1)
+    GlobalConfiguration::PUZZLE_CREATION_INTERVAL_SECS
 }
 
 fn expected_effective_puzzle_secs() -> u64 {
-    raw_puzzle_secs().min(slot_secs())
+    raw_puzzle_secs()
 }
 
 fn expected_soft_ms() -> u64 {
@@ -42,7 +42,7 @@ fn factorization_config(target_secs: u64, max_local_puzzle_ms: u64) -> PorConsen
     }
 }
 
-fn valid_target_from_seed(seed: u64) -> u64 {
+fn within_slot_target_from_seed(seed: u64) -> u64 {
     let slot = slot_secs();
     seed.checked_rem(slot).unwrap_or(0).saturating_add(1)
 }
@@ -116,7 +116,7 @@ proptest! {
 
     // 04/25
     #[test]
-    fn test_004_from_globals_target_seconds_equal_clamped_global_interval(
+    fn test_004_from_globals_target_seconds_equal_exact_global_interval(
         _probe in any::<u8>(),
     ) {
         let cfg = PorConsensusConfig::from_globals();
@@ -124,7 +124,7 @@ proptest! {
         prop_assert_eq!(
             cfg.target_block_time.as_secs(),
             expected_effective_puzzle_secs(),
-            "from_globals target seconds must clamp puzzle interval to the block slot"
+            "from_globals target seconds must preserve the exact network puzzle interval"
         );
 
         prop_assert!(
@@ -164,43 +164,38 @@ proptest! {
 
     // 06/25
     #[test]
-    fn test_006_validate_accepts_mandatory_kind_with_positive_target_inside_slot(
-        target_seed in any::<u64>(),
-        max_ms in 1u64..=u64::MAX,
+    fn test_006_validate_accepts_mandatory_kind_with_exact_network_target_and_bounded_telemetry(
+        max_ms in 1u64..=MAX_SOFT_PUZZLE_MS_TEST,
     ) {
-        let target_secs = valid_target_from_seed(target_seed);
+        let target_secs = raw_puzzle_secs();
         let cfg = mandatory_config(target_secs, max_ms);
 
         prop_assert!(
             cfg.validate().is_ok(),
-            "mandatory Fibonacci config with target inside slot and positive soft cap must validate"
+            "mandatory Fibonacci config with exact network target and bounded positive soft cap must validate"
         );
     }
 
     // 07/25
     #[test]
-    fn test_007_validate_accepts_target_equal_block_slot_boundary(
-        max_ms in 1u64..=u64::MAX,
+    fn test_007_validate_checks_target_equal_block_slot_boundary(
+        max_ms in 1u64..=MAX_SOFT_PUZZLE_MS_TEST,
     ) {
         let cfg = mandatory_config(slot_secs(), max_ms);
 
-        prop_assert!(
-            cfg.validate().is_ok(),
-            "target_block_time exactly equal to block slot must be accepted"
-        );
+        prop_assert_eq!(cfg.validate().is_ok(), slot_secs() == raw_puzzle_secs(),
+            "only the exact network duration is accepted");
     }
 
     // 08/25
     #[test]
-    fn test_008_validate_accepts_one_second_target_boundary(
-        max_ms in 1u64..=u64::MAX,
+    fn test_008_validate_checks_one_second_target_boundary(
+        max_ms in 1u64..=MAX_SOFT_PUZZLE_MS_TEST,
     ) {
         let cfg = mandatory_config(1, max_ms);
 
-        prop_assert!(
-            cfg.validate().is_ok(),
-            "one-second target is the minimum valid mandatory puzzle delay"
-        );
+        prop_assert_eq!(cfg.validate().is_ok(), 1 == raw_puzzle_secs(),
+            "only the exact network duration is accepted");
     }
 
     // 09/25
@@ -219,9 +214,9 @@ proptest! {
     // 10/25
     #[test]
     fn test_010_validate_rejects_zero_soft_cap(
-        target_seed in any::<u64>(),
+        _probe in any::<u8>(),
     ) {
-        let target_secs = valid_target_from_seed(target_seed);
+        let target_secs = raw_puzzle_secs();
         let cfg = mandatory_config(target_secs, 0);
 
         prop_assert!(
@@ -251,10 +246,9 @@ proptest! {
     // 12/25
     #[test]
     fn test_012_validate_rejects_factorization_kind_even_when_timing_is_valid(
-        target_seed in any::<u64>(),
-        max_ms in 1u64..=u64::MAX,
+        max_ms in 1u64..=MAX_SOFT_PUZZLE_MS_TEST,
     ) {
-        let target_secs = valid_target_from_seed(target_seed);
+        let target_secs = raw_puzzle_secs();
         let cfg = factorization_config(target_secs, max_ms);
 
         prop_assert!(
@@ -267,34 +261,29 @@ proptest! {
     #[test]
     fn test_013_validate_rejects_factorization_at_all_valid_boundaries(
         boundary_case in 0usize..2usize,
-        max_ms in 1u64..=u64::MAX,
     ) {
-        let target_secs = if boundary_case == 0 {
-            1
-        } else {
-            slot_secs()
-        };
-
-        let cfg = factorization_config(target_secs, max_ms);
+        let max_ms = if boundary_case == 0 { 1 } else { MAX_SOFT_PUZZLE_MS_TEST };
+        prop_assert!(mandatory_config(raw_puzzle_secs(), max_ms).validate().is_ok());
+        let cfg = factorization_config(raw_puzzle_secs(), max_ms);
 
         prop_assert!(
             cfg.validate().is_err(),
-            "wrong puzzle kind must be rejected even at valid timing boundaries"
+            "wrong puzzle kind must be rejected even at valid telemetry boundaries"
         );
     }
 
     // 14/25
     #[test]
     fn test_014_mandatory_validate_result_matches_expected_predicate_for_random_shapes(
-        target_secs in any::<u64>(),
-        max_ms in any::<u64>(),
+        target_secs in prop_oneof![Just(raw_puzzle_secs()), Just(0), any::<u64>()],
+        max_ms in prop_oneof![1u64..=MAX_SOFT_PUZZLE_MS_TEST, Just(0), Just(MAX_SOFT_PUZZLE_MS_TEST + 1), any::<u64>()],
     ) {
         let cfg = mandatory_config(target_secs, max_ms);
 
         let expected_ok =
-            target_secs > 0
-                && target_secs <= slot_secs()
-                && max_ms > 0;
+            target_secs == raw_puzzle_secs()
+                && max_ms > 0
+                && max_ms <= MAX_SOFT_PUZZLE_MS_TEST;
 
         prop_assert_eq!(
             cfg.validate().is_ok(),
@@ -352,7 +341,7 @@ proptest! {
         target_seed in any::<u64>(),
         max_ms in 1u64..=u64::MAX,
     ) {
-        let cfg = mandatory_config(valid_target_from_seed(target_seed), max_ms);
+        let cfg = mandatory_config(within_slot_target_from_seed(target_seed), max_ms);
         let cloned = cfg.clone();
 
         prop_assert_eq!(
@@ -466,7 +455,7 @@ proptest! {
         target_seed in any::<u64>(),
         max_ms in 1u64..=u64::MAX,
     ) {
-        let cfg = mandatory_config(valid_target_from_seed(target_seed), max_ms);
+        let cfg = mandatory_config(within_slot_target_from_seed(target_seed), max_ms);
         let debug = format!("{:?}", cfg);
 
         prop_assert!(
@@ -487,15 +476,12 @@ proptest! {
 
     // 23/25
     #[test]
-    fn test_023_positive_soft_cap_is_observability_only_and_large_values_validate(
-        target_seed in any::<u64>(),
+    fn test_023_telemetry_cap_accepts_boundary_and_rejects_larger_values(
+        extra in 1u64..=u64::MAX - MAX_SOFT_PUZZLE_MS_TEST,
     ) {
-        let cfg = mandatory_config(valid_target_from_seed(target_seed), u64::MAX);
-
-        prop_assert!(
-            cfg.validate().is_ok(),
-            "positive max_local_puzzle_ms is accepted even when huge because it is observability-only"
-        );
+        prop_assert!(mandatory_config(raw_puzzle_secs(), MAX_SOFT_PUZZLE_MS_TEST).validate().is_ok());
+        let cfg = mandatory_config(raw_puzzle_secs(), MAX_SOFT_PUZZLE_MS_TEST + extra);
+        prop_assert!(cfg.validate().is_err(), "telemetry threshold above its cap must be rejected");
     }
 
     // 24/25
@@ -524,13 +510,13 @@ proptest! {
 
     // 25/25
     #[test]
-    fn test_025_extra_nanoseconds_do_not_change_validation_when_seconds_are_valid(
-        target_seed in any::<u64>(),
+    fn test_025_extra_nanoseconds_violate_exact_network_duration(
         nanos in 1u32..=999_999_999u32,
-        max_ms in 1u64..=u64::MAX,
+        max_ms in 1u64..=MAX_SOFT_PUZZLE_MS_TEST,
     ) {
-        let target_secs = valid_target_from_seed(target_seed);
+        let target_secs = raw_puzzle_secs();
 
+        prop_assert!(mandatory_config(target_secs, max_ms).validate().is_ok());
         let cfg = PorConsensusConfig {
             target_block_time: Duration::new(target_secs, nanos),
             puzzle_kind: PorPuzzleKind::FibonacciDelayDev,
@@ -544,8 +530,8 @@ proptest! {
         );
 
         prop_assert!(
-            cfg.validate().is_ok(),
-            "valid whole-second target with extra nanoseconds should validate under current second-based rules"
+            cfg.validate().is_err(),
+            "extra nanoseconds must fail exact network duration validation"
         );
     }
 }

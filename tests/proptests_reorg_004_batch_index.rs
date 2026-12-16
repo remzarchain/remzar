@@ -41,11 +41,18 @@ impl Drop for TestDb {
     }
 }
 
-fn unique_root(label: &str) -> PathBuf {
-    let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
+fn create_test_root(label: &str) -> PathBuf {
     let pid = std::process::id();
-
-    std::env::temp_dir().join(format!("remzar_reorg_batch_index_prop_{label}_{pid}_{id}"))
+    loop {
+        let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("remzar_reorg_batch_index_prop_{label}_{pid}_{id}"));
+        match std::fs::create_dir(&root) {
+            Ok(()) => return root,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("cannot create test directory {}: {error}", root.display()),
+        }
+    }
 }
 
 fn path_to_string(path: &Path) -> String {
@@ -71,9 +78,7 @@ fn node_opts(root: &Path) -> NodeOpts {
 }
 
 fn new_test_db(label: &str) -> TestDb {
-    let root = unique_root(label);
-
-    std::fs::create_dir_all(&root).expect("test root directory should be created");
+    let root = create_test_root(label);
 
     let opts = node_opts(&root);
     let blockchain_path = root.join(GlobalConfiguration::BLOCKCHAIN_DATABASE_DIR);
@@ -140,27 +145,42 @@ fn batch_bytes(tag: u8, seed: u64, len: usize) -> Vec<u8> {
     out
 }
 
+// Hold one OS lock for the entire generated case, including fixture teardown.
+// Independent Cargo test processes on this machine use the same lock file.
+fn db_case_guard() -> std::fs::File {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(std::env::temp_dir().join("remzar-proptest-rocksdb-case-v1.lock"))
+        .expect("open shared RocksDB test lock");
+    file.lock().expect("acquire shared RocksDB test lock");
+    file
+}
+
+// 01/25
+#[test]
+fn test_001_new_batch_index_keeps_exact_shared_db_arc() {
+    let _db_case = db_case_guard();
+    let db = new_test_db("new_arc");
+    let manager = db.manager();
+    let index = ReorgBatchIndex::new(Arc::clone(&manager));
+
+    assert!(
+        Arc::ptr_eq(index.db(), &manager),
+        "ReorgBatchIndex::new must keep the exact shared RockDBManager Arc"
+    );
+}
+
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
-        failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
+        cases: 1000,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
+            "tests/proptests_reorg_004_batch_index.proptest-regressions",
+        ))),
         .. Config::default()
     })]
-
-    // 01/25
-    #[test]
-    fn test_001_new_batch_index_keeps_exact_shared_db_arc(
-        _case in any::<u8>(),
-    ) {
-        let db = new_test_db("new_arc");
-        let manager = db.manager();
-        let index = ReorgBatchIndex::new(Arc::clone(&manager));
-
-        prop_assert!(
-            Arc::ptr_eq(index.db(), &manager),
-            "ReorgBatchIndex::new must keep the exact shared RockDBManager Arc"
-        );
-    }
 
     // 02/25
     #[test]
@@ -168,6 +188,7 @@ proptest! {
         hash_seed in any::<u64>(),
         height in 0u64..128u64,
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("empty_queries");
         let index = db.index();
         let hash = hash64(0x11, hash_seed);
@@ -210,6 +231,7 @@ proptest! {
         hash_seed in any::<u64>(),
         bytes in proptest::collection::vec(any::<u8>(), 1..512),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("put_hash_roundtrip");
         let index = db.index();
         let hash = hash64(0x12, hash_seed);
@@ -245,6 +267,7 @@ proptest! {
         byte_seed in any::<u64>(),
         len in 1usize..256usize,
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("put_hash_overwrite");
         let index = db.index();
 
@@ -280,6 +303,7 @@ proptest! {
         bytes_a in proptest::collection::vec(any::<u8>(), 1..256),
         bytes_b in proptest::collection::vec(any::<u8>(), 1..256),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("hash_isolation");
         let index = db.index();
 
@@ -308,6 +332,7 @@ proptest! {
         height in 0u64..128u64,
         bytes in proptest::collection::vec(any::<u8>(), 1..512),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("canonical_height_roundtrip");
         let index = db.index();
 
@@ -334,6 +359,7 @@ proptest! {
         byte_seed in any::<u64>(),
         len in 1usize..256usize,
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("canonical_height_overwrite");
         let index = db.index();
 
@@ -368,6 +394,7 @@ proptest! {
         byte_seed in any::<u64>(),
         len in 1usize..256usize,
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("fallback_prefers_hash_truth");
         let index = db.index();
 
@@ -406,6 +433,7 @@ proptest! {
         height in 0u64..128u64,
         bytes in proptest::collection::vec(any::<u8>(), 1..512),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("fallback_projection_no_hash");
         let index = db.index();
 
@@ -432,6 +460,7 @@ proptest! {
         hash_seed in any::<u64>(),
         bytes in proptest::collection::vec(any::<u8>(), 1..512),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("fallback_projection_missing_truth");
         let index = db.index();
 
@@ -465,6 +494,7 @@ proptest! {
         hash_seed in any::<u64>(),
         bytes in proptest::collection::vec(any::<u8>(), 1..512),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("ingest_canonical");
         let index = db.index();
         let hash = hash64(0x19, hash_seed);
@@ -493,9 +523,16 @@ proptest! {
         hash_seed in any::<u64>(),
         bytes in proptest::collection::vec(any::<u8>(), 1..512),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("ingest_side_branch");
         let index = db.index();
         let hash = hash64(0x1A, hash_seed);
+
+        prop_assert_eq!(
+            index.get_canonical_batch_at_height(height).expect("initial projection lookup"),
+            None,
+            "fresh side-branch fixture already has a projection at height {}", height
+        );
 
         index
             .ingest_side_branch_batch(&hash, &bytes)
@@ -523,6 +560,7 @@ proptest! {
         hash_seed in any::<u64>(),
         bytes in proptest::collection::vec(any::<u8>(), 1..512),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("remap_one");
         let index = db.index();
         let hash = hash64(0x1B, hash_seed);
@@ -549,6 +587,7 @@ proptest! {
         hash_seed in any::<u64>(),
         existing_bytes in proptest::collection::vec(any::<u8>(), 1..256),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("remap_missing");
         let index = db.index();
         let missing_hash = hash64(0x1C, hash_seed);
@@ -576,6 +615,7 @@ proptest! {
         seed in any::<u64>(),
         len in 1usize..128usize,
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("remap_attach_steps");
         let index = db.index();
 
@@ -613,6 +653,7 @@ proptest! {
         seed in any::<u64>(),
         existing_bytes in proptest::collection::vec(any::<u8>(), 1..256),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("strict_remap_partial");
         let index = db.index();
 
@@ -655,6 +696,7 @@ proptest! {
         seed in any::<u64>(),
         bytes in proptest::collection::vec(any::<u8>(), 1..256),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("best_effort_remap");
         let index = db.index();
 
@@ -696,6 +738,7 @@ proptest! {
         hash_seed in any::<u64>(),
         bytes in proptest::collection::vec(any::<u8>(), 1..512),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("validate_ok");
         let index = db.index();
 
@@ -720,6 +763,7 @@ proptest! {
         height in 0u64..128u64,
         bytes in proptest::collection::vec(any::<u8>(), 1..256),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("validate_missing_hash");
         let index = db.index();
 
@@ -740,6 +784,7 @@ proptest! {
         hash_seed in any::<u64>(),
         bytes in proptest::collection::vec(any::<u8>(), 1..256),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("validate_missing_hash_truth");
         let index = db.index();
 
@@ -766,6 +811,7 @@ proptest! {
         hash_seed in any::<u64>(),
         bytes in proptest::collection::vec(any::<u8>(), 1..256),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("validate_missing_projection");
         let index = db.index();
 
@@ -793,6 +839,7 @@ proptest! {
         byte_seed in any::<u64>(),
         len in 1usize..256usize,
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("validate_mismatch");
         let index = db.index();
 
@@ -820,6 +867,7 @@ proptest! {
         hash_seed in any::<u64>(),
         bytes in proptest::collection::vec(any::<u8>(), 1..256),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("first_inconsistent_none");
         let index = db.index();
 
@@ -854,6 +902,7 @@ proptest! {
         seed in any::<u64>(),
         bytes in proptest::collection::vec(any::<u8>(), 1..256),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("first_inconsistent_some");
         let index = db.index();
 
@@ -894,6 +943,7 @@ proptest! {
         byte_seed in any::<u64>(),
         len in 1usize..256usize,
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("migration_helpers");
         let index = db.index();
 

@@ -1,4 +1,4 @@
-// time_management.rs — Centralized timing & slot clock for Remzar (PoR era)
+//! Centralized timing and slot clock for Remzar (PoR era).
 
 use std::time::{Duration, Instant};
 
@@ -7,13 +7,32 @@ use crate::utility::alpha_001_global_configuration::GlobalConfiguration;
 use crate::utility::alpha_002_error_detection_system::ErrorDetection;
 use crate::utility::time_policy::{ChainTimePolicyConfig, TimePolicy};
 
+/// Runtime producer policy only. Never used to reinterpret historical blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalProposalBudget {
+    pub round: u64,
+    /// Maximum monotonic time for puzzle solving AND its validation.
+    pub puzzle_budget_secs: u64,
+    /// Earlier of this height's current round end and the current slot's
+    /// proposal end. Assembly is tied to the authorized candidate timestamp.
+    pub publication_end_unix: u64,
+}
+
+/// Local admission distinguishes fresh work from a context-matched cached proof.
+/// This is scheduling information, never consensus authorization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalMintStage {
+    NeedsPuzzle,
+    PuzzleStaged,
+}
+
 /// Runtime timing configuration (seconds-first).
 #[derive(Clone, Debug)]
 pub struct TimeConfig {
-    /// Block creation interval in **seconds**.
+    /// Nominal slot cadence in **seconds**, not minimum parent timestamp spacing.
     pub block_interval_secs: u64,
 
-    /// Effective puzzle interval in **seconds** (clamped to <= block interval).
+    /// Configured puzzle interval in **seconds**, validated against the round budget.
     pub puzzle_interval_secs: u64,
 
     /// Minimum warm-up time after registration before a validator may propose.
@@ -58,49 +77,46 @@ pub struct TimeConfig {
 }
 
 impl TimeConfig {
-    /// Compute a robust, network-wide puzzle duration in seconds.
-    fn effective_puzzle_secs() -> u64 {
-        let slot_secs = GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS.max(1);
-        let raw_puzzle_secs = GlobalConfiguration::PUZZLE_CREATION_INTERVAL_SECS.max(1);
-        raw_puzzle_secs.min(slot_secs)
+    /// Local work reserve: puzzle + assembly + clock uncertainty + exclusive
+    /// deadline margin. Leader grace defines the round duration; charging the
+    /// entire grace again here admitted only the first second of a 9s round.
+    /// This reserve controls local admission; the fresh-chain clock below defines round origins.
+    pub fn local_start_reserve_secs(&self) -> Result<u64, ErrorDetection> {
+        self.puzzle_interval_secs
+            .checked_add(GlobalConfiguration::FAILOVER_BUILD_SLACK_SECS)
+            .and_then(|v| v.checked_add(GlobalConfiguration::LOCAL_MINT_CLOCK_UNCERTAINTY_SECS))
+            .and_then(|v| {
+                v.checked_add(GlobalConfiguration::LOCAL_MINT_EXCLUSIVE_DEADLINE_MARGIN_SECS)
+            })
+            .ok_or_else(|| validation_err("TimeConfig: round budget overflow"))
     }
 
-    /// Compute failover parameters from globals with safe clamping.
+    /// Read the configured puzzle duration without masking invalid values.
+    fn effective_puzzle_secs() -> u64 {
+        GlobalConfiguration::PUZZLE_CREATION_INTERVAL_SECS
+    }
+
+    /// Derive failover parameters; validate rejects invalid or inconsistent budgets.
     fn effective_failover_params(
         block_interval_secs: u64,
-        puzzle_interval_secs: u64,
+        _puzzle_interval_secs: u64,
     ) -> (u64, u64, u64, u64, u64) {
-        let bi = block_interval_secs.max(1);
-        let pi = puzzle_interval_secs.max(1);
-
-        let slack = GlobalConfiguration::FAILOVER_SLACK_SECS;
-        let mut tau = GlobalConfiguration::FAILOVER_WINDOW_SECS.max(1);
-
-        let min_tau = pi.saturating_add(slack).max(1);
-        if tau < min_tau {
-            tau = min_tau;
-        }
-
-        let mut gossip_buf = GlobalConfiguration::SLOT_GOSSIP_BUFFER_SECS;
-        if gossip_buf >= bi {
-            gossip_buf = 1;
-        }
-
-        let deadline = bi.saturating_sub(gossip_buf).max(1);
-
-        let mut rounds = deadline.div_euclid(tau);
-        if rounds == 0 {
-            rounds = 1;
-        }
-
-        let drift = GlobalConfiguration::SLOT_GATE_DRIFT_SECS;
-
-        (tau, gossip_buf, deadline, rounds, drift)
+        let tau = GlobalConfiguration::FAILOVER_WINDOW_SECS;
+        let gossip = GlobalConfiguration::SLOT_GOSSIP_BUFFER_SECS;
+        let deadline = block_interval_secs.saturating_sub(gossip);
+        let rounds = deadline.checked_div(tau).unwrap_or(0);
+        (
+            tau,
+            gossip,
+            deadline,
+            rounds,
+            GlobalConfiguration::SLOT_GATE_DRIFT_SECS,
+        )
     }
 
     /// Build from a known `genesis_time_unix` using seconds-first globals.
     pub fn from_genesis_ts(genesis_time_unix: u64) -> Self {
-        let block_interval_secs = GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS.max(1);
+        let block_interval_secs = GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS;
         let puzzle_interval_secs = Self::effective_puzzle_secs();
 
         let (
@@ -116,14 +132,14 @@ impl TimeConfig {
             puzzle_interval_secs,
             activation_warmup_secs: GlobalConfiguration::ACTIVATION_WARMUP_SECS,
             reward_delay_blocks: GlobalConfiguration::REWARD_DELAY_BLOCKS,
-            genesis_time_unix: genesis_time_unix.max(1),
+            genesis_time_unix,
             quarantine_blocks: GlobalConfiguration::QUARANTINE_BLOCKS,
             epoch_slots: GlobalConfiguration::EPOCH_SLOTS,
 
-            failover_window_secs: failover_window_secs.max(1),
+            failover_window_secs,
             slot_gossip_buffer_secs,
             failover_proposal_deadline_secs,
-            failover_max_rounds: failover_max_rounds.max(1),
+            failover_max_rounds,
             slot_gate_drift_secs,
         }
     }
@@ -176,6 +192,34 @@ impl TimeConfig {
             ));
         }
 
+        let minimum_round = self.local_start_reserve_secs()?;
+        if self.failover_window_secs < minimum_round {
+            return Err(validation_err(
+                "TimeConfig: round cannot fit puzzle, build and local deadline margins",
+            ));
+        }
+        let deadline = self
+            .block_interval_secs
+            .checked_sub(self.slot_gossip_buffer_secs)
+            .filter(|v| *v > 0)
+            .ok_or_else(|| validation_err("TimeConfig: gossip buffer consumes the slot"))?;
+        if self.failover_proposal_deadline_secs != deadline {
+            return Err(validation_err(
+                "TimeConfig: proposal deadline differs from slot minus gossip",
+            ));
+        }
+        let rounds = deadline
+            .checked_div(self.failover_window_secs)
+            .ok_or_else(|| validation_err("TimeConfig: failover window must be positive"))?;
+        if rounds == 0 || self.failover_max_rounds != rounds {
+            return Err(validation_err(
+                "TimeConfig: round count does not match proposal budget",
+            ));
+        }
+        if self.epoch_slots == 0 {
+            return Err(validation_err("TimeConfig: epoch_slots must be positive"));
+        }
+
         Ok(())
     }
 
@@ -184,7 +228,7 @@ impl TimeConfig {
     pub fn chain_time_policy_config(&self) -> ChainTimePolicyConfig {
         ChainTimePolicyConfig::new(
             self.genesis_time_unix,
-            self.block_interval_secs.max(1),
+            self.block_interval_secs,
             self.slot_gate_drift_secs,
         )
     }
@@ -259,7 +303,7 @@ pub struct TimeManager {
 }
 
 impl TimeManager {
-    /// Construct from a ready `TimeConfig`.
+    /// Compatibility constructor; production callers should use `new_checked`.
     pub fn new(cfg: TimeConfig) -> Self {
         if let Err(e) = cfg.validate() {
             tracing::debug!(
@@ -384,6 +428,9 @@ impl TimeManager {
     /// Scheduling helper: first periodic tasks should align to the next slot.
     #[inline]
     pub fn start_after_next_slot(&self, now_unix: u64) -> Duration {
+        if now_unix < self.cfg.genesis_time_unix {
+            return Duration::from_secs(self.cfg.genesis_time_unix.saturating_sub(now_unix));
+        }
         let next_slot = self.current_slot(now_unix).saturating_add(1);
         let start_unix = self.slot_start_unix(next_slot);
         Duration::from_secs(start_unix.saturating_sub(now_unix))
@@ -392,14 +439,146 @@ impl TimeManager {
     /// Timeouts for a single consensus round as fractions of the block time.
     pub fn consensus_timeouts(&self) -> ConsensusTimeouts {
         let bi = self.block_interval();
+        let vote_timeout = bi.checked_div(5).unwrap_or(Duration::ZERO);
         ConsensusTimeouts {
-            propose: bi.mul_f64(0.60),
-            prevote: bi.mul_f64(0.20),
-            precommit: bi.mul_f64(0.20),
+            propose: bi.saturating_sub(vote_timeout).saturating_sub(vote_timeout),
+            prevote: vote_timeout,
+            precommit: vote_timeout,
         }
     }
 
     // ───────────────────────────── Slot/Height clock ───────────────────────────
+
+    /// Translate remaining publication time into a puzzle budget while
+    /// preserving assembly time and the existing whole-second clock margin.
+    /// Strict `>` matches PuzzleEngine's exclusive monotonic deadline.
+    fn puzzle_budget_from_remaining(&self, remaining: u64) -> Option<u64> {
+        remaining
+            .checked_sub(GlobalConfiguration::FAILOVER_BUILD_SLACK_SECS)
+            .and_then(|v| v.checked_sub(GlobalConfiguration::LOCAL_MINT_CLOCK_UNCERTAINTY_SECS))
+            .filter(|v| *v > self.puzzle_interval_secs())
+    }
+
+    /// Round-only admission used by the leader guard. An unavailable window
+    /// returns None; invalid configuration is an error, never silently ignored.
+    pub fn local_round_puzzle_budget_secs(
+        &self,
+        in_round: u64,
+    ) -> Result<Option<u64>, ErrorDetection> {
+        self.cfg.validate()?;
+        let Some(remaining) = self.failover_window_secs().checked_sub(in_round) else {
+            return Ok(None);
+        };
+        if remaining < self.cfg.local_start_reserve_secs()? {
+            return Ok(None);
+        }
+        Ok(self.puzzle_budget_from_remaining(remaining))
+    }
+
+    /// Shared scheduler/engine admission. Reusing a proof only needs assembly
+    /// time; it must not be charged another puzzle or full-round start reserve.
+    /// The caller must derive stage from the actual height/parent/local wallet
+    /// and recheck after preflight, which may invalidate a cached proof.
+    pub fn local_attempt_round(
+        &self,
+        height: u64,
+        now: u64,
+        stage: LocalMintStage,
+    ) -> Result<Option<u64>, ErrorDetection> {
+        match stage {
+            LocalMintStage::NeedsPuzzle => Ok(self
+                .local_proposal_budget(height, now)?
+                .map(|budget| budget.round)),
+            LocalMintStage::PuzzleStaged => {
+                if now < self.height_start_unix_checked(height)? {
+                    return Ok(None);
+                }
+                let available = self.local_assembly_budget_secs(height, now, now)?;
+                if available
+                    .is_some_and(|secs| secs >= GlobalConfiguration::FAILOVER_BUILD_SLACK_SECS)
+                {
+                    let (round, _) = self.round_for_height_from_block_timestamp(height, now)?;
+                    Ok(Some(round))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    /// Single pre-puzzle admission policy used by scheduler, engine and puzzle
+    /// preparation. Round origin is the actual height, not the wall-clock slot.
+    /// The proposal tail also bounds puzzle work, so a late puzzle cannot spend
+    /// the time reserved for assembly. Recompute after awaited preflight work.
+    pub fn local_proposal_budget(
+        &self,
+        height: u64,
+        now: u64,
+    ) -> Result<Option<LocalProposalBudget>, ErrorDetection> {
+        self.cfg.validate()?;
+        let height_start = self.height_start_unix_checked(height)?;
+        if now < height_start {
+            return Ok(None);
+        }
+        let (round, since_height) = self.round_for_height_from_block_timestamp(height, now)?;
+        let in_round = self.in_round_from_height_elapsed(since_height);
+        if self.local_round_puzzle_budget_secs(in_round)?.is_none() {
+            return Ok(None);
+        }
+        let publication_end_unix = self.local_publication_end_unix(height, now)?;
+        let Some(remaining) = publication_end_unix.checked_sub(now) else {
+            return Ok(None);
+        };
+        Ok(self
+            .puzzle_budget_from_remaining(remaining)
+            .map(|puzzle_budget_secs| LocalProposalBudget {
+                round,
+                puzzle_budget_secs,
+                publication_end_unix,
+            }))
+    }
+
+    /// Deadline of an authorized candidate. Unlike admission this does NOT
+    /// reserve another puzzle: the puzzle has already completed. Keep the
+    /// candidate's original round/slot even if wall time advances afterward.
+    pub fn local_publication_end_unix(
+        &self,
+        height: u64,
+        candidate_timestamp: u64,
+    ) -> Result<u64, ErrorDetection> {
+        self.cfg.validate()?;
+        let (_, since_height) =
+            self.round_for_height_from_block_timestamp(height, candidate_timestamp)?;
+        let in_round = self.in_round_from_height_elapsed(since_height);
+        let round_end = candidate_timestamp
+            .checked_sub(in_round)
+            .and_then(|v| v.checked_add(self.failover_window_secs()))
+            .ok_or_else(|| validation_err("Local publication round overflow"))?;
+        let slot = self.current_slot_checked(candidate_timestamp)?;
+        let proposal_end = self
+            .slot_start_unix_checked(slot)?
+            .checked_add(self.proposal_deadline_secs())
+            .ok_or_else(|| validation_err("Local publication proposal overflow"))?;
+        Ok(round_end.min(proposal_end))
+    }
+
+    /// Preserve the existing clock deduction for post-puzzle assembly. Reject
+    /// wall time before the candidate timestamp; retain its original deadline.
+    pub fn local_assembly_budget_secs(
+        &self,
+        height: u64,
+        candidate_timestamp: u64,
+        now: u64,
+    ) -> Result<Option<u64>, ErrorDetection> {
+        let end = self.local_publication_end_unix(height, candidate_timestamp)?;
+        if now < candidate_timestamp {
+            return Ok(None);
+        }
+        Ok(end
+            .checked_sub(now)
+            .and_then(|v| v.checked_sub(GlobalConfiguration::LOCAL_MINT_CLOCK_UNCERTAINTY_SECS))
+            .filter(|v| *v > 0))
+    }
 
     /// Runtime wall-clock UNIX seconds.
     #[inline]
@@ -438,19 +617,27 @@ impl TimeManager {
 
     /// Checked UNIX start time of a given slot.
     pub fn slot_start_unix_checked(&self, slot: u64) -> Result<u64, ErrorDetection> {
+        self.cfg.validate()?;
         self.chain_time_policy_config()
             .slot_start_unix_checked(slot)
     }
 
-    /// Alias: deterministic "height start".
+    /// Nominal start of a block height using the existing leader convention.
+    ///
+    /// Height 1 starts at slot 0; height 2 starts at slot 1. Height 0 returns
+    /// the genesis anchor for compatibility, but has no proposer round.
+    /// This saturating helper is for scheduling/display; contextual validation
+    /// must use the checked variant.
     #[inline]
     pub fn height_start_unix(&self, height: u64) -> u64 {
-        self.slot_start_unix(height)
+        self.slot_start_unix(height.saturating_sub(1))
     }
 
-    /// Checked alias for deterministic "height start".
+    /// Checked nominal height start, including overflow and timestamp bounds.
     pub fn height_start_unix_checked(&self, height: u64) -> Result<u64, ErrorDetection> {
-        self.slot_start_unix_checked(height)
+        self.cfg.validate()?;
+        self.chain_time_policy_config()
+            .height_start_unix_checked(height)
     }
 
     /// Seconds since deterministic height start (UNBOUNDED).
@@ -460,12 +647,15 @@ impl TimeManager {
         now_unix.saturating_sub(start)
     }
 
-    /// Determine the failover round for a given height at a given wall time (UNBOUNDED).
+    /// Runtime failover round for a height (UNBOUNDED).
+    ///
+    /// Times before the nominal start clamp to round zero. This convenience
+    /// method does not authorize a block; use the checked timestamp helper
+    /// for contextual validation.
     #[inline]
     pub fn round_for_height_at_time(&self, height: u64, now_unix: u64) -> u64 {
-        let tau = self.failover_window_secs().max(1);
         let since = self.secs_since_height_start(height, now_unix);
-        since.div_euclid(tau)
+        self.round_from_height_elapsed(since).unwrap_or(u64::MAX)
     }
 
     /// Seconds elapsed since the start of `slot` (clamped to <= block interval_secs).
@@ -478,6 +668,7 @@ impl TimeManager {
 
     /// Checked seconds elapsed since the start of `slot`.
     pub fn secs_into_slot_checked(&self, slot: u64, now_unix: u64) -> Result<u64, ErrorDetection> {
+        self.cfg.validate()?;
         self.chain_time_policy_config()
             .secs_into_slot_checked(slot, now_unix)
     }
@@ -497,7 +688,35 @@ impl TimeManager {
         r.min(self.failover_max_rounds().saturating_sub(1))
     }
 
-    /// Consensus-side helper.
+    // Round IDs count only usable windows, excluding the gossip tail.
+    // Every slot opens a full round even when height lags far behind wall time.
+    fn round_from_height_elapsed(&self, since: u64) -> Result<u64, ErrorDetection> {
+        let slot = since.div_euclid(self.block_interval_secs());
+        let within = since
+            .rem_euclid(self.block_interval_secs())
+            .div_euclid(self.failover_window_secs())
+            .min(self.failover_max_rounds().saturating_sub(1));
+        slot.checked_mul(self.failover_max_rounds())
+            .and_then(|base| base.checked_add(within))
+            .ok_or_else(|| validation_err("Proposer round overflow"))
+    }
+
+    pub(crate) fn in_round_from_height_elapsed(&self, since: u64) -> u64 {
+        let into = since.rem_euclid(self.block_interval_secs());
+        let within = into
+            .div_euclid(self.failover_window_secs())
+            .min(self.failover_max_rounds().saturating_sub(1));
+        // Tail timestamps remain beyond the last round's end, never a new window.
+        // within <= into / window, so this product and subtraction cannot overflow.
+        into.saturating_sub(within.saturating_mul(self.failover_window_secs()))
+    }
+
+    /// Derive an unbounded proposer round from a non-genesis block timestamp.
+    ///
+    /// Matches the existing LeaderSchedule boundary: timestamps before the
+    /// nominal height start are rejected. Slot drift does not authorize an
+    /// earlier proposer round. This validates schedule context only; callers
+    /// must separately validate the actual parent and proposer.
     pub fn round_for_height_from_block_timestamp(
         &self,
         height: u64,
@@ -506,39 +725,29 @@ impl TimeManager {
         self.cfg.validate()?;
         TimePolicy::validate_unix_secs_structural("block.timestamp", block_ts_unix)?;
 
-        let drift = self.slot_gate_drift_secs();
+        if height == 0 {
+            return Err(validation_err(
+                "Cannot derive a proposer round for genesis height 0",
+            ));
+        }
+
         let start = self.height_start_unix_checked(height)?;
-
-        if block_ts_unix < self.cfg.genesis_time_unix.saturating_sub(drift) {
-            return Err(validation_err(format!(
-                "block timestamp {} is before genesis (genesis={})",
-                block_ts_unix, self.cfg.genesis_time_unix
-            )));
-        }
-
-        if block_ts_unix < start {
-            let back = start.saturating_sub(block_ts_unix);
-            if back > drift {
-                return Err(validation_err(format!(
-                    "block timestamp too far before height start: ts={} start={} back={}s drift={}s",
-                    block_ts_unix, start, back, drift
-                )));
-            }
-
-            let since = 0u64;
-            let tau = self.failover_window_secs().max(1);
-            let round = since.div_euclid(tau);
-            return Ok((round, since));
-        }
-
-        let since = block_ts_unix.saturating_sub(start);
-        let tau = self.failover_window_secs().max(1);
-        let round = since.div_euclid(tau);
+        let since = block_ts_unix.checked_sub(start).ok_or_else(|| {
+            validation_err(format!(
+                "block timestamp {} is earlier than nominal start {} for height {}",
+                block_ts_unix, start, height
+            ))
+        })?;
+        let round = self.round_from_height_elapsed(since)?;
 
         Ok((round, since))
     }
 
-    /// Timestamp helper.
+    /// Derive a wall-clock slot and round within that slot.
+    ///
+    /// This is not a height-based proposer round: after missed slots, derive
+    /// that round from the actual block height with
+    /// `round_for_height_from_block_timestamp` instead.
     pub fn slot_and_round_from_block_timestamp(
         &self,
         block_ts_unix: u64,
@@ -551,7 +760,9 @@ impl TimeManager {
         )?;
 
         let tau = self.failover_window_secs().max(1);
-        let round = into.div_euclid(tau);
+        let round = into
+            .div_euclid(tau)
+            .min(self.failover_max_rounds().saturating_sub(1));
 
         Ok((slot, round, into))
     }

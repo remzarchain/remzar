@@ -264,7 +264,7 @@ fn suppressed_committee_for(wallet: &str) -> CommitteeEligibility {
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]
@@ -747,7 +747,7 @@ proptest! {
 
     // 18/25
     #[test]
-    fn test_018_round_for_height_from_timestamp_matches_tau_division_and_round_start(
+    fn test_018_round_for_height_from_timestamp_matches_slot_windows_and_round_start(
         genesis_seed in any::<u64>(),
         height in 1u64..1_000_000u64,
         round in 0u64..1000u64,
@@ -756,22 +756,26 @@ proptest! {
         let tm = tm_from_seed(genesis_seed);
         let tau = tm.failover_window_secs().max(1);
         let start = LeaderSchedule::height_start_unix(&tm, height);
-        let offset = offset_seed % tau;
-        let observed_time = start
-            .saturating_add(round.saturating_mul(tau))
-            .saturating_add(offset);
+        let rounds_per_slot = tm.failover_max_rounds();
+        let interval = tm.block_interval_secs();
+        let within = round % rounds_per_slot;
+        let elapsed_to_start = (round / rounds_per_slot) * interval + within * tau;
+        // Include the slot tail in the elapsed time of the last usable round.
+        let span = if within + 1 == rounds_per_slot { interval - within * tau } else { tau };
+        let offset = offset_seed % span;
+        let observed_time = start + elapsed_to_start + offset;
 
         let (actual_round, elapsed, in_round, round_start) =
             LeaderSchedule::round_for_height_from_timestamp(&tm, height, observed_time)
                 .expect("timestamp at or after height start must derive a round");
 
         prop_assert_eq!(actual_round, round);
-        prop_assert_eq!(elapsed, round.saturating_mul(tau).saturating_add(offset));
+        prop_assert_eq!(elapsed, elapsed_to_start + offset);
         prop_assert_eq!(in_round, offset);
         prop_assert_eq!(
             round_start,
-            start.saturating_add(round.saturating_mul(tau)),
-            "round_start must be start + round * tau"
+            start + elapsed_to_start,
+            "round_start must fall at a usable window boundary"
         );
     }
 
@@ -845,7 +849,7 @@ proptest! {
     ) {
         let tm = tm_from_seed(genesis_seed);
         let tau = tm.failover_window_secs().max(1);
-        let need = tm.puzzle_interval_secs().max(1).saturating_add(1);
+        let need = tm.cfg().local_start_reserve_secs().expect("valid puzzle, build and grace reserve");
 
         prop_assume!(tau >= need);
 

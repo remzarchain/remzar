@@ -245,9 +245,12 @@ proptest! {
             .expect("newly noted missing hash must be schedulable");
 
         prop_assert_eq!(next, (peer, hash));
+        prop_assert_eq!(hydration.next_request(), Some((peer, hash)),
+            "unsent request must remain available");
+        hydration.mark_issued(req_id(3), hash);
         prop_assert!(
             hydration.next_request().is_none(),
-            "queue must not duplicate a single note"
+            "issued request must not remain schedulable"
         );
     }
 

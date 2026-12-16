@@ -16,6 +16,7 @@ use remzar::consensus::por_005_time_management::{TimeConfig, TimeManager};
 use remzar::runtime::p2p_006_sync_runtime::NodeOpts;
 use remzar::storage::rocksdb_005_manager::RockDBManager;
 use remzar::utility::alpha_001_global_configuration::GlobalConfiguration;
+use remzar::utility::alpha_002_error_detection_system::ErrorDetection;
 use remzar::utility::alpha_003_detection_system::DetectionSystem;
 use remzar::utility::hash_system_remzarhash::RemzarHash;
 use remzar::utility::helper::{
@@ -24,22 +25,85 @@ use remzar::utility::helper::{
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+// Serialize successful local mint attempts to reduce puzzle/assembly contention.
+// Rejection tests still call the builder directly and exercise its real gates.
+static MINT_LOCK: Mutex<()> = Mutex::new(());
 
 struct BuilderCtx {
     builder: BlockchainBuilder,
     db: Arc<RockDBManager>,
     wallet: String,
+    tm: Arc<TimeManager>,
+}
+
+// Use the same TimeManager as the builder. The runtime clock is real: a
+// successful integration mint must wait for an admitted proposal window.
+// Only pre-puzzle admission races are retried; other errors fail immediately.
+fn scheduled_mint(ctx: &mut BuilderCtx) -> Block {
+    let _guard = MINT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let started = Instant::now();
+    let timeout = Duration::from_secs(180);
+    let parent_height = ctx.db.get_tip_height().expect("read mint parent height");
+    let parent_hash = ctx
+        .db
+        .get_latest_block_hash()
+        .expect("read mint parent hash");
+    let height = parent_height.checked_add(1).expect("mint height overflow");
+
+    loop {
+        assert!(
+            started.elapsed() < timeout,
+            "timed out waiting for local mint admission at height {height}"
+        );
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before UNIX epoch");
+        let budget = ctx
+            .tm
+            .local_proposal_budget(height, wall.as_secs())
+            .expect("invalid local proposal timing configuration");
+        // Start near the beginning of an admitted second, leaving room for
+        // preflight before the consensus code samples the wall clock again.
+        if budget.is_none() || wall.subsec_millis() >= 150 {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        match ctx.builder.create_new_block(true) {
+            Ok(block) => return block,
+            Err(ErrorDetection::ValidationError { message, .. })
+                if message.starts_with("too late in round to start puzzle safely")
+                    || message
+                        == "Insufficient puzzle time before proposal or round boundary after assembly reserve" =>
+            {
+                // These errors precede puzzle execution and persistence.
+                assert_eq!(
+                    ctx.db
+                        .get_tip_height()
+                        .expect("read tip after admission race"),
+                    parent_height
+                );
+                assert_eq!(
+                    ctx.db
+                        .get_latest_block_hash()
+                        .expect("read hash after admission race"),
+                    parent_hash
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => panic!("create_new_block failed at height {height}: {err:?}"),
+        }
+    }
 }
 
 fn mint_one_block(ctx: &mut BuilderCtx) -> Block {
-    let block = match ctx.builder.create_new_block(true) {
-        Ok(block) => block,
-        Err(err) => panic!("create_new_block failed: {err:?}"),
-    };
+    let block = scheduled_mint(ctx);
 
     ctx.builder
         .consensus_mut()
@@ -163,13 +227,20 @@ fn new_builder_ctx(name: &str) -> Result<BuilderCtx, String> {
     let tm = Arc::new(TimeManager::new(TimeConfig::from_genesis_ts(1_700_000_000)));
     let signing_key = new_signing_key()?;
 
-    let builder = BlockchainBuilder::new(Arc::clone(&db), mempool, wallet.clone(), tm, signing_key)
-        .map_err(err_to_string)?;
+    let builder = BlockchainBuilder::new(
+        Arc::clone(&db),
+        mempool,
+        wallet.clone(),
+        Arc::clone(&tm),
+        signing_key,
+    )
+    .map_err(err_to_string)?;
 
     Ok(BuilderCtx {
         builder,
         db,
         wallet,
+        tm,
     })
 }
 
@@ -558,10 +629,7 @@ fn blockchain_16_001_builder_vector_successfully_mints_empty_block_from_seeded_f
     }
     seed_founder(&mut ctx);
 
-    let block = match ctx.builder.create_new_block(true) {
-        Ok(block) => block,
-        Err(err) => panic!("create_new_block failed: {err:?}"),
-    };
+    let block = scheduled_mint(&mut ctx);
 
     assert_eq!(block.metadata.index, 1);
     assert_eq!(block.miner_wallet(), ctx.wallet.as_str());
@@ -578,10 +646,7 @@ fn blockchain_17_001_builder_vector_successful_mint_persists_tip_height() {
     }
     seed_founder(&mut ctx);
 
-    match ctx.builder.create_new_block(true) {
-        Ok(_block) => {}
-        Err(err) => panic!("create_new_block failed: {err:?}"),
-    }
+    let _block = scheduled_mint(&mut ctx);
 
     let tip = match ctx.db.get_tip_height() {
         Ok(tip) => tip,
@@ -601,10 +666,7 @@ fn blockchain_18_001_builder_vector_successful_mint_commits_puzzle_proof() {
     }
     seed_founder(&mut ctx);
 
-    let block = match ctx.builder.create_new_block(true) {
-        Ok(block) => block,
-        Err(err) => panic!("create_new_block failed: {err:?}"),
-    };
+    let block = scheduled_mint(&mut ctx);
 
     let proof = match block.metadata.puzzle_proof.as_ref() {
         Some(proof) => proof,
@@ -627,10 +689,7 @@ fn blockchain_19_001_builder_vector_successful_mint_persists_batch_bytes() {
     }
     seed_founder(&mut ctx);
 
-    match ctx.builder.create_new_block(true) {
-        Ok(_block) => {}
-        Err(err) => panic!("create_new_block failed: {err:?}"),
-    }
+    let _block = scheduled_mint(&mut ctx);
 
     let batch = match ctx.db.get_tx_batch_bytes_by_index(1) {
         Ok(Some(bytes)) => bytes,
@@ -879,10 +938,7 @@ fn blockchain_34_001_builder_vector_successful_mint_leaves_local_proof_available
     }
     seed_founder(&mut ctx);
 
-    match ctx.builder.create_new_block(true) {
-        Ok(_block) => {}
-        Err(err) => panic!("create_new_block failed: {err:?}"),
-    }
+    let _block = scheduled_mint(&mut ctx);
 
     let proof = match ctx.builder.pending_puzzle_proof() {
         Some(proof) => proof,
@@ -894,8 +950,8 @@ fn blockchain_34_001_builder_vector_successful_mint_leaves_local_proof_available
 }
 
 #[test]
-fn blockchain_35_001_builder_vector_take_pending_proof_after_success_clears_it() {
-    let mut ctx = must_ctx("vector_take_pending_proof_after_success_clears_it");
+fn blockchain_35_001_builder_vector_take_pending_proof_after_success_preserves_staged_proof() {
+    let mut ctx = must_ctx("vector_take_pending_proof_after_success_preserves_staged_proof");
 
     match store_genesis_parent(&ctx) {
         Ok(_block) => {}
@@ -903,15 +959,26 @@ fn blockchain_35_001_builder_vector_take_pending_proof_after_success_clears_it()
     }
     seed_founder(&mut ctx);
 
-    match ctx.builder.create_new_block(true) {
-        Ok(_block) => {}
-        Err(err) => panic!("create_new_block failed: {err:?}"),
-    }
+    let _block = scheduled_mint(&mut ctx);
 
-    let proof = ctx.builder.take_pending_puzzle_proof();
-    assert!(proof.is_some());
-    assert!(ctx.builder.pending_puzzle_proof().is_none());
+    let proof = match ctx.builder.take_pending_puzzle_proof() {
+        Some(proof) => proof,
+        None => panic!("expected outbound proof after successful mint"),
+    };
+    assert_eq!(proof.height, 1);
+    assert_eq!(proof.validator, ctx.wallet);
+
+    // Gossip consumes only the outbound copy, retaining the verified assembly proof.
+    let staged = match ctx.builder.pending_puzzle_proof() {
+        Some(proof) => proof,
+        None => panic!("taking the outbound proof must preserve the staged proof"),
+    };
+    assert_eq!(staged.height, proof.height);
+    assert_eq!(staged.prev_block_hash, proof.prev_block_hash);
+    assert_eq!(staged.validator, proof.validator);
+    assert_eq!(staged.output, proof.output);
     assert!(ctx.builder.take_pending_puzzle_proof().is_none());
+    assert!(ctx.builder.pending_puzzle_proof().is_some());
 }
 
 #[test]
@@ -998,10 +1065,7 @@ fn blockchain_40_001_builder_property_successful_mint_stores_block_by_index_and_
     }
     seed_founder(&mut ctx);
 
-    let minted = match ctx.builder.create_new_block(true) {
-        Ok(block) => block,
-        Err(err) => panic!("create_new_block failed: {err:?}"),
-    };
+    let minted = scheduled_mint(&mut ctx);
 
     let by_index = match ctx.db.get_block_by_index(1) {
         Ok(Some(block)) => block,

@@ -92,6 +92,7 @@ mod blockchain {
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
         pub struct BlockMetadata {
             pub index: u64,
+            pub timestamp: u64,
             #[serde(with = "BigArray")]
             pub previous_hash: Hash,
         }
@@ -104,10 +105,33 @@ mod blockchain {
         }
 
         impl Block {
+            // Isolated block model: signatures and puzzle validation belong to
+            // their dedicated real-block targets; parent linkage is enforced here.
+            pub fn validate_structural(&self) -> Result<(), ErrorDetection> {
+                if self.block_hash == [0; 64]
+                    || (self.metadata.index == 0 && self.metadata.previous_hash != [0; 64])
+                    || (self.metadata.index > 0 && self.metadata.previous_hash == [0; 64])
+                    || !(946_684_800..=253_402_300_799).contains(&self.metadata.timestamp) {
+                    return Err(ErrorDetection::ValidationError { message: "invalid fork block structure".into(), tx_id: None });
+                }
+                Ok(())
+            }
+            pub fn validate_with_parent(&self, parent: &Self) -> Result<(), ErrorDetection> {
+                self.validate_structural()?;
+                parent.validate_structural()?;
+                if parent.metadata.index.checked_add(1) != Some(self.metadata.index)
+                    || self.metadata.previous_hash != parent.block_hash
+                    || self.metadata.timestamp <= parent.metadata.timestamp {
+                    return Err(ErrorDetection::ValidationError { message: "invalid fork parent or timestamp".into(), tx_id: None });
+                }
+                Ok(())
+            }
+
             pub fn new(index: u64, previous_hash: Hash, block_hash: Hash) -> Self {
                 Self {
                     metadata: BlockMetadata {
                         index,
+                        timestamp: 1_776_000_000u64.saturating_add(index),
                         previous_hash,
                     },
                     block_hash,
@@ -179,6 +203,8 @@ mod storage {
             canonical_tip: Option<CanonicalTipView>,
             legacy_tip_height: u64,
             canonical_blocks_by_height: BTreeMap<u64, Block>,
+            canonical_batches_by_height: BTreeMap<u64, Vec<u8>>,
+            batches_by_block_hash: BTreeMap<Hash, Vec<u8>>,
         }
 
         #[derive(Debug, Clone, Default)]
@@ -315,19 +341,57 @@ mod storage {
                 Ok(self.read()?.canonical_blocks_by_height.get(&height).cloned())
             }
 
+            // Batch bytes are opaque to fork choice. The two indexes have
+            // different lifetimes when a canonical branch is detached.
+            pub fn seed_canonical_batch(
+                &self,
+                height: u64,
+                bytes: &[u8],
+            ) -> Result<(), ErrorDetection> {
+                self.write()?
+                    .canonical_batches_by_height
+                    .insert(height, bytes.to_vec());
+                Ok(())
+            }
+
+            pub fn get_batch_bytes_by_index(
+                &self,
+                index: u64,
+            ) -> Result<Option<Vec<u8>>, ErrorDetection> {
+                Ok(self
+                    .read()?
+                    .canonical_batches_by_height
+                    .get(&index)
+                    .cloned())
+            }
+
+            pub fn get_batch_by_block_hash(
+                &self,
+                block_hash: &Hash,
+            ) -> Result<Option<Vec<u8>>, ErrorDetection> {
+                Ok(self.read()?.batches_by_block_hash.get(block_hash).cloned())
+            }
+
+            pub fn store_batch_by_block_hash(
+                &self,
+                block_hash: &Hash,
+                batch_bytes: &[u8],
+            ) -> Result<(), ErrorDetection> {
+                self.write()?
+                    .batches_by_block_hash
+                    .insert(*block_hash, batch_bytes.to_vec());
+                Ok(())
+            }
+
             pub fn store_latest_block(
                 &self,
                 bytes: &[u8],
                 height: u64,
             ) -> Result<(), ErrorDetection> {
                 let block = Block::deserialize_from_storage(bytes)?;
-                let hash = block.block_hash;
-                let mut db = self.write()?;
-                db.canonical_blocks_by_height.insert(height, block.clone());
-                db.blocks_by_hash.insert(hash, block);
-                db.block_bytes_by_hash.insert(hash, bytes.to_vec());
-                db.canonical_height_to_hash.insert(height, hash);
-                db.legacy_tip_height = db.legacy_tip_height.max(height);
+                self.write()?
+                    .canonical_blocks_by_height
+                    .insert(height, block);
                 Ok(())
             }
 
@@ -340,11 +404,7 @@ mod storage {
                 height: u64,
                 hash: &Hash,
             ) -> Result<(), ErrorDetection> {
-                let mut db = self.write()?;
-                db.canonical_height_to_hash.insert(height, *hash);
-                if let Some(block) = db.blocks_by_hash.get(hash).cloned() {
-                    db.canonical_blocks_by_height.insert(height, block);
-                }
+                self.write()?.canonical_height_to_hash.insert(height, *hash);
                 Ok(())
             }
 
@@ -367,7 +427,24 @@ mod storage {
                 let mut db = self.write()?;
                 for height in from_height..=to_height {
                     db.canonical_height_to_hash.remove(&height);
+                }
+                Ok(())
+            }
+
+            // Only legacy height rows are removed. Hash indexes, metadata
+            // and tip markers survive, as in RockDBManager.
+            pub(crate) fn remove_canonical_projection_range(
+                &self,
+                from_height: u64,
+                to_height: u64,
+            ) -> Result<(), ErrorDetection> {
+                if from_height > to_height {
+                    return Ok(());
+                }
+                let mut db = self.write()?;
+                for height in from_height..=to_height {
                     db.canonical_blocks_by_height.remove(&height);
+                    db.canonical_batches_by_height.remove(&height);
                 }
                 Ok(())
             }
@@ -427,6 +504,11 @@ mod reorganization {
 
             pub fn get_block(&self, hash: &Hash) -> Result<Option<Block>, ErrorDetection> {
                 Ok(self.db.get_block_by_hash(hash))
+            }
+
+            pub fn put_block(&self, block: &Block) -> Result<(), ErrorDetection> {
+                let bytes = block.serialize_for_storage()?;
+                self.put_block_bytes(&block.block_hash, &bytes)
             }
 
             pub fn put_block_bytes(
@@ -1177,6 +1259,80 @@ fn exercise_equal_height_and_cumulative_score(data: &[u8]) {
     }
 }
 
+fn exercise_shorter_reorg(data: &[u8]) {
+    let db = Arc::new(RockDBManager::new_for_fuzz());
+    let old_height = 4 + (read_u64(data, 600) % 4);
+    let fork_height = old_height - 3;
+    // A one-byte seed keeps the synthetic hashes distinct for these salts.
+    let seed = [byte_at(data, 609, 0)];
+    let canonical = insert_chain(&db, &seed, 19_000, old_height);
+    let side = insert_side_branch(&db, &seed, &canonical, fork_height, 1, 20_000, 100);
+    let fork = ReFork::new(
+        Arc::clone(&db),
+        ReForkConfig {
+            prefer_cumulative_por: true,
+            ..ReForkConfig::default()
+        },
+    );
+    let ForkAction::Reorg(plan) = fork.on_new_block(&side[0]).unwrap() else {
+        panic!("shorter branch with higher cumulative score must win");
+    };
+    assert_eq!(plan.new_tip_height, old_height - 2);
+    assert_plan_structural_invariants(&db, &plan);
+
+    // One detached batch exists only by height. Another already has a
+    // hash-keyed copy, which must take precedence over the height row.
+    let lower = &canonical[(old_height - 1) as usize];
+    let upper = &canonical[old_height as usize];
+    let legacy = &data[..data.len().min(64)];
+    let archived = [1, byte_at(data, 608, 0)];
+    db.seed_canonical_batch(fork_height, b"ancestor").unwrap();
+    db.seed_canonical_batch(old_height - 1, legacy).unwrap();
+    db.seed_canonical_batch(old_height, &[0]).unwrap();
+    db.store_batch_by_block_hash(&upper.block_hash, &archived)
+        .unwrap();
+    // Force put_block to restore a detached block from the legacy row.
+    db.remove_block_by_hash(&lower.block_hash).unwrap();
+
+    fork.validate_reorg_plan(&plan).unwrap();
+    assert!(db.get_block_by_hash(&lower.block_hash).is_none());
+    assert_eq!(db.get_batch_by_block_hash(&lower.block_hash).unwrap(), None);
+    fork.apply_reorg(&plan, |_, _| Ok(()), |_, _| Ok(()))
+        .unwrap();
+    assert_canonical_projection(&db, side[0].block_hash, old_height - 2);
+    for block in [lower, upper] {
+        let height = block.metadata.index;
+        assert_eq!(db.get_canonical_hash_at_height(height).unwrap(), None);
+        assert_eq!(db.get_block_by_index(height).unwrap(), None);
+        assert_eq!(db.get_batch_bytes_by_index(height).unwrap(), None);
+        assert_eq!(
+            db.get_block_by_hash(&block.block_hash).as_ref(),
+            Some(block)
+        );
+        let meta = db
+            .get_block_meta_by_hash(&block.block_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.status, ReorgBlockStatus::SideBranch);
+    }
+    assert_eq!(
+        db.get_batch_by_block_hash(&lower.block_hash)
+            .unwrap()
+            .as_deref(),
+        Some(legacy)
+    );
+    assert_eq!(
+        db.get_batch_by_block_hash(&upper.block_hash)
+            .unwrap()
+            .as_deref(),
+        Some(archived.as_slice())
+    );
+    assert_eq!(
+        db.get_batch_bytes_by_index(fork_height).unwrap().as_deref(),
+        Some(&b"ancestor"[..])
+    );
+}
+
 fn exercise_missing_branch_data(data: &[u8]) {
     let db = Arc::new(RockDBManager::new_for_fuzz());
     let old_tip_height = 2 + (read_u64(data, 200) % 5);
@@ -1477,6 +1633,7 @@ fuzz_target!(|data: &[u8]| {
     exercise_complete_reorg(data);
     exercise_equal_height_reorg_disabled(data);
     exercise_equal_height_and_cumulative_score(data);
+    exercise_shorter_reorg(data);
     exercise_missing_branch_data(data);
     exercise_depth_bound(data);
     exercise_apply_callback_errors(data);

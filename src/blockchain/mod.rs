@@ -33,5 +33,6 @@ pub mod transaction_004_tx_kind;
 pub mod transaction_005_tx_account_tree;
 pub mod transaction_005_tx_batch;
 pub mod transaction_006_tx_account_tree_guards;
+pub mod transaction_007_authorization;
 pub mod validation;
 pub mod validatorstate;

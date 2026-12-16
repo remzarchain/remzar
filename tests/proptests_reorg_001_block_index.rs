@@ -211,9 +211,23 @@ fn meta_for_block(block: &Block, cumulative_score: u128, status: ForkBlockStatus
     )
 }
 
+// Hold one OS lock for the entire generated case, including fixture teardown.
+// Independent Cargo test processes on this machine use the same lock file.
+fn db_case_guard() -> std::fs::File {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(std::env::temp_dir().join("remzar-proptest-rocksdb-case-v1.lock"))
+        .expect("open shared RocksDB test lock");
+    file.lock().expect("acquire shared RocksDB test lock");
+    file
+}
+
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]
@@ -223,6 +237,7 @@ proptest! {
     fn test_001_new_reorg_block_index_keeps_the_exact_shared_db_arc(
         _case in any::<u8>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("new_arc");
         let manager = db.manager();
         let index = ReorgBlockIndex::new(Arc::clone(&manager));
@@ -238,6 +253,7 @@ proptest! {
     fn test_002_empty_index_returns_none_or_false_for_unknown_hash(
         hash_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("empty_queries");
         let index = db.index();
         let hash = hash64(0x11, hash_seed);
@@ -273,6 +289,7 @@ proptest! {
         status_seed in any::<u8>(),
         received_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("put_meta_roundtrip");
         let index = db.index();
 
@@ -312,6 +329,7 @@ proptest! {
         block_seed in any::<u64>(),
         corrupt_hash_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("put_block_bytes");
         let index = db.index();
 
@@ -362,6 +380,7 @@ proptest! {
         parent_seed in any::<u64>(),
         block_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("put_block_roundtrip");
         let index = db.index();
 
@@ -396,6 +415,7 @@ proptest! {
         score in any::<u128>(),
         status_seed in any::<u8>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("put_block_and_meta");
         let index = db.index();
 
@@ -423,6 +443,7 @@ proptest! {
         block_seed in any::<u64>(),
         batch in proptest::collection::vec(any::<u8>(), 0..1024),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("ingest_with_batch");
         let index = db.index();
 
@@ -460,6 +481,7 @@ proptest! {
         parent_seed in any::<u64>(),
         block_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("ingest_without_batch");
         let index = db.index();
 
@@ -489,6 +511,7 @@ proptest! {
         block_seed in any::<u64>(),
         status_seed in any::<u8>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("make_height_meta");
         let index = db.index();
 
@@ -515,6 +538,7 @@ proptest! {
         score in any::<u128>(),
         status_seed in any::<u8>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("make_scored_meta");
         let index = db.index();
 
@@ -537,6 +561,7 @@ proptest! {
     fn test_011_parent_height_and_status_helpers_return_none_without_metadata(
         hash_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("helper_none");
         let index = db.index();
         let hash = hash64(0x1C, hash_seed);
@@ -566,6 +591,7 @@ proptest! {
         score in any::<u128>(),
         status_seed in any::<u8>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("helper_some");
         let index = db.index();
 
@@ -603,6 +629,7 @@ proptest! {
         old_status_seed in any::<u8>(),
         new_status_seed in any::<u8>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("set_status");
         let index = db.index();
 
@@ -637,6 +664,7 @@ proptest! {
         parent_seed in any::<u64>(),
         height in 1u64..1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("mark_helpers");
         let index = db.index();
 
@@ -682,6 +710,7 @@ proptest! {
     fn test_015_status_update_on_missing_metadata_returns_error_and_does_not_create_meta(
         hash_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("missing_set_status");
         let index = db.index();
         let hash = hash64(0x23, hash_seed);
@@ -702,6 +731,7 @@ proptest! {
     fn test_016_has_known_parent_returns_false_when_child_metadata_is_missing(
         hash_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("known_parent_missing_child");
         let index = db.index();
         let hash = hash64(0x24, hash_seed);
@@ -718,6 +748,7 @@ proptest! {
         hash_seed in any::<u64>(),
         height in 0u64..1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("known_parent_zero");
         let index = db.index();
 
@@ -746,6 +777,7 @@ proptest! {
         parent_seed in any::<u64>(),
         height in 1u64..1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("known_parent_nonzero");
         let index = db.index();
 
@@ -790,6 +822,7 @@ proptest! {
         hash_seed in any::<u64>(),
         height in 0u64..1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("parent_block_none");
         let index = db.index();
 
@@ -829,6 +862,7 @@ proptest! {
         child_seed in any::<u64>(),
         grandparent_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("parent_block_some");
         let index = db.index();
 
@@ -872,6 +906,7 @@ proptest! {
         parent_seed in any::<u64>(),
         child_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("parent_meta_some");
         let index = db.index();
 
@@ -917,6 +952,7 @@ proptest! {
         hash_seed in any::<u64>(),
         height in 1u64..1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("path_empty");
         let index = db.index();
 
@@ -956,6 +992,7 @@ proptest! {
         child_seed in any::<u64>(),
         grandchild_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("path_walk");
         let index = db.index();
 
@@ -1031,6 +1068,7 @@ proptest! {
         parent_seed in any::<u64>(),
         height in 1u64..1_000_000u64,
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("missing_ancestor");
         let index = db.index();
 
@@ -1089,6 +1127,7 @@ proptest! {
         block_seed in any::<u64>(),
         wrong_seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("consistency");
         let index = db.index();
 

@@ -489,7 +489,7 @@ fn blockchain_09_002_orchestration_display_vector_batch_absent_reports_zero_txs(
     call_display(&ctx, &mut last_logged_tip, &mut last_minted_height);
 
     let line = next_line(&mut rx);
-    assert!(line.contains("txs: 0"));
+    assert!(line.contains("| txs:    0 | reward:"));
 }
 
 #[test]
@@ -506,7 +506,7 @@ fn blockchain_10_002_orchestration_display_vector_empty_batch_reports_zero_txs()
     call_display(&ctx, &mut last_logged_tip, &mut last_minted_height);
 
     let line = next_line(&mut rx);
-    assert!(line.contains("txs: 0"));
+    assert!(line.contains("| txs:    0 | reward:"));
 }
 
 #[test]
@@ -523,7 +523,7 @@ fn blockchain_11_002_orchestration_display_vector_one_tx_batch_reports_one_tx() 
     call_display(&ctx, &mut last_logged_tip, &mut last_minted_height);
 
     let line = next_line(&mut rx);
-    assert!(line.contains("txs: 1"));
+    assert!(line.contains("| txs:    1 | reward:"));
 }
 
 #[test]
@@ -540,7 +540,7 @@ fn blockchain_12_002_orchestration_display_vector_three_tx_batch_reports_three_t
     call_display(&ctx, &mut last_logged_tip, &mut last_minted_height);
 
     let line = next_line(&mut rx);
-    assert!(line.contains("txs: 3"));
+    assert!(line.contains("| txs:    3 | reward:"));
 }
 
 #[test]
@@ -560,7 +560,7 @@ fn blockchain_13_002_orchestration_display_fuzz_invalid_batch_bytes_fall_back_to
     call_display(&ctx, &mut last_logged_tip, &mut last_minted_height);
 
     let line = next_line(&mut rx);
-    assert!(line.contains("txs: 0"));
+    assert!(line.contains("| txs:    0 | reward:"));
 }
 
 #[test]
@@ -577,7 +577,7 @@ fn blockchain_14_002_orchestration_display_vector_wrong_batch_key_is_ignored() {
     call_display(&ctx, &mut last_logged_tip, &mut last_minted_height);
 
     let line = next_line(&mut rx);
-    assert!(line.contains("txs: 0"));
+    assert!(line.contains("| txs:    0 | reward:"));
 }
 
 #[test]
@@ -947,7 +947,7 @@ fn blockchain_31_002_orchestration_display_fuzz_many_invalid_batch_payloads_repo
         call_display(&ctx, &mut last_logged_tip, &mut last_minted_height);
 
         let line = next_line(&mut rx);
-        assert!(line.contains("txs: 0"));
+        assert!(line.contains("| txs:    0 | reward:"));
     }
 }
 
@@ -1019,7 +1019,7 @@ fn blockchain_34_002_orchestration_display_load_many_batches_preserve_tx_counts_
     for height in 1u64..=5u64 {
         let line = next_line(&mut rx);
         assert!(line.contains(&format!("block: {height}")));
-        assert!(line.contains(&format!("txs: {height}")));
+        assert!(line.contains(&format!("| txs: {height:>4} | reward:")));
     }
 }
 
@@ -1300,7 +1300,7 @@ fn blockchain_47_002_orchestration_display_vector_five_tx_batch_reports_five_txs
     call_display(&ctx, &mut last_logged_tip, &mut last_minted_height);
 
     let line = next_line(&mut rx);
-    assert!(line.contains("txs: 5"));
+    assert!(line.contains("| txs:    5 | reward:"));
 }
 
 #[test]
@@ -1317,7 +1317,7 @@ fn blockchain_48_002_orchestration_display_vector_eight_tx_batch_reports_eight_t
     call_display(&ctx, &mut last_logged_tip, &mut last_minted_height);
 
     let line = next_line(&mut rx);
-    assert!(line.contains("txs: 8"));
+    assert!(line.contains("| txs:    8 | reward:"));
 }
 
 #[test]
@@ -1342,9 +1342,9 @@ fn blockchain_49_002_orchestration_display_fuzz_mixed_valid_and_invalid_batches_
     let two = next_line(&mut rx);
 
     assert!(one.contains("block: 1"));
-    assert!(one.contains("txs: 2"));
+    assert!(one.contains("| txs:    2 | reward:"));
     assert!(two.contains("block: 2"));
-    assert!(two.contains("txs: 0"));
+    assert!(two.contains("| txs:    0 | reward:"));
 }
 
 #[test]
@@ -1803,7 +1803,7 @@ fn blockchain_70_002_orchestration_display_vector_high_height_with_batch_formats
 
     let line = next_line(&mut rx);
     assert!(line.contains("block: 64"));
-    assert!(line.contains("txs: 7"));
+    assert!(line.contains("| txs:    7 | reward:"));
     assert!(line.contains("minted:    >"));
 }
 
@@ -2099,7 +2099,7 @@ fn blockchain_83_002_orchestration_display_property_absent_batches_report_zero_f
     for height in 1u64..=3u64 {
         let line = next_line(&mut rx);
         assert!(line.contains(&format!("block: {height}")));
-        assert!(line.contains("txs: 0"));
+        assert!(line.contains("| txs:    0 | reward:"));
     }
 }
 
@@ -2125,9 +2125,9 @@ fn blockchain_84_002_orchestration_display_property_mixed_batch_counts_are_repor
     let two = next_line(&mut rx);
     let three = next_line(&mut rx);
 
-    assert!(one.contains("txs: 0"));
-    assert!(two.contains("txs: 2"));
-    assert!(three.contains("txs: 4"));
+    assert!(one.contains("| txs:    0 | reward:"));
+    assert!(two.contains("| txs:    2 | reward:"));
+    assert!(three.contains("| txs:    4 | reward:"));
 }
 
 #[test]
@@ -2278,7 +2278,7 @@ fn blockchain_90_002_orchestration_display_fuzz_invalid_batch_at_high_height_rep
 
     let line = next_line(&mut rx);
     assert!(line.contains("block: 77"));
-    assert!(line.contains("txs: 0"));
+    assert!(line.contains("| txs:    0 | reward:"));
 }
 
 #[test]
@@ -2325,7 +2325,7 @@ fn blockchain_92_002_orchestration_display_vector_display_uses_formatted_batch_k
     call_display(&ctx, &mut last_logged_tip, &mut last_minted_height);
 
     let line = next_line(&mut rx);
-    assert!(line.contains("txs: 2"));
+    assert!(line.contains("| txs:    2 | reward:"));
 }
 
 #[test]
@@ -2346,7 +2346,7 @@ fn blockchain_93_002_orchestration_display_vector_custom_only_batch_key_is_ignor
     call_display(&ctx, &mut last_logged_tip, &mut last_minted_height);
 
     let line = next_line(&mut rx);
-    assert!(line.contains("txs: 0"));
+    assert!(line.contains("| txs:    0 | reward:"));
 }
 
 #[test]
@@ -2368,7 +2368,7 @@ fn blockchain_94_002_orchestration_display_vector_formatted_batch_key_wins_even_
     call_display(&ctx, &mut last_logged_tip, &mut last_minted_height);
 
     let line = next_line(&mut rx);
-    assert!(line.contains("txs: 4"));
+    assert!(line.contains("| txs:    4 | reward:"));
 }
 
 #[test]
@@ -2487,7 +2487,7 @@ fn blockchain_98_002_orchestration_display_load_thirty_blocks_no_batches_all_zer
     for height in 1u64..=30u64 {
         let line = next_line(&mut rx);
         assert!(line.contains(&format!("block: {height}")));
-        assert!(line.contains("txs: 0"));
+        assert!(line.contains("| txs:    0 | reward:"));
     }
 
     assert_eq!(last_logged_tip, 30);
@@ -2545,7 +2545,7 @@ fn blockchain_100_002_orchestration_display_load_final_mixed_counts_and_minted_t
         let count = height % 3;
 
         assert!(line.contains(&format!("block: {height}")));
-        assert!(line.contains(&format!("txs: {count}")));
+        assert!(line.contains(&format!("| txs: {count:>4} | reward:")));
 
         if height == 6 {
             assert!(line.contains("minted:    >"));
@@ -2557,4 +2557,48 @@ fn blockchain_100_002_orchestration_display_load_final_mixed_counts_and_minted_t
     assert_no_line(&mut rx);
     assert_eq!(last_logged_tip, 6);
     assert_eq!(last_minted_height, None);
+}
+
+fn check_display_count_field(label: &str, count: usize, minted: bool, expected: &str) {
+    let ctx = display_with_log_sequence(new_ctx(label), false);
+    let mut rx = ctx.bus.subscribe_live_chain();
+    store_block_at_height(&ctx, 1);
+    store_batch_for_height(&ctx, 1, count);
+    let mut tip = 0;
+    let mut local_height = minted.then_some(1);
+    call_display(&ctx, &mut tip, &mut local_height);
+
+    let line = next_line(&mut rx);
+    let action = if minted {
+        "minted:    >"
+    } else {
+        "accepted:  <"
+    };
+    let fields = format!("{action}  | block: 1 | txs: {expected} | reward:");
+    assert!(line.contains(&fields), "expected {fields:?} in {line:?}");
+}
+
+#[test]
+fn display_101_accepted_0_aligned() {
+    check_display_count_field("display_101_accepted_0_aligned", 0, false, "   0");
+}
+
+#[test]
+fn display_102_minted_9_aligned() {
+    check_display_count_field("display_102_minted_9_aligned", 9, true, "   9");
+}
+
+#[test]
+fn display_103_accepted_10_aligned() {
+    check_display_count_field("display_103_accepted_10_aligned", 10, false, "  10");
+}
+
+#[test]
+fn display_104_minted_100_aligned() {
+    check_display_count_field("display_104_minted_100_aligned", 100, true, " 100");
+}
+
+#[test]
+fn display_105_accepted_1000_aligned() {
+    check_display_count_field("display_105_accepted_1000_aligned", 1000, false, "1000");
 }

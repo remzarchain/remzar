@@ -33,15 +33,12 @@ use zeroize::Zeroize;
 
 // --- Project imports (explicit; no super::*; standalone) ---
 use crate::blockchain::transaction_001_tx::Transaction;
-use crate::blockchain::transaction_004_tx_kind::TxKind;
 use crate::cryptography::ml_dsa_65_005_encryption::Cryption;
 use crate::network::p2p_010_netcmd::NetCmd;
 use crate::runtime::p2p_006_sync_runtime::NodeOpts;
 use crate::storage::rocksdb_000_directory::DirectoryDB;
 use crate::storage::rocksdb_005_manager::RockDBManager;
-use crate::utility::alpha_001_global_configuration::GlobalConfiguration;
 use crate::utility::alpha_002_error_detection_system::ErrorDetection;
-use crate::utility::hash_system_remzarhash::RemzarHash;
 use crate::utility::helper::{
     REMZAR_WALLET_LEN, UNIT_DIVISOR, canon_wallet_id_checked, from_micro_units, to_micro_units_str,
     wallet_id_matches_pubkey_bytes_checked,
@@ -49,11 +46,10 @@ use crate::utility::helper::{
 use crate::utility::logging_data::JsonLogger;
 
 // RocksDB
-use rust_rocksdb::{DB, WriteBatch};
 
 /// - Receives entry fees (PLAYER -> HOUSE)
 /// - Pays winnings (HOUSE -> PLAYER)
-///   NOTE: This wallet is operator-controlled; the player should NEVER be asked for its passphrase.
+///   Payouts require the HOUSE operator to authorize with its own local wallet key.
 pub const SLOT_HOUSE_ADDRESS: &str = "rae657f74dd0cda2144c396c54e60c4703866f9c2b486aa0925d2af008de21115e3aa3215409015a1944eeff1474896b261f52564a757bb279e56ecaa123319e7";
 
 /// 1 ZAR entry fee per play (in micro-units).
@@ -109,7 +105,7 @@ impl Default for SlotMachineGameConfig {
 /// Minimal context the caller must provide.
 pub struct SlotMachineContext<'a> {
     pub opts: &'a NodeOpts,
-    pub db: &'a DB,
+    pub db_manager: &'a RockDBManager,
     pub json_logger: &'a JsonLogger,
 
     /// fire-and-forget to the network task
@@ -289,7 +285,16 @@ impl SlotMachineGame {
         self.enforce_cooldown(&player)?;
 
         // Ownership proof: PLAYER only (player is spending).
-        self.prove_wallet_ownership(ctx.opts, &player, "PLAYER", ctx.json_logger)?;
+        let player_key =
+            self.prove_wallet_ownership(ctx.opts, &player, "PLAYER", ctx.json_logger)?;
+        // Authorize the operator BEFORE charging a player. Never impersonate HOUSE.
+        println!("HOUSE operator authorization is required locally before entry is charged.");
+        let house_key = self.prove_wallet_ownership(
+            ctx.opts,
+            &house_wallet,
+            "HOUSE operator",
+            ctx.json_logger,
+        )?;
 
         // Balance guards (canonical via callback)
         let player_bal = (ctx.get_balance_micro)(&player);
@@ -385,12 +390,15 @@ impl SlotMachineGame {
         }
 
         // 1) Entry fee tx: PLAYER -> HOUSE
-        enqueue_transfer_to_mempool(ctx.db, &player, &house_wallet, fee_micro, ctx.json_logger)?;
-        (ctx.send_net_cmd)(NetCmd::SendTx(Transaction::new(
+        let entry = Transaction::new(
             player.clone(),
             house_wallet.clone(),
             fee_micro,
-        )?))?;
+            crate::blockchain::mempool::next_transfer_sequence(ctx.db_manager, &player)?,
+            &player_key,
+        )?;
+        enqueue_transfer_to_mempool(ctx.db_manager, &entry, ctx.json_logger)?;
+        (ctx.send_net_cmd)(NetCmd::SendTx(entry))?;
 
         println!(
             "{}",
@@ -443,18 +451,15 @@ impl SlotMachineGame {
                 return Ok(());
             }
 
-            enqueue_transfer_to_mempool(
-                ctx.db,
-                &house_wallet,
-                &player,
-                payout_micro,
-                ctx.json_logger,
-            )?;
-            (ctx.send_net_cmd)(NetCmd::SendTx(Transaction::new(
+            let payout = Transaction::new(
                 house_wallet.clone(),
                 player.clone(),
                 payout_micro,
-            )?))?;
+                crate::blockchain::mempool::next_transfer_sequence(ctx.db_manager, &house_wallet)?,
+                &house_key,
+            )?;
+            enqueue_transfer_to_mempool(ctx.db_manager, &payout, ctx.json_logger)?;
+            (ctx.send_net_cmd)(NetCmd::SendTx(payout))?;
 
             println!();
             println!("{}", "🎉 WIN!".green().bold());
@@ -488,7 +493,7 @@ impl SlotMachineGame {
         wallet_addr: &str,
         label: &str,
         json_logger: &JsonLogger,
-    ) -> Result<(), ErrorDetection> {
+    ) -> Result<fips204::ml_dsa_65::PrivateKey, ErrorDetection> {
         let wallet_addr = canon_wallet_id_checked(wallet_addr)?;
 
         let directory = DirectoryDB::from_node_opts(opts).map_err(|e| {
@@ -614,7 +619,7 @@ impl SlotMachineGame {
             };
 
             // ✅ bytes decrypt + shared key↔wallet proof
-            let verified = (|| -> Result<(), ErrorDetection> {
+            let verified = (|| -> Result<fips204::ml_dsa_65::PrivateKey, ErrorDetection> {
                 use fips204::ml_dsa_65;
                 use fips204::traits::{SerDes, Signer};
                 use zeroize::Zeroize;
@@ -700,7 +705,7 @@ impl SlotMachineGame {
 
                 wallet_id_matches_pubkey_bytes_checked(&wallet_addr, &pk_bytes)?;
 
-                Ok(())
+                Ok(sk)
             })();
 
             // Wipe secrets regardless
@@ -708,7 +713,7 @@ impl SlotMachineGame {
             encrypted.zeroize();
 
             match verified {
-                Ok(()) => return Ok(()),
+                Ok(key) => return Ok(key),
                 Err(_) => {
                     json_logger
                         .log_error_event(
@@ -762,86 +767,21 @@ impl SlotMachineGame {
     }
 }
 
-/// Enqueue a Transfer into mempool:
-/// - Serialize TxKind::Transfer(tx)
-/// - Hash bytes with RemzarHash
-/// - Dedupe using TX_TO_HASH CF
-/// - Write both CFs using WriteBatch
+/// Submit the exact signed transfer through the shared admission and byte-limit checks.
 pub fn enqueue_transfer_to_mempool(
-    db: &DB,
-    sender: &str,
-    receiver: &str,
-    amount_micro: u64,
+    manager: &RockDBManager,
+    tx: &Transaction,
     json_logger: &JsonLogger,
 ) -> Result<(), ErrorDetection> {
-    let sender = canon_wallet_id_checked(sender)?;
-    let receiver = canon_wallet_id_checked(receiver)?;
-
-    if sender == receiver {
-        return Err(ErrorDetection::ValidationError {
-            message: "Refusing self-transfer.".into(),
-            tx_id: None,
-        });
-    }
-
-    if amount_micro == 0 {
-        return Err(ErrorDetection::ValidationError {
-            message: "Amount must be > 0.".into(),
-            tx_id: None,
-        });
-    }
-
-    let tx = Transaction::new(sender, receiver, amount_micro)?;
-    let kind = TxKind::Transfer(tx);
-
-    let tx_bytes =
-        postcard::to_allocvec(&kind).map_err(|e| ErrorDetection::SerializationError {
-            details: format!("TxKind serialize failed: {e}"),
-        })?;
-    let hash = RemzarHash::compute_bytes_hash(&tx_bytes);
-
-    let cf_tx = db
-        .cf_handle(GlobalConfiguration::TRANSACTION_COLUMN_NAME)
-        .ok_or_else(|| ErrorDetection::DatabaseError {
-            details: format!(
-                "{} CF missing",
-                GlobalConfiguration::TRANSACTION_COLUMN_NAME
-            ),
-        })?;
-    let cf_hash = db
-        .cf_handle(GlobalConfiguration::TX_TO_HASH_COLUMN_NAME)
-        .ok_or_else(|| ErrorDetection::DatabaseError {
-            details: format!("{} CF missing", GlobalConfiguration::TX_TO_HASH_COLUMN_NAME),
-        })?;
-
-    if db
-        .get_pinned_cf(cf_hash, hash.as_slice())
-        .map_err(|e| ErrorDetection::StorageError {
-            message: format!("Failed to check existing tx hash: {e}"),
-        })?
-        .is_none()
-    {
-        let ts_key = make_ts_key()?;
-
-        let mut wb = WriteBatch::default();
-        wb.put_cf(cf_tx, ts_key.as_bytes(), &tx_bytes);
-        wb.put_cf(cf_hash, hash.as_slice(), &tx_bytes);
-
-        db.write_opt(&wb, &RockDBManager::sync_write_options())
-            .map_err(|e| {
-                let msg = format!("Failed adding tx to mempool: {e}");
-                json_logger
-                    .log_error_event("slot", "WriteMempoolFailed", &msg)
-                    .ok();
-                ErrorDetection::StorageError { message: msg }
-            })?;
-    } else {
+    let pool = crate::blockchain::mempool::MemPool::new(
+        std::sync::Arc::new(manager.clone()),
+        std::sync::Arc::new(crate::utility::alpha_003_detection_system::DetectionSystem::new()),
+    );
+    pool.add_transaction(tx).inspect_err(|e| {
         json_logger
-            .log_error_event("slot", "MempoolDedupeHit", "tx hash already present")
+            .log_error_event("slot", "SignedTransferRejected", &e.to_string())
             .ok();
-    }
-
-    Ok(())
+    })
 }
 
 // --- hardened I/O helpers ---
@@ -855,13 +795,25 @@ fn read_line_capped(prompt: &str, cap: usize) -> Result<String, ErrorDetection> 
     })?;
 
     let mut s = String::new();
-    io::stdin()
+    let bytes_read = io::stdin()
         .read_line(&mut s)
         .map_err(|e| ErrorDetection::IoError {
             message: format!("Failed to read input: {e}"),
             code: e.raw_os_error(),
             source: Some(Box::new(e)),
         })?;
+
+    // EOF is not a blank answer: stop the game when input ends.
+    if bytes_read == 0 {
+        return Err(ErrorDetection::IoError {
+            message: "Input ended; game input closed.".to_string(),
+            code: None,
+            source: Some(Box::new(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Standard input reached EOF.",
+            ))),
+        });
+    }
 
     let trimmed = s.trim().to_string();
 
@@ -925,14 +877,6 @@ fn read_guess_1_100(prompt: &str, cap: usize) -> Result<u32, ErrorDetection> {
     })
 }
 
-fn unix_secs() -> Result<u64, ErrorDetection> {
-    u64::try_from(chrono::Utc::now().timestamp()).map_err(|_| ErrorDetection::TimestampError {
-        message: "System time before UNIX_EPOCH.".into(),
-        details: "chrono::Utc::now().timestamp() returned a negative value".into(),
-        source: None,
-    })
-}
-
 fn unix_millis() -> Result<u64, ErrorDetection> {
     u64::try_from(chrono::Utc::now().timestamp_millis()).map_err(|_| {
         ErrorDetection::TimestampError {
@@ -941,17 +885,6 @@ fn unix_millis() -> Result<u64, ErrorDetection> {
             source: None,
         }
     })
-}
-
-fn make_ts_key() -> Result<String, ErrorDetection> {
-    let now = unix_secs()?;
-
-    let mut rng = rand::rng();
-    let mut rnd = [0u8; 4];
-    rng.fill(&mut rnd);
-
-    let r = u32::from_be_bytes(rnd);
-    Ok(format!("tx_{}_{}", now, r))
 }
 
 /*

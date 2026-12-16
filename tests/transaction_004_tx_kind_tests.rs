@@ -12,6 +12,81 @@ type TestResult = Result<(), String>;
 
 const UNIX_2000: u64 = 946_684_800;
 
+thread_local! {
+    static FIXTURE_SEEDS: std::cell::RefCell<std::collections::HashMap<String, [u8; 32]>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn fixture_wallet(label: &str) -> String {
+    use fips204::traits::{KeyGen, SerDes};
+    let seed = *blake3::hash(label.as_bytes()).as_bytes();
+    let (public, _) = fips204::ml_dsa_65::KG::keygen_from_seed(&seed);
+    let address = remzar::utility::helper::derive_wallet_id_from_pubkey_bytes(&public.into_bytes());
+    FIXTURE_SEEDS.with(|seeds| {
+        seeds.borrow_mut().insert(address.clone(), seed);
+    });
+    address
+}
+
+fn fixture_key(sender: &str) -> fips204::ml_dsa_65::PrivateKey {
+    use fips204::traits::KeyGen;
+    let address = sender.trim().to_ascii_lowercase();
+    // Malformed sender cases still need a key to exercise the constructor.
+    let seed = FIXTURE_SEEDS
+        .with(|seeds| seeds.borrow().get(&address).copied())
+        .unwrap_or([0; 32]);
+    fips204::ml_dsa_65::KG::keygen_from_seed(&seed).1
+}
+
+fn fixture_transaction(
+    sender: [u8; REMZAR_WALLET_LEN],
+    receiver: [u8; REMZAR_WALLET_LEN],
+    amount: u64,
+    timestamp: u64,
+) -> Transaction {
+    use remzar::blockchain::transaction_007_authorization::{
+        TRANSFER_AUTH_VERSION, TransferAuthorization, TransferSigningPayload, sign_transfer,
+    };
+    use remzar::utility::alpha_001_global_configuration::GlobalConfiguration;
+    use remzar::utility::helper::{decode_hex_to_64, parse_wallet_address_bytes};
+    let genesis_hash =
+        decode_hex_to_64(GlobalConfiguration::GENESIS_HASH_HEX).expect("genesis hash");
+    let authorization = match (
+        parse_wallet_address_bytes(&sender),
+        parse_wallet_address_bytes(&receiver),
+    ) {
+        (Ok(from), Ok(to))
+            if from != to && (1..=GlobalConfiguration::MAX_TX_AMOUNT).contains(&amount) =>
+        {
+            let payload = TransferSigningPayload {
+                version: TRANSFER_AUTH_VERSION,
+                genesis_hash: &genesis_hash,
+                sender: from,
+                receiver: to,
+                amount_atomic: amount,
+                sequence: 0,
+                timestamp,
+            };
+            sign_transfer(&payload, &genesis_hash, &fixture_key(from)).expect("sign fixture")
+        }
+        // Deliberately malformed fields cannot produce a valid proof.
+        _ => TransferAuthorization {
+            public_key: [0; fips204::ml_dsa_65::PK_LEN],
+            signature: [0; fips204::ml_dsa_65::SIG_LEN],
+        },
+    };
+    Transaction {
+        sender,
+        receiver,
+        amount,
+        timestamp,
+        genesis_hash,
+        sequence: 0,
+        version: TRANSFER_AUTH_VERSION,
+        authorization: Box::new(authorization),
+    }
+}
+
 fn require(condition: bool, context: &str) -> TestResult {
     if condition {
         Ok(())
@@ -47,13 +122,11 @@ fn map_err_debug<T>(result: Result<T, ErrorDetection>, context: &str) -> Result<
 }
 
 fn wallet_with_repeated_hex(ch: char) -> String {
-    let body = ch.to_string().repeat(128);
-    format!("r{body}")
+    fixture_wallet(&ch.to_string().repeat(128))
 }
 
 fn uppercase_wallet_with_repeated_hex(ch: char) -> String {
-    let body = ch.to_string().repeat(128).to_ascii_uppercase();
-    format!("R{body}")
+    wallet_with_repeated_hex(ch.to_ascii_lowercase()).to_ascii_uppercase()
 }
 
 fn wallet_body_from_seed(seed: u64) -> String {
@@ -65,8 +138,7 @@ fn wallet_body_from_seed(seed: u64) -> String {
 }
 
 fn wallet_from_seed(seed: u64) -> String {
-    let body = wallet_body_from_seed(seed);
-    format!("r{body}")
+    fixture_wallet(&wallet_body_from_seed(seed))
 }
 
 fn wallet_array(address: &str) -> Result<[u8; REMZAR_WALLET_LEN], String> {
@@ -120,21 +192,21 @@ fn bytes_from_seed(seed: u64, len: usize) -> Vec<u8> {
 }
 
 fn valid_transfer() -> Result<Transaction, String> {
-    Ok(Transaction {
-        sender: wallet_array(&wallet_with_repeated_hex('a'))?,
-        receiver: wallet_array(&wallet_with_repeated_hex('b'))?,
-        amount: 1,
-        timestamp: UNIX_2000,
-    })
+    Ok(fixture_transaction(
+        wallet_array(&wallet_with_repeated_hex('a'))?,
+        wallet_array(&wallet_with_repeated_hex('b'))?,
+        1,
+        UNIX_2000,
+    ))
 }
 
 fn invalid_transfer_zero_amount() -> Result<Transaction, String> {
-    Ok(Transaction {
-        sender: wallet_array(&wallet_with_repeated_hex('a'))?,
-        receiver: wallet_array(&wallet_with_repeated_hex('b'))?,
-        amount: 0,
-        timestamp: UNIX_2000,
-    })
+    Ok(fixture_transaction(
+        wallet_array(&wallet_with_repeated_hex('a'))?,
+        wallet_array(&wallet_with_repeated_hex('b'))?,
+        0,
+        UNIX_2000,
+    ))
 }
 
 fn valid_register() -> Result<RegisterNodeTx, String> {
@@ -640,12 +712,7 @@ fn tx_kind_36_touched_addresses_register_and_nft_are_empty() -> TestResult {
 #[test]
 fn tx_kind_37_touched_addresses_deduplicates_same_transfer_wallets() -> TestResult {
     let wallet = wallet_array(&wallet_with_repeated_hex('a'))?;
-    let kind = TxKind::Transfer(Transaction {
-        sender: wallet,
-        receiver: wallet,
-        amount: 1,
-        timestamp: UNIX_2000,
-    });
+    let kind = TxKind::Transfer(fixture_transaction(wallet, wallet, 1, UNIX_2000));
 
     let actual = btree_from_vec(kind.touched_addresses());
 
@@ -749,12 +816,12 @@ fn tx_kind_43_normalize_address_bytes_rejects_non_utf8() -> TestResult {
 
 #[test]
 fn tx_kind_44_invalid_transfer_addresses_not_reported_as_touched() -> TestResult {
-    let kind = TxKind::Transfer(Transaction {
-        sender: wallet_array(&uppercase_wallet_with_repeated_hex('a'))?,
-        receiver: wallet_array(&format!("x{}", "b".repeat(128)))?,
-        amount: 1,
-        timestamp: UNIX_2000,
-    });
+    let kind = TxKind::Transfer(fixture_transaction(
+        wallet_array(&uppercase_wallet_with_repeated_hex('a'))?,
+        wallet_array(&format!("x{}", "b".repeat(128)))?,
+        1,
+        UNIX_2000,
+    ));
 
     require_equal(
         &kind.normalized_sender(),
@@ -780,14 +847,13 @@ fn tx_kind_45_property_generated_transfer_addresses_roundtrip_and_touch() -> Tes
         let sender = wallet_from_seed(seed);
         let receiver = wallet_from_seed(seed.saturating_add(10_000));
 
-        let kind = TxKind::Transfer(Transaction {
-            sender: wallet_array(&sender)?,
-            receiver: wallet_array(&receiver)?,
-            amount: seed
-                .checked_add(1)
+        let kind = TxKind::Transfer(fixture_transaction(
+            wallet_array(&sender)?,
+            wallet_array(&receiver)?,
+            seed.checked_add(1)
                 .ok_or_else(|| "amount seed overflowed".to_owned())?,
-            timestamp: UNIX_2000,
-        });
+            UNIX_2000,
+        ));
 
         let bytes = map_err_debug(
             kind.serialize(),
@@ -895,14 +961,13 @@ fn tx_kind_49_adversarial_mixed_batch_counts_valid_and_invalid() -> TestResult {
     let mut wires = Vec::new();
 
     for seed in 0_u64..40_u64 {
-        let valid_transfer = TxKind::Transfer(Transaction {
-            sender: wallet_array(&wallet_from_seed(seed))?,
-            receiver: wallet_array(&wallet_from_seed(seed.saturating_add(1_000)))?,
-            amount: seed
-                .checked_add(1)
+        let valid_transfer = TxKind::Transfer(fixture_transaction(
+            wallet_array(&wallet_from_seed(seed))?,
+            wallet_array(&wallet_from_seed(seed.saturating_add(1_000)))?,
+            seed.checked_add(1)
                 .ok_or_else(|| "valid transfer amount overflowed".to_owned())?,
-            timestamp: UNIX_2000,
-        });
+            UNIX_2000,
+        ));
         let valid_wire = map_err_debug(
             valid_transfer.serialize(),
             "valid mixed transfer should serialize",
@@ -913,12 +978,12 @@ fn tx_kind_49_adversarial_mixed_batch_counts_valid_and_invalid() -> TestResult {
             wires.push(valid_wire.clone());
         }
 
-        let invalid_transfer = TxKind::Transfer(Transaction {
-            sender: wallet_array(&wallet_from_seed(seed.saturating_add(2_000)))?,
-            receiver: wallet_array(&wallet_from_seed(seed.saturating_add(3_000)))?,
-            amount: 0,
-            timestamp: UNIX_2000,
-        });
+        let invalid_transfer = TxKind::Transfer(fixture_transaction(
+            wallet_array(&wallet_from_seed(seed.saturating_add(2_000)))?,
+            wallet_array(&wallet_from_seed(seed.saturating_add(3_000)))?,
+            0,
+            UNIX_2000,
+        ));
         wires.push(map_err_debug(
             invalid_transfer.serialize(),
             "invalid mixed transfer should serialize",
@@ -1000,14 +1065,13 @@ fn tx_kind_50_load_serializes_deserializes_and_validates_many_variants() -> Test
     let mut wires = Vec::new();
 
     for seed in 0_u64..128_u64 {
-        let transfer = TxKind::Transfer(Transaction {
-            sender: wallet_array(&wallet_from_seed(seed))?,
-            receiver: wallet_array(&wallet_from_seed(seed.saturating_add(50_000)))?,
-            amount: seed
-                .checked_add(1)
+        let transfer = TxKind::Transfer(fixture_transaction(
+            wallet_array(&wallet_from_seed(seed))?,
+            wallet_array(&wallet_from_seed(seed.saturating_add(50_000)))?,
+            seed.checked_add(1)
                 .ok_or_else(|| "transfer amount overflowed".to_owned())?,
-            timestamp: UNIX_2000,
-        });
+            UNIX_2000,
+        ));
         wires.push(map_err_debug(
             transfer.serialize(),
             "load transfer should serialize",
@@ -1060,12 +1124,7 @@ fn tx_kind_50_load_serializes_deserializes_and_validates_many_variants() -> Test
 fn tx_kind_51_transfer_with_same_sender_receiver_touches_one_address_but_validate_rejects()
 -> TestResult {
     let wallet = wallet_array(&wallet_with_repeated_hex('a'))?;
-    let kind = TxKind::Transfer(Transaction {
-        sender: wallet,
-        receiver: wallet,
-        amount: 1,
-        timestamp: UNIX_2000,
-    });
+    let kind = TxKind::Transfer(fixture_transaction(wallet, wallet, 1, UNIX_2000));
 
     let touched = btree_from_vec(kind.touched_addresses());
 
@@ -1110,12 +1169,12 @@ fn tx_kind_52_transfer_with_zero_amount_still_reports_touched_addresses() -> Tes
 
 #[test]
 fn tx_kind_53_transfer_with_invalid_sender_only_reports_valid_receiver() -> TestResult {
-    let kind = TxKind::Transfer(Transaction {
-        sender: wallet_array(&uppercase_wallet_with_repeated_hex('a'))?,
-        receiver: wallet_array(&wallet_with_repeated_hex('b'))?,
-        amount: 1,
-        timestamp: UNIX_2000,
-    });
+    let kind = TxKind::Transfer(fixture_transaction(
+        wallet_array(&uppercase_wallet_with_repeated_hex('a'))?,
+        wallet_array(&wallet_with_repeated_hex('b'))?,
+        1,
+        UNIX_2000,
+    ));
 
     require_equal(
         &kind.normalized_sender(),
@@ -1140,12 +1199,12 @@ fn tx_kind_53_transfer_with_invalid_sender_only_reports_valid_receiver() -> Test
 
 #[test]
 fn tx_kind_54_transfer_with_invalid_receiver_only_reports_valid_sender() -> TestResult {
-    let kind = TxKind::Transfer(Transaction {
-        sender: wallet_array(&wallet_with_repeated_hex('a'))?,
-        receiver: wallet_array(&format!("x{}", "b".repeat(128)))?,
-        amount: 1,
-        timestamp: UNIX_2000,
-    });
+    let kind = TxKind::Transfer(fixture_transaction(
+        wallet_array(&wallet_with_repeated_hex('a'))?,
+        wallet_array(&format!("x{}", "b".repeat(128)))?,
+        1,
+        UNIX_2000,
+    ));
 
     require_equal(
         &kind.normalized_sender(),
@@ -1981,12 +2040,12 @@ fn tx_kind_94_load_invalid_transfer_variants_deserialize_rejects() -> TestResult
     let mut rejected = 0_usize;
 
     for seed in 0_u64..128_u64 {
-        let kind = TxKind::Transfer(Transaction {
-            sender: wallet_array(&wallet_from_seed(seed))?,
-            receiver: wallet_array(&wallet_from_seed(seed.saturating_add(10_000)))?,
-            amount: 0,
-            timestamp: UNIX_2000,
-        });
+        let kind = TxKind::Transfer(fixture_transaction(
+            wallet_array(&wallet_from_seed(seed))?,
+            wallet_array(&wallet_from_seed(seed.saturating_add(10_000)))?,
+            0,
+            UNIX_2000,
+        ));
 
         let bytes = map_err_debug(kind.serialize(), "invalid transfer should serialize")?;
 
@@ -2156,14 +2215,13 @@ fn tx_kind_100_adversarial_large_mixed_load_counts_valid_duplicates_and_rejected
     let mut wires = Vec::new();
 
     for seed in 0_u64..64_u64 {
-        let valid_transfer = TxKind::Transfer(Transaction {
-            sender: wallet_array(&wallet_from_seed(seed))?,
-            receiver: wallet_array(&wallet_from_seed(seed.saturating_add(1_000)))?,
-            amount: seed
-                .checked_add(1)
+        let valid_transfer = TxKind::Transfer(fixture_transaction(
+            wallet_array(&wallet_from_seed(seed))?,
+            wallet_array(&wallet_from_seed(seed.saturating_add(1_000)))?,
+            seed.checked_add(1)
                 .ok_or_else(|| "valid transfer amount overflowed".to_owned())?,
-            timestamp: UNIX_2000,
-        });
+            UNIX_2000,
+        ));
         let valid_transfer_wire = map_err_debug(
             valid_transfer.serialize(),
             "valid adversarial transfer should serialize",
@@ -2183,12 +2241,12 @@ fn tx_kind_100_adversarial_large_mixed_load_counts_valid_duplicates_and_rejected
             "valid adversarial NFT transfer should serialize",
         )?);
 
-        let invalid_transfer = TxKind::Transfer(Transaction {
-            sender: wallet_array(&wallet_from_seed(seed.saturating_add(10_000)))?,
-            receiver: wallet_array(&wallet_from_seed(seed.saturating_add(20_000)))?,
-            amount: 0,
-            timestamp: UNIX_2000,
-        });
+        let invalid_transfer = TxKind::Transfer(fixture_transaction(
+            wallet_array(&wallet_from_seed(seed.saturating_add(10_000)))?,
+            wallet_array(&wallet_from_seed(seed.saturating_add(20_000)))?,
+            0,
+            UNIX_2000,
+        ));
         wires.push(map_err_debug(
             invalid_transfer.serialize(),
             "invalid adversarial transfer should serialize",

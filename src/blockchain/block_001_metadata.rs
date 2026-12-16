@@ -19,11 +19,6 @@ const HASH_BYTES: usize = 64;
 /// Canonical hex length for a full hash after Blake3-512 migration.
 const HASH_HEX_LEN: usize = HASH_BYTES * 2;
 
-/// Defensive corruption cap for block index in metadata.
-///
-/// This keeps the existing project behavior intact while naming the guard.
-const MAX_METADATA_INDEX_HARD: u64 = 10_000_000;
-
 /// - puzzle proof commitment (if present) is consensus-relevant metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -271,7 +266,7 @@ impl BlockMetadata {
     /// Structural validation that should be deterministic across nodes.
     /// This intentionally avoids local wall-clock time to prevent stalls/forks from clock skew.
     pub fn validate_structural(&self) -> Result<(), ErrorDetection> {
-        if self.index > MAX_METADATA_INDEX_HARD || self.size > GlobalConfiguration::MAX_BLOCK_SIZE {
+        if self.size > GlobalConfiguration::MAX_BLOCK_SIZE {
             return Err(validation_err(format!(
                 "BlockMetadata fields out of bounds (corrupt?): index={}, size={}",
                 self.index, self.size
@@ -379,21 +374,12 @@ impl BlockMetadata {
         )
     }
 
-    /// Validate this block timestamp against its parent timestamp.
-    ///
-    /// This is replay-safe because it compares chain data to chain data.
+    /// Validate strictly increasing timestamps against the actual parent.
     pub fn validate_timestamp(&self, previous_timestamp: u64) -> Result<(), ErrorDetection> {
-        TimePolicy::validate_block_timestamp_against_parent(
-            self.timestamp,
-            previous_timestamp,
-            GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS,
-        )
+        TimePolicy::validate_parent_timestamp_order(self.timestamp, previous_timestamp)
     }
 
-    /// Validate this block timestamp against its parent timestamp with a caller-supplied minimum delta.
-    ///
-    /// Use `min_delta_secs = 0` for monotonic-only validation, or the block interval
-    /// for strict spacing.
+    /// Low-level explicit minimum-gap check retained for API compatibility.
     pub fn validate_timestamp_with_min_delta(
         &self,
         previous_timestamp: u64,

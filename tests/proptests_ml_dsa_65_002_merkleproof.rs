@@ -29,7 +29,7 @@ fn vec64s_to_arrays(items: &[Vec<u8>]) -> Vec<[u8; 64]> {
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]

@@ -43,6 +43,12 @@ fn sample_tx(
         sender: sender.map(ToOwned::to_owned),
         receiver: receiver.map(ToOwned::to_owned),
         amount,
+        public_key: None,
+        signature: None,
+        authorization_version: None,
+        genesis_hash: None,
+        sequence: None,
+        timestamp: None,
     }
 }
 

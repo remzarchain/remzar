@@ -1,8 +1,8 @@
 //! p2p_002_sync_handlers
 
 use super::p2p_001_sync_builders::{
-    MAX_MULTIADDR_BYTES, MAX_RETRIES, P2pSync, RemzarHashBytes, ZERO_HASH_64,
-    exceeds_consensus_cap, log_consensus_drop, usize_to_u64_saturating,
+    MAX_MULTIADDR_BYTES, MAX_RETRIES, MAX_RUNTIME_PEER_SIDE_TABLES, P2pSync, RemzarHashBytes,
+    ZERO_HASH_64, exceeds_consensus_cap, log_consensus_drop, usize_to_u64_saturating,
 };
 use crate::blockchain::block_002_blocks::Block;
 use crate::blockchain::blockchain_001_builder::BlockchainBuilder;
@@ -14,6 +14,7 @@ use crate::reorganization::reorg_001_block_index::ReorgBlockIndex;
 use crate::reorganization::reorg_002_chain_view::ReorgChainView;
 use crate::reorganization::reorg_004_batch_index::ReorgBatchIndex;
 use crate::reorganization::reorg_005_fork_choice::ForkAction;
+use crate::reorganization::reorg_006_manager::REORG_MISSING_BATCH_CONTEXT;
 use crate::reorganization::reorg_007_branch_hydration::HydrationReason;
 use crate::storage::rocksdb_006_manager_ext::{ForkBlockMeta, ForkBlockStatus};
 use crate::utility::alpha_001_global_configuration::GlobalConfiguration;
@@ -23,7 +24,7 @@ use libp2p::{Multiaddr, PeerId, request_response::OutboundRequestId, swarm::Swar
 use std::{
     collections::HashSet,
     panic::{AssertUnwindSafe, catch_unwind},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub(super) struct BatchTxResponseContext {
@@ -37,8 +38,11 @@ pub(super) struct BatchTxResponseContext {
 Live sync-handler guardrails
 ───────────────────────────────────────────────────────────── */
 
-/// Limit how much branch-hydration work one swarm tick can issue.
+/// Limit how much branch-hydration work one driver invocation can inspect or issue.
 const MAX_HYDRATION_REQUESTS_PER_TICK: usize = 8;
+
+/// Bound outstanding hydration sends across repeated swarm events.
+const MAX_HYDRATION_IN_FLIGHT: usize = 8;
 
 /// Bound retry peer scans over the gossip peer set.
 const MAX_RETRY_PEER_SCAN: usize = 128;
@@ -60,6 +64,90 @@ impl P2pSync {
             .unwrap_or(false)
     }
 
+    /// Returns false when the actual parent is unavailable. Metadata alone is
+    /// not parent evidence. No wall-clock freshness rule applies to downloaded history.
+    fn validate_sync_parent_context(&self, block: &Block) -> Result<bool, ErrorDetection> {
+        block.validate_structural()?;
+        if block.metadata.index == 0 {
+            if block.metadata.previous_hash != ZERO_HASH_64 {
+                return Err(ErrorDetection::ValidationError {
+                    message: "Genesis sync candidate has a nonzero parent hash".into(),
+                    tx_id: None,
+                });
+            }
+            return Ok(true);
+        }
+
+        if block.metadata.previous_hash == ZERO_HASH_64 {
+            return Err(ErrorDetection::ValidationError {
+                message: "Non-genesis sync candidate has a zero parent hash".into(),
+                tx_id: None,
+            });
+        }
+
+        let parent = match self.db.get_block_by_hash(&block.metadata.previous_hash) {
+            Some(parent) => Some(parent),
+            None => {
+                // Legacy canonical storage may lack the hash index. Only accept
+                // its height lookup when it resolves the exact requested hash.
+                self.db
+                    .get_block_by_index(block.metadata.index.saturating_sub(1))?
+                    .filter(|parent| parent.block_hash == block.metadata.previous_hash)
+            }
+        };
+        let Some(parent) = parent else {
+            return Ok(false);
+        };
+
+        block.validate_with_parent(&parent)?;
+        Ok(true)
+    }
+
+    /// Gate block and batch ingestion before canonical effects or fork choice.
+    fn validate_sync_parent_or_defer(
+        &mut self,
+        swarm: &mut Swarm<RemzarBehaviour>,
+        origin_peer: PeerId,
+        block: &Block,
+        retries_left: u8,
+        miner: &mut Option<&mut BlockchainBuilder>,
+    ) -> bool {
+        match self.validate_sync_parent_context(block) {
+            Ok(true) => true,
+            Ok(false) => {
+                // Preserve the candidate only as an orphan. Reorg preflight must
+                // revalidate its branch when hydration supplies the missing parent.
+                if let Err(error) = self.persist_sync_block_into_reorg_graph(block) {
+                    tracing::warn!("Failed to stage sync orphan: {:?}", error);
+                }
+                self.remember_reorg_tip(origin_peer, block.metadata.index, block.block_hash);
+                self.preserve_missing_block_sync_target(block.metadata.index);
+                self.queue_branch_hydration(origin_peer, block, retries_left);
+                self.drive_branch_hydration_requests(swarm);
+                self.syncing = true;
+                self.has_synced = false;
+                self.publish_runtime_proposal_safety_to_miner(
+                    miner,
+                    true,
+                    Some("actual parent required before sync acceptance".to_string()),
+                );
+                false
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "Sync parent/timestamp validation failed at height {}: {:?}",
+                    block.metadata.index,
+                    error
+                );
+                // This validation ran before canonical mutation; reject this candidate.
+                self.pending_reorg_tips.remove(&block.block_hash);
+                self.retry_block_if_possible(origin_peer, block.metadata.index, retries_left);
+                self.update_sync_state();
+                false
+            }
+        }
+    }
+
     fn has_reorg_parent_meta(&self, block: &Block) -> bool {
         if block.metadata.index == 0 || block.metadata.previous_hash == ZERO_HASH_64 {
             return true;
@@ -76,15 +164,6 @@ impl P2pSync {
         let has_block = block_index.has_block(hash);
         let has_meta = block_index.has_meta(hash).unwrap_or(false);
         has_block && has_meta
-    }
-
-    fn has_reorg_batch_for_block_hash(&self, hash: &RemzarHashBytes) -> bool {
-        let batch_index = ReorgBatchIndex::new(std::sync::Arc::clone(&self.db));
-        batch_index
-            .get_batch_by_block_hash(hash)
-            .ok()
-            .flatten()
-            .is_some()
     }
 
     fn block_for_batch_response(
@@ -159,7 +238,12 @@ impl P2pSync {
         applied_height: u64,
     ) {
         if retries_left > 0 && (expected_block_hash.is_some() || idx > applied_height) {
-            self.push_batch_retry(origin_peer, idx, retries_left.saturating_sub(1));
+            self.push_batch_retry(
+                origin_peer,
+                idx,
+                expected_block_hash,
+                retries_left.saturating_sub(1),
+            );
         }
     }
 
@@ -207,7 +291,9 @@ impl P2pSync {
     }
 
     fn branch_hydration_active(&self) -> bool {
-        self.branch_hydration.tracked_len() > 0 || self.branch_hydration.inflight_len() > 0
+        !self.pending_reorg_tips.is_empty()
+            || self.branch_hydration.tracked_len() > 0
+            || self.branch_hydration.inflight_len() > 0
     }
 
     fn publish_runtime_proposal_safety_to_miner(
@@ -288,6 +374,61 @@ impl P2pSync {
         self.update_sync_state();
     }
 
+    /// Queue complete replacement-batch hydration using the manager's validated
+    /// plan. Retain the original tip separately from each requested batch.
+    fn queue_missing_reorg_batches(
+        &mut self,
+        peer: PeerId,
+        block: &Block,
+        retries_left: u8,
+    ) -> Result<(), ErrorDetection> {
+        if let ForkAction::Reorg(plan) = self.reorg_manager.fork_engine().on_new_block(block)? {
+            let missing = self.reorg_manager.missing_reorg_batches(&plan)?;
+            for (height, hash) in missing {
+                self.push_batch_retry(peer, height, Some(hash), retries_left);
+            }
+        }
+        Ok(())
+    }
+
+    /// Run from the swarm's recovery tick and after successful batch hydration.
+    /// Keeping the tip hash lets an ancestor batch resume the original fork plan.
+    /// Work is bounded and paced; disconnects retain the tip for another peer.
+    pub(super) fn drive_pending_reorg_recovery(
+        &mut self,
+        swarm: &mut Swarm<RemzarBehaviour>,
+        miner: &mut Option<&mut BlockchainBuilder>,
+    ) {
+        let now = Instant::now();
+        let mut due: Vec<_> = self
+            .pending_reorg_tips
+            .iter()
+            .filter(|(_, pending)| pending.next_attempt_at <= now)
+            .map(|(hash, pending)| (*hash, pending.clone()))
+            .collect();
+        due.sort_by_key(|(hash, pending)| (pending.next_attempt_at, *hash));
+        for (hash, pending) in due.into_iter().take(MAX_HYDRATION_REQUESTS_PER_TICK) {
+            if let Some(entry) = self.pending_reorg_tips.get_mut(&hash) {
+                entry.next_attempt_at = now.checked_add(Duration::from_secs(2)).unwrap_or(now);
+            }
+            let Some(peer) = self.pick_ready_hydration_peer(swarm, pending.peer) else {
+                continue;
+            };
+            let Some(block) = self.db.get_block_by_hash(&hash) else {
+                self.queue_branch_hydration_by_hash(
+                    peer,
+                    hash,
+                    Some(pending.height),
+                    HydrationReason::ForkChoiceNeedMoreData,
+                    "retained competing tip block missing",
+                );
+                continue;
+            };
+            self.handle_competing_block_with_reorg_manager(swarm, peer, &block, MAX_RETRIES, miner);
+        }
+        self.drive_branch_hydration_requests(swarm);
+    }
+
     fn handle_competing_block_with_reorg_manager(
         &mut self,
         swarm: &mut Swarm<RemzarBehaviour>,
@@ -296,25 +437,19 @@ impl P2pSync {
         retries_left: u8,
         miner: &mut Option<&mut BlockchainBuilder>,
     ) {
+        if !self.remember_reorg_tip(origin_peer, block.metadata.index, block.block_hash) {
+            return;
+        }
+        if let Some(pending) = self.pending_reorg_tips.get_mut(&block.block_hash) {
+            let now = Instant::now();
+            pending.next_attempt_at = now.checked_add(Duration::from_secs(2)).unwrap_or(now);
+        }
         self.publish_runtime_proposal_safety_to_miner(
             miner,
             true,
-            Some("competing branch handling in progress".to_string()),
+            Some("competing branch recovery in progress".to_string()),
         );
-
-        if !self.has_reorg_batch_for_block_hash(&block.block_hash) {
-            let issued = self.issue_batch_request_by_hash_if_absent(
-                swarm,
-                origin_peer,
-                block.metadata.index,
-                block.block_hash,
-                retries_left,
-            );
-
-            let _ = issued;
-
-            self.syncing = true;
-            self.update_sync_state();
+        if !self.validate_sync_parent_or_defer(swarm, origin_peer, block, retries_left, miner) {
             return;
         }
 
@@ -323,29 +458,26 @@ impl P2pSync {
             .handle_new_block(block, &mut self.chain, miner.as_deref_mut())
         {
             Ok(ForkAction::Stay) => {
-                self.syncing = true;
+                self.pending_reorg_tips.remove(&block.block_hash);
                 self.refresh_sync_tracking_from_canonical_view();
-                self.note_miner_validator_state_aligned_to_current_tip(miner);
                 self.publish_runtime_proposal_safety_to_miner(
                     miner,
                     !self.has_synced || self.syncing,
-                    Some(
-                        "competing block evaluated; canonical tip unchanged during recovery"
-                            .to_string(),
-                    ),
+                    Some("competing branch evaluated; canonical tip unchanged".to_string()),
                 );
                 self.maybe_reset_miner_proposal_safety(miner);
             }
-            Ok(ForkAction::Reorg(_plan)) => {
-                self.syncing = true;
+            Ok(ForkAction::Reorg(_)) => {
+                self.pending_reorg_tips.remove(&block.block_hash);
                 self.refresh_sync_tracking_from_canonical_view();
-                self.note_miner_validator_state_aligned_to_current_tip(miner);
+                // Only a manager call with a builder rebuilt that builder's validators.
+                if miner.is_some() {
+                    self.note_miner_validator_state_aligned_to_current_tip(miner);
+                }
                 self.publish_runtime_proposal_safety_to_miner(
                     miner,
                     !self.has_synced || self.syncing,
-                    Some(
-                        "reorg applied from competing branch; validator state rebuilt before proposal resume".to_string(),
-                    ),
+                    Some("reorg completed; checking remaining recovery work".to_string()),
                 );
                 self.maybe_reset_miner_proposal_safety(miner);
                 self.request_next_block(swarm, origin_peer);
@@ -354,36 +486,55 @@ impl P2pSync {
                 missing_hash,
                 context,
             }) => {
-                self.queue_branch_hydration_by_hash(
-                    origin_peer,
-                    missing_hash,
-                    block.metadata.index.checked_sub(1),
-                    HydrationReason::ForkChoiceNeedMoreData,
-                    context,
-                );
-                self.branch_hydration
-                    .note_child_waiting_on_parent(missing_hash, block.block_hash);
-                self.drive_branch_hydration_requests(swarm);
-                self.syncing = true;
+                if context == REORG_MISSING_BATCH_CONTEXT {
+                    if let Err(error) =
+                        self.queue_missing_reorg_batches(origin_peer, block, retries_left)
+                    {
+                        tracing::warn!(
+                            "[REORG][BATCH_PREFLIGHT_FAILED] tip={} hash={} error={:?}",
+                            block.metadata.index,
+                            hex::encode(block.block_hash),
+                            error,
+                        );
+                    }
+                } else {
+                    self.queue_branch_hydration_by_hash(
+                        origin_peer,
+                        missing_hash,
+                        block.metadata.index.checked_sub(1),
+                        HydrationReason::ForkChoiceNeedMoreData,
+                        context,
+                    );
+                    self.branch_hydration
+                        .note_child_waiting_on_parent(missing_hash, block.block_hash);
+                    self.drive_branch_hydration_requests(swarm);
+                }
                 self.refresh_sync_tracking_from_canonical_view();
                 self.publish_runtime_proposal_safety_to_miner(
                     miner,
                     true,
-                    Some("branch hydration required before fork choice can complete".to_string()),
+                    Some("replacement branch data required before reorg".to_string()),
                 );
             }
-            Err(_e) => {
-                self.queue_branch_hydration(origin_peer, block, retries_left);
-                self.drive_branch_hydration_requests(swarm);
-                self.syncing = true;
+            Err(error) => {
+                // Do not turn every validation/storage error into header hydration.
+                // Retain the tip and block minting; retries are paced for diagnostics.
+                tracing::warn!(
+                    "[REORG][RECOVERY_FAILED] tip={} hash={} error={:?}",
+                    block.metadata.index,
+                    hex::encode(block.block_hash),
+                    error,
+                );
+                if let Some(pending) = self.pending_reorg_tips.get_mut(&block.block_hash) {
+                    let now = Instant::now();
+                    pending.next_attempt_at =
+                        now.checked_add(Duration::from_secs(30)).unwrap_or(now);
+                }
                 self.refresh_sync_tracking_from_canonical_view();
                 self.publish_runtime_proposal_safety_to_miner(
                     miner,
                     true,
-                    Some(
-                        "hydration retry queued after competing-branch reorg-manager failure"
-                            .to_string(),
-                    ),
+                    Some("reorg failed; see recovery error".to_string()),
                 );
             }
         }
@@ -433,17 +584,44 @@ impl P2pSync {
         );
     }
 
+    /// Prefer the assigned peer, then scan the bounded PQ-ready peer table.
+    /// Gossip mesh membership is not required for a direct block request.
+    fn pick_ready_hydration_peer(
+        &self,
+        swarm: &Swarm<RemzarBehaviour>,
+        preferred_peer: PeerId,
+    ) -> Option<PeerId> {
+        if swarm.is_connected(&preferred_peer) && self.is_pq_ready(&preferred_peer) {
+            return Some(preferred_peer);
+        }
+
+        self.pq_ready_peers
+            .iter()
+            .take(MAX_RUNTIME_PEER_SIDE_TABLES)
+            .copied()
+            .find(|peer| swarm.is_connected(peer) && self.is_pq_ready(peer))
+    }
+
     pub(super) fn drive_branch_hydration_requests(&mut self, swarm: &mut Swarm<RemzarBehaviour>) {
-        for _ in 0..MAX_HYDRATION_REQUESTS_PER_TICK {
-            let Some((peer, hash)) = self.branch_hydration.next_request() else {
+        let available_slots =
+            MAX_HYDRATION_IN_FLIGHT.saturating_sub(self.branch_hydration.inflight_len());
+        let work_budget = MAX_HYDRATION_REQUESTS_PER_TICK.min(available_slots);
+
+        for _ in 0..work_budget {
+            let Some((assigned_peer, hash)) = self.branch_hydration.next_request() else {
                 break;
             };
 
-            if !swarm.is_connected(&peer) {
+            let Some(peer) = self.pick_ready_hydration_peer(swarm, assigned_peer) else {
+                // No send took place: preserve the hash and retry budget, and
+                // pace reconsideration using the hydration queue's cooldown.
+                _ = self.branch_hydration.defer_request(&hash);
                 continue;
-            }
+            };
 
-            if !self.is_pq_ready(&peer) {
+            // Record the actual recipient before sending so disconnect and
+            // response handling remain associated with the correct peer.
+            if !self.branch_hydration.reassign_request(&hash, peer) {
                 continue;
             }
 
@@ -477,17 +655,19 @@ impl P2pSync {
     fn persist_sync_block_into_reorg_graph(&self, block: &Block) -> Result<(), ErrorDetection> {
         let block_index = ReorgBlockIndex::new(std::sync::Arc::clone(&self.db));
 
-        let (cumulative_score, status) = match block_index
-            .get_meta(&block.metadata.previous_hash)?
-        {
-            Some(parent_meta) => (
-                parent_meta.cumulative_score.saturating_add(1),
-                ForkBlockStatus::Validated,
-            ),
-            None if block.metadata.index == 0 || block.metadata.previous_hash == ZERO_HASH_64 => {
-                (0u128, ForkBlockStatus::Validated)
+        let parent_validated = self.validate_sync_parent_context(block)?;
+        let (cumulative_score, status) = if block.metadata.index == 0 {
+            (0u128, ForkBlockStatus::Validated)
+        } else if parent_validated {
+            match block_index.get_meta(&block.metadata.previous_hash)? {
+                Some(parent_meta) => (
+                    parent_meta.cumulative_score.saturating_add(1),
+                    ForkBlockStatus::Validated,
+                ),
+                None => (u128::from(block.metadata.index), ForkBlockStatus::Orphan),
             }
-            None => (block.metadata.index as u128, ForkBlockStatus::Orphan),
+        } else {
+            (u128::from(block.metadata.index), ForkBlockStatus::Orphan)
         };
 
         let received_at_unix_secs = TimePolicy::now_unix_secs_runtime()?;
@@ -507,10 +687,19 @@ impl P2pSync {
         &self,
         header: &Block,
         batch_bytes: &[u8],
+        canonical_mode: bool,
     ) -> Result<(), ErrorDetection> {
         let block_index = ReorgBlockIndex::new(std::sync::Arc::clone(&self.db));
         let chain_view = ReorgChainView::new(std::sync::Arc::clone(&self.db));
         let batch_index = ReorgBatchIndex::new(std::sync::Arc::clone(&self.db));
+
+        if !self.validate_sync_parent_context(header)? {
+            return Err(ErrorDetection::ValidationError {
+                message: "Cannot persist sync batch views before the actual parent is available"
+                    .into(),
+                tx_id: None,
+            });
+        }
 
         batch_index.put_batch_by_block_hash(&header.block_hash, batch_bytes)?;
 
@@ -523,12 +712,12 @@ impl P2pSync {
             None => header.metadata.index == 0 || header.metadata.previous_hash == ZERO_HASH_64,
         };
 
-        if extends_old_canonical_tip {
+        if canonical_mode && extends_old_canonical_tip {
             chain_view.set_hash_at_height(header.metadata.index, &header.block_hash)?;
             block_index.mark_canonical(&header.block_hash)?;
             chain_view.set_tip(&header.block_hash, header.metadata.index)?;
             batch_index.set_canonical_batch_at_height(header.metadata.index, batch_bytes)?;
-        } else {
+        } else if !self.is_same_canonical_block(header) {
             block_index.mark_side_branch(&header.block_hash)?;
         }
 
@@ -565,7 +754,7 @@ impl P2pSync {
                     let applied = self.db.get_addr_index_height().unwrap_or(0);
                     if retries_left > 0 && (expected_block_hash.is_some() || idx > applied) {
                         let next_retries = retries_left.saturating_sub(1);
-                        self.push_batch_retry(origin_peer, idx, next_retries);
+                        self.push_batch_retry(origin_peer, idx, expected_block_hash, next_retries);
                     }
                     return;
                 }
@@ -588,7 +777,12 @@ impl P2pSync {
                         let applied = self.db.get_addr_index_height().unwrap_or(0);
                         if retries_left > 0 && (expected_block_hash.is_some() || idx > applied) {
                             let next_retries = retries_left.saturating_sub(1);
-                            self.push_batch_retry(origin_peer, idx, next_retries);
+                            self.push_batch_retry(
+                                origin_peer,
+                                idx,
+                                expected_block_hash,
+                                next_retries,
+                            );
                         }
                         return;
                     }
@@ -604,10 +798,43 @@ impl P2pSync {
                 let header = match self.block_for_batch_response(idx, expected_block_hash) {
                     Some(b) => b,
                     None => {
-                        self.syncing = false;
+                        tracing::warn!(
+                            "[SYNC][BATCH] missing header at height {} hash={:?}",
+                            idx,
+                            expected_block_hash
+                        );
+                        self.syncing = true;
+                        self.has_synced = false;
+                        if let Some(hash) = expected_block_hash {
+                            self.queue_branch_hydration_by_hash(
+                                origin_peer,
+                                hash,
+                                Some(idx),
+                                HydrationReason::ForkChoiceNeedMoreData,
+                                "batch response header missing",
+                            );
+                            self.drive_branch_hydration_requests(swarm);
+                        }
+                        self.retry_batch_if_possible(
+                            origin_peer,
+                            idx,
+                            retries_left,
+                            expected_block_hash,
+                            applied,
+                        );
                         return;
                     }
                 };
+
+                if !self.validate_sync_parent_or_defer(
+                    swarm,
+                    origin_peer,
+                    &header,
+                    retries_left,
+                    &mut miner,
+                ) {
+                    return;
+                }
 
                 let batch = match catch_unwind(AssertUnwindSafe(|| {
                     TransactionBatch::deserialize(&batch_bytes)
@@ -642,7 +869,11 @@ impl P2pSync {
                         }
                     };
 
-                if header.metadata.merkle_root != computed_root {
+                if header.metadata.index != idx
+                    || expected_block_hash.is_some_and(|hash| hash != header.block_hash)
+                    || batch.index != idx
+                    || header.metadata.merkle_root != computed_root
+                {
                     self.last_resort
                         .report_misbehavior(Instant::now(), origin_peer, 25);
 
@@ -655,7 +886,7 @@ impl P2pSync {
 
                     if retries_left > 0 && (expected_block_hash.is_some() || idx > applied) {
                         let next_retries = retries_left.saturating_sub(1);
-                        self.push_batch_retry(origin_peer, idx, next_retries);
+                        self.push_batch_retry(origin_peer, idx, expected_block_hash, next_retries);
                     }
                     return;
                 }
@@ -663,10 +894,28 @@ impl P2pSync {
                 // Canonical straight-line sync:
                 // apply directly to the live chain, then persist both canonical and hash-keyed views.
                 if canonical_mode {
+                    if idx > applied
+                        && self
+                            .chain
+                            .validate_batch_against_state(
+                                &batch,
+                                header.block_hash,
+                                header.metadata.previous_hash,
+                            )
+                            .is_err()
+                    {
+                        self.report_malformed_response(origin_peer, MALFORMED_RESPONSE_BADNESS);
+                        return;
+                    }
                     if let Err(_e) = self.db.store_batch_bytes(idx, &batch_bytes) {
                         if retries_left > 0 && idx > applied {
                             let next_retries = retries_left.saturating_sub(1);
-                            self.push_batch_retry(origin_peer, idx, next_retries);
+                            self.push_batch_retry(
+                                origin_peer,
+                                idx,
+                                expected_block_hash,
+                                next_retries,
+                            );
                         }
                         return;
                     }
@@ -674,7 +923,12 @@ impl P2pSync {
                     if let Err(_e) = self.chain.apply_batch(&batch) {
                         if retries_left > 0 && idx > applied {
                             let next_retries = retries_left.saturating_sub(1);
-                            self.push_batch_retry(origin_peer, idx, next_retries);
+                            self.push_batch_retry(
+                                origin_peer,
+                                idx,
+                                expected_block_hash,
+                                next_retries,
+                            );
                         }
                         return;
                     }
@@ -682,7 +936,12 @@ impl P2pSync {
                     if let Err(_e) = self.chain.commit() {
                         if retries_left > 0 && idx > applied {
                             let next_retries = retries_left.saturating_sub(1);
-                            self.push_batch_retry(origin_peer, idx, next_retries);
+                            self.push_batch_retry(
+                                origin_peer,
+                                idx,
+                                expected_block_hash,
+                                next_retries,
+                            );
                         }
                         return;
                     }
@@ -702,7 +961,8 @@ impl P2pSync {
 
                     if let Err(_e) = self.mempool.remove_transactions_in_batch(&batch) {}
 
-                    if let Err(_e) = self.persist_sync_batch_into_reorg_graph(&header, &batch_bytes)
+                    if let Err(_e) =
+                        self.persist_sync_batch_into_reorg_graph(&header, &batch_bytes, true)
                     {
                     }
 
@@ -730,13 +990,28 @@ impl P2pSync {
                             missing_hash,
                             context,
                         }) => {
-                            self.queue_branch_hydration_by_hash(
+                            self.remember_reorg_tip(
                                 origin_peer,
-                                missing_hash,
-                                idx.checked_sub(1),
-                                HydrationReason::ForkChoiceNeedMoreData,
-                                context,
+                                header.metadata.index,
+                                header.block_hash,
                             );
+                            if context == REORG_MISSING_BATCH_CONTEXT {
+                                if let Err(error) = self.queue_missing_reorg_batches(
+                                    origin_peer,
+                                    &header,
+                                    retries_left,
+                                ) {
+                                    tracing::warn!("[REORG][BATCH_PREFLIGHT_FAILED] {:?}", error);
+                                }
+                            } else {
+                                self.queue_branch_hydration_by_hash(
+                                    origin_peer,
+                                    missing_hash,
+                                    idx.checked_sub(1),
+                                    HydrationReason::ForkChoiceNeedMoreData,
+                                    context,
+                                );
+                            }
                             self.drive_branch_hydration_requests(swarm);
                             self.publish_runtime_proposal_safety_to_miner(
                                 &mut miner,
@@ -746,7 +1021,18 @@ impl P2pSync {
                                 ),
                             );
                         }
-                        Err(_e) => {}
+                        Err(error) => {
+                            tracing::warn!(
+                                "[REORG][CANONICAL_SYNC_FAILED] height={} error={:?}",
+                                idx,
+                                error
+                            );
+                            self.remember_reorg_tip(
+                                origin_peer,
+                                header.metadata.index,
+                                header.block_hash,
+                            );
+                        }
                     }
 
                     self.update_sync_state();
@@ -762,10 +1048,18 @@ impl P2pSync {
 
                 // Competing-branch batch-by-hash hydration:
                 // do NOT apply directly to the live canonical chain here.
-                if let Err(_e) = self.persist_sync_batch_into_reorg_graph(&header, &batch_bytes) {
+                if let Err(error) =
+                    self.persist_sync_batch_into_reorg_graph(&header, &batch_bytes, false)
+                {
+                    tracing::warn!(
+                        "[REORG][BATCH_STORE_FAILED] height={} hash={} error={:?}",
+                        idx,
+                        hex::encode(header.block_hash),
+                        error,
+                    );
                     if retries_left > 0 {
                         let next_retries = retries_left.saturating_sub(1);
-                        self.push_batch_retry(origin_peer, idx, next_retries);
+                        self.push_batch_retry(origin_peer, idx, expected_block_hash, next_retries);
                     }
                     return;
                 }
@@ -777,17 +1071,28 @@ impl P2pSync {
                     retries_left,
                     &mut miner,
                 );
+                self.drive_pending_reorg_recovery(swarm, &mut miner);
             }
 
             BlockTxResponse::NotFound => {
                 let applied = self.db.get_addr_index_height().unwrap_or(0);
                 if retries_left > 0 && (expected_block_hash.is_some() || idx > applied) {
                     let next_retries = retries_left.saturating_sub(1);
-                    self.push_batch_retry(origin_peer, idx, next_retries);
+                    self.push_batch_retry(origin_peer, idx, expected_block_hash, next_retries);
                 }
             }
 
-            _ => {}
+            _ => {
+                self.report_malformed_response(origin_peer, MALFORMED_RESPONSE_BADNESS);
+                let applied = self.db.get_addr_index_height().unwrap_or(0);
+                self.retry_batch_if_possible(
+                    origin_peer,
+                    idx,
+                    retries_left,
+                    expected_block_hash,
+                    applied,
+                );
+            }
         }
 
         self.update_sync_state();
@@ -911,7 +1216,7 @@ impl P2pSync {
                         _ => {}
                     }
 
-                    match catch_unwind(AssertUnwindSafe(|| block.validate(Some(0)))) {
+                    match catch_unwind(AssertUnwindSafe(|| block.validate_structural())) {
                         Ok(Ok(())) => {}
                         Ok(Err(_)) | Err(_) => {
                             self.report_malformed_response(origin_peer, MALFORMED_RESPONSE_BADNESS);
@@ -970,7 +1275,7 @@ impl P2pSync {
                     return;
                 }
 
-                match catch_unwind(AssertUnwindSafe(|| block.validate(None))) {
+                match catch_unwind(AssertUnwindSafe(|| block.validate_structural())) {
                     Ok(Ok(())) => {}
                     Ok(Err(_)) | Err(_) => {
                         self.report_malformed_response(origin_peer, 25);
@@ -979,7 +1284,21 @@ impl P2pSync {
                     }
                 }
 
-                drop(self.persist_sync_block_into_reorg_graph(&block));
+                if !self.validate_sync_parent_or_defer(
+                    swarm,
+                    origin_peer,
+                    &block,
+                    retries_left,
+                    &mut miner,
+                ) {
+                    return;
+                }
+
+                if let Err(error) = self.persist_sync_block_into_reorg_graph(&block) {
+                    tracing::warn!("Failed to persist validated sync candidate: {:?}", error);
+                    self.retry_block_if_possible(origin_peer, idx, retries_left);
+                    return;
+                }
 
                 let expected_idx = self.last_synced_index.unwrap_or(0).saturating_add(1);
                 let expected_prev = match self.expected_prev() {
@@ -1132,15 +1451,34 @@ impl P2pSync {
             }
         };
 
+        if !self
+            .validate_sync_parent_context(&block)
+            .map_err(|error| format!("Fork parent/timestamp validation failed: {error:?}"))?
+        {
+            if let Some(peer) = self.pick_known_hydration_peer() {
+                self.remember_reorg_tip(peer, block.metadata.index, block.block_hash);
+                self.queue_branch_hydration(peer, &block, MAX_RETRIES);
+                self.preserve_missing_block_sync_target(block.metadata.index);
+                self.syncing = true;
+                self.has_synced = false;
+                return Ok(());
+            }
+            return Err(
+                "Fork deferred: actual parent missing and no hydration peer available".into(),
+            );
+        }
+
         match self
             .reorg_manager
             .handle_new_block(&block, &mut self.chain, None)
         {
             Ok(ForkAction::Stay) => {
+                self.pending_reorg_tips.remove(&block.block_hash);
                 self.refresh_sync_tracking_from_canonical_view();
                 Ok(())
             }
             Ok(ForkAction::Reorg(_plan)) => {
+                self.pending_reorg_tips.remove(&block.block_hash);
                 self.refresh_sync_tracking_from_canonical_view();
                 Ok(())
             }
@@ -1149,8 +1487,18 @@ impl P2pSync {
                 context,
             }) => {
                 let Some(peer) = self.pick_known_hydration_peer() else {
-                    return Ok(());
+                    return Err(
+                        "Fork deferred: missing branch data and no hydration peer available".into(),
+                    );
                 };
+                if !self.remember_reorg_tip(peer, block.metadata.index, block.block_hash) {
+                    return Err("Fork recovery tracking capacity or identity error".into());
+                }
+                if context == REORG_MISSING_BATCH_CONTEXT {
+                    self.queue_missing_reorg_batches(peer, &block, MAX_RETRIES)
+                        .map_err(|error| format!("Reorg batch preflight failed: {error:?}"))?;
+                    return Ok(());
+                }
 
                 self.queue_branch_hydration_by_hash(
                     peer,
@@ -1211,8 +1559,15 @@ impl P2pSync {
         let _ = enqueued;
     }
 
-    pub(super) fn push_batch_retry(&mut self, peer: PeerId, idx: u64, retries_left: u8) {
-        let enqueued = self.enqueue_batch_retry_if_absent(peer, idx, retries_left);
+    pub(super) fn push_batch_retry(
+        &mut self,
+        peer: PeerId,
+        idx: u64,
+        expected_block_hash: Option<RemzarHashBytes>,
+        retries_left: u8,
+    ) {
+        let enqueued =
+            self.enqueue_batch_retry_if_absent(peer, idx, expected_block_hash, retries_left);
 
         let _ = enqueued;
     }
@@ -1293,7 +1648,7 @@ impl P2pSync {
                         });
 
                     if let Some(p) = retry_peer {
-                        self.push_batch_retry(p, req.idx, next_retries);
+                        self.push_batch_retry(p, req.idx, req.expected_block_hash, next_retries);
                     }
                 }
             }

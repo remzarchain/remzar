@@ -110,10 +110,11 @@ impl Block {
         })
     }
 
-    /// Consensus-safe storage encoding:
+    /// Storage encoding after structural/hash validation.
+    /// Encoding does not authorize canonical acceptance without parent context.
     pub fn serialize_for_storage(&self) -> Result<Vec<u8>, ErrorDetection> {
         // Deterministic sanity checks before emitting bytes. No local wall clock.
-        self.validate(None)?;
+        self.validate_structural()?;
 
         let buf = to_allocvec(self).map_err(|e| ErrorDetection::SerializationError {
             details: format!("Serialize block: {e}"),
@@ -239,18 +240,10 @@ impl Block {
     }
 
     // ───────────────────────── validation ───────────────────────────
-    /// Deterministic block validation.
-    pub fn validate(&self, prev_ts: Option<u64>) -> Result<(), ErrorDetection> {
-        // Deterministic checks first (no local time).
+    /// Deterministic structural and stored-hash checks without parent context.
+    pub fn validate_structural(&self) -> Result<(), ErrorDetection> {
         self.metadata.validate_structural()?;
-        self.metadata.validate_size()?; // header-size sanity
-
-        if let Some(previous_timestamp) = prev_ts
-            && self.metadata.index > 0
-        {
-            self.metadata.validate_timestamp(previous_timestamp)?;
-        }
-
+        self.metadata.validate_size()?;
         self.validate_miner_canonical()?;
         Self::validate_batch_key_bound(self.batch_key.as_deref(), "Block.batch_key")?;
         self.validate_block_hash_not_zero()?;
@@ -262,7 +255,18 @@ impl Block {
         Ok(())
     }
 
-    /// Strict parent-time validation helper.
+    /// Compatibility entry point with optional parent timestamp context.
+    pub fn validate(&self, prev_ts: Option<u64>) -> Result<(), ErrorDetection> {
+        self.validate_structural()?;
+        if let Some(previous_timestamp) = prev_ts
+            && self.metadata.index > 0
+        {
+            self.metadata.validate_timestamp(previous_timestamp)?;
+        }
+        Ok(())
+    }
+
+    /// Structural/hash checks plus the shared parent-timestamp ordering rule.
     pub fn validate_with_parent_timestamp(
         &self,
         previous_timestamp: u64,
@@ -270,9 +274,42 @@ impl Block {
         self.validate(Some(previous_timestamp))
     }
 
-    /// Runtime-only timestamp freshness check.
+    /// Validate a non-genesis block against its actual branch parent.
+    pub fn validate_with_parent(&self, parent: &Block) -> Result<(), ErrorDetection> {
+        if self.metadata.index == 0 {
+            return Err(validation_err(
+                "Genesis has no parent; use dedicated genesis validation",
+            ));
+        }
+
+        self.validate_structural()?;
+        parent.validate_structural()?;
+
+        let expected_height = parent.metadata.index.checked_add(1).ok_or_else(|| {
+            validation_err("Parent height overflow during contextual block validation")
+        })?;
+        if self.metadata.index != expected_height {
+            return Err(validation_err(format!(
+                "Block height mismatch: child={} expected={} parent={}",
+                self.metadata.index, expected_height, parent.metadata.index
+            )));
+        }
+
+        if self.metadata.previous_hash != parent.block_hash {
+            return Err(validation_err(format!(
+                "Parent hash mismatch at height {}: expected={} actual={}",
+                self.metadata.index,
+                hex::encode(self.metadata.previous_hash),
+                hex::encode(parent.block_hash)
+            )));
+        }
+
+        self.metadata.validate_timestamp(parent.metadata.timestamp)
+    }
+
+    /// Runtime-only freshness check; does not establish parent context.
     pub fn validate_against_now(&self, now: u64) -> Result<(), ErrorDetection> {
-        self.validate(None)?;
+        self.validate_structural()?;
         self.metadata.validate_against_now(now)
     }
 

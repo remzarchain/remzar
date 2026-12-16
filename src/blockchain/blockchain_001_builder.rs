@@ -25,14 +25,19 @@ use chrono::DateTime;
 use fips204::ml_dsa_65;
 use postcard::to_allocvec;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 type SigningKey = ml_dsa_65::PrivateKey;
+
+// Queued registrations omitted in favor of another registration for the same wallet.
+type RegistrationDuplicates = std::collections::BTreeMap<String, Vec<Vec<u8>>>;
 
 /// Entry-point builder that calls `BlockchainConsensus` and then assembles.
 pub struct BlockchainBuilder {
     db_manager: Arc<RockDBManager>,
     mempool: Arc<MemPool>,
     consensus: BlockchainConsensus,
+    tm: Arc<TimeManager>,
     detection: DetectionSystem,
     signing_key: Arc<SigningKey>,
 }
@@ -46,7 +51,9 @@ impl BlockchainBuilder {
         tm: Arc<TimeManager>,
         signing_key: Arc<SigningKey>,
     ) -> Result<Self, ErrorDetection> {
-        let consensus = BlockchainConsensus::new(db_manager.clone(), local_wallet, tm)?;
+        tm.cfg().validate()?;
+        let consensus =
+            BlockchainConsensus::new(db_manager.clone(), local_wallet, Arc::clone(&tm))?;
 
         let mut detection = DetectionSystem::new();
         _ = detection.add_participant(consensus.local_wallet());
@@ -55,6 +62,7 @@ impl BlockchainBuilder {
             db_manager,
             mempool,
             consensus,
+            tm,
             detection,
             signing_key,
         })
@@ -105,7 +113,7 @@ impl BlockchainBuilder {
             .update_participant_activity(self.consensus.local_wallet());
     }
 
-    /// Builder-side guard against re-including canonical registrations in system txs.
+    /// Allow due canonical renewals; reject premature or duplicate system registrations.
     fn reject_canonical_reregistration_system_txs(
         &self,
         system_kinds: &[TxKind],
@@ -115,6 +123,7 @@ impl BlockchainBuilder {
             return Ok(());
         }
 
+        let mut seen = std::collections::BTreeSet::new();
         for kind in system_kinds {
             if let TxKind::RegisterNode(RegisterNodeTx { wallet_address, .. }) = kind {
                 let wallet_str = std::str::from_utf8(wallet_address).map_err(|_| {
@@ -132,15 +141,15 @@ impl BlockchainBuilder {
                         tx_id: None,
                     })?;
 
-                let is_canonically_known = self
+                let due = self
                     .consensus
                     .validator_state()
-                    .is_canonically_known(&wallet_can)?;
+                    .registration_due_at(&wallet_can, next_index)?;
 
-                if is_canonically_known {
+                if !due || !seen.insert(wallet_can.clone()) {
                     return Err(ErrorDetection::ValidationError {
                         message: format!(
-                            "refusing to build block at height {}: attempted to include duplicate canonical RegisterNodeTx for wallet {}",
+                            "refusing to build block at height {}: attempted premature or duplicate system RegisterNodeTx for wallet {}",
                             next_index, wallet_can
                         ),
                         tx_id: None,
@@ -150,6 +159,75 @@ impl BlockchainBuilder {
         }
 
         Ok(())
+    }
+
+    fn registration_wallet(kind: &TxKind) -> Result<Option<String>, ErrorDetection> {
+        let TxKind::RegisterNode(reg) = kind else {
+            return Ok(None);
+        };
+        let wallet = std::str::from_utf8(&reg.wallet_address).map_err(|_| {
+            ErrorDetection::ValidationError {
+                message: "RegisterNodeTx wallet address is not valid UTF-8".into(),
+                tx_id: None,
+            }
+        })?;
+        crate::utility::helper::canon_wallet_id_checked(wallet).map(Some)
+    }
+
+    /// Prefer system registrations, then the first queued registration per wallet.
+    /// Only the in-memory candidate is changed; no queued transaction is deleted here.
+    fn deduplicate_candidate_registrations(
+        system_kinds: &[TxKind],
+        user_pairs: &mut Vec<(Vec<u8>, TxKind)>,
+    ) -> Result<RegistrationDuplicates, ErrorDetection> {
+        let mut seen = std::collections::BTreeSet::new();
+        for kind in system_kinds {
+            if let Some(wallet) = Self::registration_wallet(kind)? {
+                _ = seen.insert(wallet);
+            }
+        }
+        // Validate all identities before modifying the candidate selection.
+        let wallets = user_pairs
+            .iter()
+            .map(|(_, kind)| Self::registration_wallet(kind))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut duplicates = RegistrationDuplicates::new();
+        let original = std::mem::take(user_pairs);
+        for ((key, kind), wallet) in original.into_iter().zip(wallets) {
+            if let Some(wallet) = wallet
+                && !seen.insert(wallet.clone())
+            {
+                duplicates.entry(wallet).or_default().push(key);
+                continue;
+            }
+            user_pairs.push((key, kind));
+        }
+        Ok(duplicates)
+    }
+
+    /// Compute cleanup from the FINAL selection, after every size-limit retry.
+    /// If a queued registration was trimmed, its omitted siblings must remain queued.
+    fn candidate_mempool_cleanup_keys(
+        system_kinds: &[TxKind],
+        user_pairs: &[(Vec<u8>, TxKind)],
+        duplicates: &RegistrationDuplicates,
+    ) -> Result<Vec<Vec<u8>>, ErrorDetection> {
+        let mut included_wallets = std::collections::BTreeSet::new();
+        for kind in system_kinds
+            .iter()
+            .chain(user_pairs.iter().map(|(_, kind)| kind))
+        {
+            if let Some(wallet) = Self::registration_wallet(kind)? {
+                _ = included_wallets.insert(wallet);
+            }
+        }
+        let mut keys: Vec<Vec<u8>> = user_pairs.iter().map(|(key, _)| key.clone()).collect();
+        for wallet in included_wallets {
+            if let Some(redundant_keys) = duplicates.get(&wallet) {
+                keys.extend(redundant_keys.iter().cloned());
+            }
+        }
+        Ok(keys)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -171,17 +249,16 @@ impl BlockchainBuilder {
         }
 
         let current_tip = self.db_manager.get_tip_height()?;
-        let next_index = current_tip.saturating_add(1);
+        let next_index =
+            current_tip
+                .checked_add(1)
+                .ok_or_else(|| ErrorDetection::ValidationError {
+                    message: "cannot mint: canonical tip height overflow".into(),
+                    tx_id: None,
+                })?;
         let prev_hash: [u8; 64] = self.db_manager.get_latest_block_hash()?;
 
-        if next_index == 0 {
-            return Err(ErrorDetection::ValidationError {
-                message: "builder computed invalid next_index=0".into(),
-                tx_id: None,
-            });
-        }
-
-        if next_index > 0 && prev_hash == [0u8; 64] {
+        if prev_hash == [0u8; 64] {
             return Err(ErrorDetection::ValidationError {
                 message: format!(
                     "refusing to mint non-genesis block at height {} with zero prev_hash",
@@ -191,8 +268,6 @@ impl BlockchainBuilder {
             });
         }
 
-        let batch_timestamp = TimePolicy::now_unix_secs_runtime()?;
-
         tracing::debug!(
             "{} [BUILDER] preflight current_tip={} next_index={} local_wallet_present={}",
             Self::runtime_log_timestamp(),
@@ -201,10 +276,30 @@ impl BlockchainBuilder {
             !self.consensus.local_wallet().is_empty()
         );
 
-        // Canonical leader truth + local runtime mint suppression both flow through here.
-        self.consensus
-            .assert_can_build_block(next_index, prev_hash, bypass_leader)?;
+        // Sample the candidate timestamp only after puzzle preparation, using
+        // the exact timestamp authorized by the consensus mint gate.
+        let batch_timestamp =
+            self.consensus
+                .authorize_build_timestamp(next_index, prev_hash, bypass_leader)?;
 
+        let assembly_anchor = Instant::now();
+        let assembly_now = TimePolicy::now_unix_secs_runtime()?;
+        let assembly_end = self
+            .tm
+            .local_publication_end_unix(next_index, batch_timestamp)?;
+        let assembly_remaining_secs = self
+            .tm
+            .local_assembly_budget_secs(next_index, batch_timestamp, assembly_now)?
+            .ok_or_else(|| ErrorDetection::ValidationError {
+                message: "Insufficient time left to assemble the authorized candidate".into(),
+                tx_id: None,
+            })?;
+        let assembly_deadline = assembly_anchor
+            .checked_add(Duration::from_secs(assembly_remaining_secs))
+            .ok_or_else(|| ErrorDetection::ValidationError {
+                message: "Assembly monotonic deadline overflow".into(),
+                tx_id: None,
+            })?;
         let proposer = self.consensus.local_wallet().clone();
 
         let entries = self.mempool.fetch_transactions_for_block()?;
@@ -266,6 +361,8 @@ impl BlockchainBuilder {
         }
 
         self.reject_canonical_reregistration_system_txs(&system_kinds, next_index)?;
+        let registration_duplicates =
+            Self::deduplicate_candidate_registrations(&system_kinds, &mut kept_user_pairs)?;
 
         let max_block_size =
             Self::u64_to_usize(GlobalConfiguration::MAX_BLOCK_SIZE, "MAX_BLOCK_SIZE")?;
@@ -285,7 +382,7 @@ impl BlockchainBuilder {
             used = used.saturating_add(txkind_len(k)?);
         }
 
-        let remaining = tx_budget.saturating_sub(used);
+        let remaining_tx_bytes = tx_budget.saturating_sub(used);
 
         let mut user_sizes: Vec<usize> = Vec::with_capacity(kept_user_pairs.len());
         for (_k, v) in &kept_user_pairs {
@@ -297,7 +394,7 @@ impl BlockchainBuilder {
             user_total = user_total.saturating_add(*sz);
         }
 
-        while user_total > remaining {
+        while user_total > remaining_tx_bytes {
             let popped_pair = kept_user_pairs.pop();
             let popped_sz = user_sizes.pop();
             match (popped_pair, popped_sz) {
@@ -318,6 +415,7 @@ impl BlockchainBuilder {
             Vec<u8>,
             Vec<Vec<u8>>,
         ) = loop {
+            Self::check_assembly_deadline(assembly_deadline)?;
             let user_kinds: Vec<TxKind> = kept_user_pairs.iter().map(|(_k, v)| v.clone()).collect();
 
             if user_kinds.len().saturating_add(system_kinds.len()) > max_txs_per_block {
@@ -449,6 +547,7 @@ impl BlockchainBuilder {
                 .collect::<Result<_, _>>()?;
             let slice_refs: Vec<&[u8]> = slices.iter().map(Vec::as_slice).collect();
 
+            Self::check_assembly_deadline(assembly_deadline)?;
             let sig_vec = GuardianSignature::sign_batch(self.signing_key.as_ref(), &slice_refs)?;
             if sig_vec.len() != ml_dsa_65::SIG_LEN {
                 return Err(ErrorDetection::CryptographicError {
@@ -478,8 +577,11 @@ impl BlockchainBuilder {
                 self.detection.check_block_size(total_bytes)?;
                 _ = self.detection.update_participant_activity(&proposer);
 
-                let tx_keys_to_remove: Vec<Vec<u8>> =
-                    kept_user_pairs.iter().map(|(k, _)| k.clone()).collect();
+                let tx_keys_to_remove = Self::candidate_mempool_cleanup_keys(
+                    &system_kinds,
+                    &kept_user_pairs,
+                    &registration_duplicates,
+                )?;
 
                 tracing::debug!(
                     "{} [BUILDER] finalized candidate h={} proposer_local={} user_txs={} system_txs={} batch_key={} total_bytes={}",
@@ -512,7 +614,44 @@ impl BlockchainBuilder {
             });
         };
 
+        // Keep the finalized metadata tied to the authorization used for every
+        // batch assembly attempt. Never repair a stale candidate by retimestamping.
+        if block.metadata.timestamp != batch_timestamp {
+            return Err(ErrorDetection::ValidationError {
+                message: format!(
+                    "candidate timestamp differs from mint authorization: candidate={} authorized={}",
+                    block.metadata.timestamp, batch_timestamp
+                ),
+                tx_id: None,
+            });
+        }
+
+        // Resolve the actual canonical parent after assembly, before any writes.
+        // A missing or changed parent requires a fresh build on the current tip.
+        let parent = self
+            .db_manager
+            .get_block_by_index(current_tip)?
+            .ok_or_else(|| ErrorDetection::ValidationError {
+                message: format!("canonical parent missing at height {current_tip}"),
+                tx_id: None,
+            })?;
+        if parent.metadata.index != current_tip || parent.block_hash != prev_hash {
+            return Err(ErrorDetection::ValidationError {
+                message: format!(
+                    "canonical parent no longer matches captured mint context at height {current_tip}"
+                ),
+                tx_id: None,
+            });
+        }
+
+        // Validate parent linkage, shared timestamp order, stored-timestamp
+        // proposer authorization, and current local mint readiness. This also
+        // rejects a candidate whose assembly crossed a proposer round boundary.
+        self.consensus
+            .validate_local_candidate_before_persistence(&block, &parent)?;
+
         // Final concurrent-parent guard before persistence.
+        // These reads do not make the following database writes atomic.
         let tip_check = self.db_manager.get_tip_height()?;
         if tip_check != current_tip {
             return Err(ErrorDetection::ValidationError {
@@ -537,6 +676,21 @@ impl BlockchainBuilder {
             });
         }
 
+        Self::check_assembly_deadline(assembly_deadline)?;
+        let final_now = TimePolicy::now_unix_secs_runtime()?;
+        if final_now < batch_timestamp || final_now >= assembly_end {
+            return Err(ErrorDetection::ValidationError {
+                message: "Assembly passed its authorized publication boundary; rebuild candidate"
+                    .into(),
+                tx_id: None,
+            });
+        }
+        // Validate sender proofs, balances and sequences before publishing the candidate.
+        self.db_manager.load_state()?.validate_batch_against_state(
+            &TransactionBatch::deserialize(&final_batch_bytes)?,
+            block.block_hash,
+            block.metadata.previous_hash,
+        )?;
         self.store_new_block(&final_block_bytes, next_index, &block.block_hash)?;
 
         self.db_manager.write(
@@ -562,6 +716,16 @@ impl BlockchainBuilder {
         );
 
         Ok(block)
+    }
+
+    fn check_assembly_deadline(deadline: Instant) -> Result<(), ErrorDetection> {
+        if Instant::now() >= deadline {
+            return Err(ErrorDetection::ValidationError {
+                message: "Assembly/signing exceeded the candidate deadline".into(),
+                tx_id: None,
+            });
+        }
+        Ok(())
     }
 
     fn store_new_block(

@@ -2040,7 +2040,7 @@ fn blockchainconsensus_113_edge_leader_schedule_round_for_timestamp_rejects_heig
 
     let result = LeaderSchedule::round_for_height_from_timestamp(&tm, 0, 1_700_000_000);
 
-    assert_result_err_contains(result, "height=0");
+    assert_result_err_contains(result, "genesis height 0");
 }
 
 #[test]
@@ -2065,7 +2065,7 @@ fn blockchainconsensus_115_edge_leader_schedule_round_for_now_rejects_before_dri
 
     let result = LeaderSchedule::round_for_height_now(&tm, height, now);
 
-    assert_result_err_contains(result, "too early");
+    assert_result_err_contains(result, "earlier than nominal start");
 }
 
 #[test]

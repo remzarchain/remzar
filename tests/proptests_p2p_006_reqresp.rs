@@ -18,15 +18,26 @@ use remzar::utility::alpha_001_global_configuration::GlobalConfiguration;
 
 const BLOCKTX_MAX_WIRE_BYTES: usize = 2 * 1024 * 1024;
 
+fn test_signer(label: &[u8]) -> (String, fips204::ml_dsa_65::PrivateKey) {
+    use fips204::traits::{KeyGen, SerDes};
+    let seed = blake3::hash(label);
+    let (public, secret) = fips204::ml_dsa_65::KG::keygen_from_seed(seed.as_bytes());
+    (
+        remzar::utility::helper::derive_wallet_id_from_pubkey_bytes(&public.into_bytes()),
+        secret,
+    )
+}
+
 fn wallet_with_prefix(prefix: char, tail_127: &str) -> String {
     format!("r{prefix}{tail_127}")
 }
 
 fn valid_transfer(sender_tail: &str, receiver_tail: &str, amount: u64) -> Transaction {
-    let sender = wallet_with_prefix('0', sender_tail);
+    let (sender, key) = test_signer(sender_tail.as_bytes());
     let receiver = wallet_with_prefix('1', receiver_tail);
 
-    Transaction::new(sender, receiver, amount).expect("generated valid transfer should construct")
+    Transaction::new(sender, receiver, amount, 0, &key)
+        .expect("generated valid transfer should construct")
 }
 
 fn encode_varint_u32(mut value: u32) -> Vec<u8> {
@@ -156,7 +167,7 @@ fn valid_block(index: u64, seed: u8, miner_tail: &str, reward: u64) -> Block {
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]

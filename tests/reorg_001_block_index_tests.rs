@@ -11,6 +11,43 @@ use remzar::utility::alpha_002_error_detection_system::ErrorDetection;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+// Serialize fixture opens within this test binary to reduce Windows startup contention.
+static DB_OPEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn open_fixture_db(opts: &NodeOpts, path: &str) -> Result<RockDBManager, ErrorDetection> {
+    let _guard = DB_OPEN_LOCK
+        .lock()
+        .map_err(|_| ErrorDetection::StorageError {
+            message: "test database open lock poisoned".to_owned(),
+        })?;
+    let mut retries = 0_u32;
+    loop {
+        match RockDBManager::new_blockchain(opts, path) {
+            Ok(manager) => return Ok(manager),
+            Err(error) => {
+                let transient = match &error {
+                    ErrorDetection::DatabaseError { details } if cfg!(windows) => {
+                        let text = details.to_ascii_lowercase();
+                        text.contains("failed to rename")
+                            && text.contains("current")
+                            && text.contains("access is denied")
+                    }
+                    _ => false,
+                };
+                if !transient || retries >= 3 {
+                    return Err(error);
+                }
+                let delay_ms = 250_u64 << retries;
+                retries += 1;
+                eprintln!(
+                    "retrying Windows fixture DB open after CURRENT rename denial ({retries}/3)"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+        }
+    }
+}
+
 type TestResult = Result<(), ErrorDetection>;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -37,20 +74,13 @@ fn path_to_string(path: &Path) -> Result<String, ErrorDetection> {
 
 fn fresh_index(label: &str) -> Result<(ReorgBlockIndex, Arc<RockDBManager>), ErrorDetection> {
     let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let label: String = label.chars().take(24).collect();
     let base = std::env::temp_dir().join(format!(
-        "remzar_reorg_001_block_index_{label}_{}_{}",
+        "remzar_rbi_{label}_{}_{}_{}",
         std::process::id(),
-        id
+        id,
+        uuid::Uuid::new_v4()
     ));
-
-    if base.exists() {
-        std::fs::remove_dir_all(&base).map_err(|e| {
-            storage_error(format!(
-                "failed to clear stale test directory {}: {e}",
-                base.display()
-            ))
-        })?;
-    }
 
     let blockchain_path = base.join(GlobalConfiguration::BLOCKCHAIN_DATABASE_DIR);
     let data_dir = path_to_string(&base)?;
@@ -66,7 +96,7 @@ fn fresh_index(label: &str) -> Result<(ReorgBlockIndex, Arc<RockDBManager>), Err
         founder: false,
     };
 
-    let db = Arc::new(RockDBManager::new_blockchain(&opts, &db_path)?);
+    let db = Arc::new(open_fixture_db(&opts, &db_path)?);
     let index = ReorgBlockIndex::new(Arc::clone(&db));
     Ok((index, db))
 }

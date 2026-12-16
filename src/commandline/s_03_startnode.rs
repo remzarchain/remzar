@@ -844,9 +844,23 @@ impl<'a> S03StartNode<'a> {
 
                 let founder_addr_canon = loop {
                     let mut input = String::new();
-                    if let Err(e) = std::io::stdin().read_line(&mut input) {
-                        println!("❌ Failed to read input: {e}");
-                        continue;
+                    let bytes_read = std::io::stdin().read_line(&mut input).map_err(|e| {
+                        ErrorDetection::IoError {
+                            message: format!("Failed to read founder wallet input: {e}"),
+                            code: e.raw_os_error(),
+                            source: Some(Box::new(e)),
+                        }
+                    })?;
+
+                    if bytes_read == 0 {
+                        return Err(ErrorDetection::IoError {
+                            message: "Input ended; node startup canceled.".to_string(),
+                            code: None,
+                            source: Some(Box::new(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "Standard input reached EOF.",
+                            ))),
+                        });
                     }
 
                     let trimmed = input.trim();
@@ -1369,10 +1383,13 @@ impl<'a> S03StartNode<'a> {
                 io::stdout().flush().ok();
 
                 let mut w = String::new();
-                if io::stdin().read_line(&mut w).is_err() {
-                    println!("⚠️  Failed to read input, try again.");
-                    continue;
-                }
+                io::stdin()
+                    .read_line(&mut w)
+                    .map_err(|e| ErrorDetection::IoError {
+                        message: format!("Failed to read founder restart wallet input: {e}"),
+                        code: e.raw_os_error(),
+                        source: Some(Box::new(e)),
+                    })?;
 
                 let trimmed = w.trim();
                 if trimmed.is_empty() {
@@ -1466,10 +1483,13 @@ impl<'a> S03StartNode<'a> {
                     io::stdout().flush().ok();
 
                     let mut w = String::new();
-                    if io::stdin().read_line(&mut w).is_err() {
-                        println!("⚠️  Failed to read input, try again.");
-                        continue;
-                    }
+                    io::stdin()
+                        .read_line(&mut w)
+                        .map_err(|e| ErrorDetection::IoError {
+                            message: format!("Failed to read mining wallet input: {e}"),
+                            code: e.raw_os_error(),
+                            source: Some(Box::new(e)),
+                        })?;
 
                     let trimmed = w.trim();
                     if trimmed.is_empty() {
@@ -2569,30 +2589,34 @@ impl<'a> S03StartNode<'a> {
         let mut swarm = swarm;
 
         let tm_for_task: Arc<TimeManager> = {
-            if let Ok(path) = std::env::var("REMZAR_GENESIS_PATH") {
-                match TimeManager::new_from_genesis_file(&path) {
-                    Ok(tm) => Arc::new(tm),
-                    Err(_) => {
-                        if let Ok(Some(b0)) = db_for_task.get_block_by_index(0) {
-                            Arc::new(TimeManager::new(TimeConfig::from_genesis_ts(
-                                b0.metadata.timestamp,
-                            )))
-                        } else {
-                            Arc::new(TimeManager::new(TimeConfig::from_genesis_ts(
-                                TimeManager::now_unix(),
-                            )))
-                        }
-                    }
+            let block0 = db_for_task.get_block_by_index(0)?;
+            let genesis_file_exists = Path::new(&genesis_path).try_exists().map_err(|error| {
+                ErrorDetection::ValidationError {
+                    message: format!(
+                        "Cannot inspect genesis file for timing initialization: {error}"
+                    ),
+                    tx_id: None,
                 }
-            } else if let Ok(Some(b0)) = db_for_task.get_block_by_index(0) {
-                Arc::new(TimeManager::new(TimeConfig::from_genesis_ts(
-                    b0.metadata.timestamp,
-                )))
+            })?;
+            let tm = if genesis_file_exists {
+                let tm = TimeManager::new_from_genesis_file(&genesis_path)?;
+                if let Some(b0) = block0.as_ref()
+                    && b0.metadata.timestamp != tm.cfg().genesis_time_unix
+                {
+                    return Err(ErrorDetection::ValidationError {
+                        message: "Genesis file timestamp differs from persisted block zero; refusing inconsistent slot timing".into(),
+                        tx_id: None,
+                    });
+                }
+                tm
             } else {
-                Arc::new(TimeManager::new(TimeConfig::from_genesis_ts(
-                    TimeManager::now_unix(),
-                )))
-            }
+                let b0 = block0.ok_or_else(|| ErrorDetection::ValidationError {
+                    message: "Cannot initialize slot timing: genesis file and persisted block zero are both unavailable".into(),
+                    tx_id: None,
+                })?;
+                TimeManager::new_checked(TimeConfig::from_genesis_ts(b0.metadata.timestamp))?
+            };
+            Arc::new(tm)
         };
 
         let wallet_for_loop = local_wallet;

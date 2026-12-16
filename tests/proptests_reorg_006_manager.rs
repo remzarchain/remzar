@@ -13,7 +13,7 @@ use remzar::reorganization::reorg_004_batch_index::ReorgBatchIndex;
 use remzar::reorganization::reorg_005_fork_choice::{
     BlockHash, ForkAction, ReForkConfig, ReorgPlan, ReorgStep,
 };
-use remzar::reorganization::reorg_006_manager::ReorgManager;
+use remzar::reorganization::reorg_006_manager::{REORG_MISSING_BATCH_CONTEXT, ReorgManager};
 use remzar::runtime::p2p_006_sync_runtime::NodeOpts;
 use remzar::storage::rocksdb_005_manager::RockDBManager;
 use remzar::storage::rocksdb_006_manager_ext::{ForkBlockMeta, ForkBlockStatus};
@@ -115,9 +115,14 @@ fn node_opts(root: &Path) -> NodeOpts {
 }
 
 fn new_test_db(label: &str) -> TestDb {
-    let root = unique_root(label);
-
-    std::fs::create_dir_all(&root).expect("test root directory should be created");
+    let root = loop {
+        let path = unique_root(label);
+        match std::fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("cannot create {}: {e}", path.display()),
+        }
+    };
 
     let opts = node_opts(&root);
     let blockchain_path = root.join(GlobalConfiguration::BLOCKCHAIN_DATABASE_DIR);
@@ -178,15 +183,14 @@ fn block_with_parent(height: u64, parent_hash: BlockHash, seed: u64, tag: u8) ->
         );
     }
 
-    let mut merkle_root = hash64(tag.wrapping_add(0x80), seed.wrapping_add(1));
-
-    if merkle_root == parent_hash {
-        merkle_root[63] ^= 1;
-    }
+    let timestamp = UNIX_2000 + height * 256 + u64::from(tag);
+    let merkle_root = empty_batch(height, timestamp)
+        .compute_merkle_root()
+        .expect("fixture block must commit to its stored batch");
 
     let metadata = BlockMetadata::new(
         height,
-        valid_timestamp(seed),
+        timestamp,
         parent_hash,
         merkle_root,
         signature(seed, tag),
@@ -261,9 +265,12 @@ fn store_block_only(index: &ReorgBlockIndex, block: &Block) {
         .expect("test block should store by hash");
 }
 
-fn empty_batch_bytes(height: u64) -> Vec<u8> {
-    TransactionBatch::new(height, valid_timestamp(height), Vec::new())
-        .expect("empty test batch should construct")
+fn empty_batch(height: u64, timestamp: u64) -> TransactionBatch {
+    TransactionBatch::new(height, timestamp, Vec::new()).expect("empty test batch should construct")
+}
+
+fn empty_batch_bytes(block: &Block) -> Vec<u8> {
+    empty_batch(block.metadata.index, block.metadata.timestamp)
         .serialize()
         .expect("empty test batch should serialize")
 }
@@ -286,7 +293,7 @@ fn store_canonical_block_projection(db: &TestDb, block: &Block) {
         .expect("canonical height-to-hash mapping should store");
 
     if block.metadata.index > 0 {
-        let bytes = empty_batch_bytes(block.metadata.index);
+        let bytes = empty_batch_bytes(block);
 
         db.batch_index()
             .set_canonical_batch_at_height(block.metadata.index, &bytes)
@@ -295,7 +302,7 @@ fn store_canonical_block_projection(db: &TestDb, block: &Block) {
 }
 
 fn store_batch_by_hash(db: &TestDb, block: &Block) {
-    let bytes = empty_batch_bytes(block.metadata.index);
+    let bytes = empty_batch_bytes(block);
 
     db.batch_index()
         .put_batch_by_block_hash(&block.block_hash, &bytes)
@@ -354,9 +361,22 @@ fn plan_to_tip(
     }
 }
 
+// Share the account-tree guard suite's lock across processes, through fixture teardown.
+fn db_case_guard() -> std::fs::File {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(std::env::temp_dir().join("remzar-proptest-rocksdb-case-v1.lock"))
+        .expect("open shared RocksDB test lock");
+    file.lock().expect("acquire shared RocksDB test lock");
+    file
+}
+
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]
@@ -366,6 +386,7 @@ proptest! {
     fn test_001_mainnet_default_fork_engine_errors_safely_when_tip_view_is_missing(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("missing_tip_default");
         let manager = db.manager_default();
         let block = genesis_block(seed, 0x11);
@@ -381,6 +402,7 @@ proptest! {
     fn test_002_handle_new_block_returns_stay_for_direct_child_of_current_tip(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("handle_direct_child_stay");
         let index = db.block_index();
 
@@ -416,6 +438,7 @@ proptest! {
     fn test_003_handle_new_block_returns_stay_for_lower_height_side_branch_and_preserves_tip(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("lower_side_branch_stay");
         let index = db.block_index();
 
@@ -463,6 +486,7 @@ proptest! {
     fn test_004_handle_new_block_equal_height_stays_when_equal_height_reorg_is_disabled(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("equal_height_disabled");
         let index = db.block_index();
 
@@ -500,6 +524,7 @@ proptest! {
     fn test_005_handle_new_block_equal_height_lower_hash_reorgs_when_enabled_and_batches_exist(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("equal_height_enabled_lower");
         let index = db.block_index();
 
@@ -556,6 +581,7 @@ proptest! {
     fn test_006_handle_new_block_taller_complete_branch_applies_reorg_and_reload(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("taller_reorg_handle");
         let index = db.block_index();
 
@@ -617,6 +643,7 @@ proptest! {
     fn test_007_handle_new_block_need_more_data_for_missing_new_parent_block_does_not_mutate_tip(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("need_more_new_parent");
         let index = db.block_index();
 
@@ -660,6 +687,7 @@ proptest! {
     fn test_008_handle_new_block_need_more_data_for_missing_new_parent_meta_does_not_mutate_tip(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("need_more_parent_meta");
         let index = db.block_index();
 
@@ -673,6 +701,9 @@ proptest! {
 
         store_canonical_block_projection(&db, &genesis);
         set_current_tip(&db, &genesis);
+
+        prop_assert!(index.has_block(&parent.block_hash));
+        prop_assert!(!index.has_meta(&parent.block_hash).expect("parent metadata lookup"));
 
         let manager = db.manager_default();
         let mut chain = account_tree(&db);
@@ -688,7 +719,7 @@ proptest! {
                 prop_assert_eq!(missing_hash, parent.block_hash);
                 prop_assert_eq!(context, "missing_meta_for_parent_hash");
             }
-            _ => prop_assert!(false, "missing parent metadata must return NeedMoreData"),
+            other => prop_assert!(false, "expected missing parent metadata, got {:?}", other),
         }
 
         prop_assert_eq!(
@@ -702,6 +733,7 @@ proptest! {
     fn test_009_handle_new_block_cumulative_por_config_can_reorg_to_shorter_higher_score_branch(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("cumulative_por_handle");
         let index = db.block_index();
 
@@ -746,9 +778,10 @@ proptest! {
 
     // 10/25
     #[test]
-    fn test_010_apply_reorg_plan_noop_still_reloads_account_tree_to_existing_tip(
+    fn test_010_apply_reorg_plan_noop_preserves_existing_tip(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("apply_noop_reload");
         let index = db.block_index();
 
@@ -765,7 +798,7 @@ proptest! {
 
         manager
             .apply_reorg_plan(&plan, &mut chain, None)
-            .expect("noop manager apply should reload to existing genesis tip");
+            .expect("valid noop at genesis should succeed");
 
         prop_assert_eq!(chain.latest_block_height(), 0);
 
@@ -777,9 +810,10 @@ proptest! {
 
     // 11/25
     #[test]
-    fn test_011_apply_reorg_plan_noop_errors_when_account_reload_cannot_find_tip_block(
+    fn test_011_apply_reorg_plan_noop_errors_when_canonical_tip_is_missing(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("apply_noop_missing_reload_block");
 
         let phantom = genesis_block(seed, 0x2D);
@@ -790,7 +824,7 @@ proptest! {
 
         prop_assert!(
             manager.apply_reorg_plan(&plan, &mut chain, None).is_err(),
-            "manager apply must fail safely when AccountModelTree replay cannot load canonical block"
+            "noop plan validation must reject a missing canonical tip"
         );
     }
 
@@ -799,6 +833,7 @@ proptest! {
     fn test_012_apply_reorg_plan_attach_only_remaps_batch_and_reloads_chain_to_new_tip(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("apply_attach_only");
         let index = db.block_index();
 
@@ -848,6 +883,7 @@ proptest! {
     fn test_013_apply_reorg_plan_errors_when_attached_block_is_missing_by_hash(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("apply_missing_attach_block");
         let index = db.block_index();
 
@@ -886,6 +922,7 @@ proptest! {
     fn test_014_apply_reorg_plan_errors_when_attached_block_height_mismatches_plan(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("apply_height_mismatch");
         let index = db.block_index();
 
@@ -924,9 +961,10 @@ proptest! {
 
     // 15/25
     #[test]
-    fn test_015_apply_reorg_plan_fails_reload_when_attached_non_genesis_batch_is_missing(
+    fn test_015_apply_reorg_plan_rejects_missing_attached_non_genesis_batch(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("apply_missing_batch_reload");
         let index = db.block_index();
 
@@ -952,7 +990,7 @@ proptest! {
 
         prop_assert!(
             manager.apply_reorg_plan(&plan, &mut chain, None).is_err(),
-            "best-effort batch remap can skip missing batch, but AccountModelTree replay must reject missing non-genesis batch"
+            "prevalidation must reject the missing replacement batch"
         );
 
         prop_assert!(
@@ -969,6 +1007,7 @@ proptest! {
     fn test_016_apply_reorg_plan_detach_only_to_genesis_deletes_old_height_mapping_and_marks_side_branch(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("detach_only_to_genesis");
         let index = db.block_index();
 
@@ -1017,6 +1056,7 @@ proptest! {
     fn test_017_apply_reorg_plan_marks_attached_metadata_canonical(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("attach_marks_canonical");
         let index = db.block_index();
 
@@ -1057,6 +1097,7 @@ proptest! {
     fn test_018_apply_reorg_plan_rewrites_legacy_active_block_projection_for_attached_heights(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("rewrite_legacy_projection");
         let index = db.block_index();
 
@@ -1106,6 +1147,7 @@ proptest! {
     fn test_019_apply_reorg_plan_remaps_multiple_attached_batches_before_account_reload(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("multiple_batch_remap");
         let index = db.block_index();
 
@@ -1170,12 +1212,16 @@ proptest! {
     fn test_020_apply_reorg_plan_preserves_detached_legacy_block_in_block_hash_index(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("preserve_detached_hash");
         let index = db.block_index();
 
         let genesis = genesis_block(seed, 0x41);
         let old1 = child_block(&genesis, seed.wrapping_add(1), 0x42);
 
+        let old2 = child_block(&old1, seed.wrapping_add(2), 0x43);
+
+        store_block_and_meta(&index, &old2, 2, ForkBlockStatus::Canonical);
         store_block_and_meta(&index, &genesis, 0, ForkBlockStatus::Canonical);
 
         store_legacy_block_by_height(db.manager().as_ref(), &old1);
@@ -1193,13 +1239,15 @@ proptest! {
             .set_hash_at_height(1, &old1.block_hash)
             .expect("old1 canonical mapping should set");
 
-        set_current_tip(&db, &old1);
+        store_canonical_block_projection(&db, &old2);
+        set_current_tip(&db, &old2);
+        prop_assert!(!index.has_block(&old1.block_hash));
 
         let plan = plan_to_tip(
-            &old1,
+            &old2,
             &genesis,
             &genesis,
-            vec![step(&old1)],
+            vec![step(&old2), step(&old1)],
             Vec::new(),
         );
 
@@ -1224,9 +1272,10 @@ proptest! {
 
     // 21/25
     #[test]
-    fn test_021_handle_new_block_reorg_failure_from_missing_batch_returns_error_after_canonical_db_switch_attempt(
+    fn test_021_handle_new_block_defers_missing_batch_and_preserves_canonical_state(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("handle_missing_batch_error");
         let index = db.block_index();
 
@@ -1248,33 +1297,27 @@ proptest! {
         let manager = db.manager_default();
         let mut chain = account_tree(&db);
 
-        prop_assert!(
-            manager.handle_new_block(&new2, &mut chain, None).is_err(),
-            "handle_new_block must surface AccountModelTree replay failure when attached branch batch data is missing"
-        );
+        store_batch_by_hash(&db, &new1);
+        chain.reload_from_db_to_height(1).expect("old canonical tip should replay");
+        let original_state = chain.serialize_state().expect("old account state should serialize");
 
-        prop_assert_eq!(
-            db.chain_view()
-                .get_tip_hash()
-                .expect("tip hash lookup should succeed"),
-            Some(new2.block_hash),
-            "ReFork canonical DB switch is attempted before AccountModelTree replay reports the missing batch"
-        );
+        match manager.handle_new_block(&new2, &mut chain, None)
+            .expect("missing replacement batch should defer the reorg")
+        {
+            ForkAction::NeedMoreData { missing_hash, context } => {
+                prop_assert_eq!(missing_hash, new2.block_hash);
+                prop_assert_eq!(context, REORG_MISSING_BATCH_CONTEXT);
+            }
+            other => prop_assert!(false, "expected missing replacement batch, got {:?}", other),
+        }
 
+        let view = db.chain_view();
+        prop_assert_eq!(view.get_tip_hash().expect("tip hash lookup"), Some(old1.block_hash));
+        prop_assert_eq!(view.get_hash_at_height(1).expect("height 1 lookup"), Some(old1.block_hash));
+        prop_assert_eq!(view.get_hash_at_height(2).expect("height 2 lookup"), None);
         prop_assert_eq!(
-            db.chain_view()
-                .get_hash_at_height(1)
-                .expect("height 1 canonical hash lookup should succeed"),
-            Some(new1.block_hash),
-            "canonical height 1 should have switched to the attached branch before replay failure"
-        );
-
-        prop_assert_eq!(
-            db.chain_view()
-                .get_hash_at_height(2)
-                .expect("height 2 canonical hash lookup should succeed"),
-            Some(new2.block_hash),
-            "canonical height 2 should have switched to the attached tip before replay failure"
+            db.batch_index().get_canonical_batch_at_height(1).expect("old batch lookup"),
+            Some(empty_batch_bytes(&old1))
         );
 
         prop_assert!(
@@ -1286,9 +1329,9 @@ proptest! {
         );
 
         prop_assert_eq!(
-            chain.latest_block_height(),
-            0,
-            "AccountModelTree must not successfully reload to the failed new tip"
+            chain.serialize_state().expect("account state should serialize after deferral"),
+            original_state,
+            "deferral must preserve the account state"
         );
     }
 
@@ -1297,6 +1340,7 @@ proptest! {
     fn test_022_handle_new_block_refuses_reorg_when_depth_limit_is_too_small_and_keeps_tip(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("depth_limit_keep_tip");
         let index = db.block_index();
 
@@ -1347,6 +1391,7 @@ proptest! {
     fn test_023_handle_new_block_refuses_fork_without_common_ancestor_and_keeps_tip(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("no_common_ancestor_manager");
         let index = db.block_index();
 
@@ -1395,6 +1440,7 @@ proptest! {
     fn test_024_apply_reorg_plan_keeps_heights_below_common_ancestor_unchanged(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("preserve_below_common");
         let index = db.block_index();
 
@@ -1459,6 +1505,7 @@ proptest! {
     fn test_025_handle_new_block_reorg_returns_plan_clone_matching_persisted_new_tip(
         seed in any::<u64>(),
     ) {
+        let _db_case = db_case_guard();
         let db = new_test_db("returned_plan_matches_persisted_tip");
         let index = db.block_index();
 

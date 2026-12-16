@@ -1,4 +1,4 @@
-// src/blockchain/reorg_007_branch_hydration.rs
+// src/reorganization/reorg_007_branch_hydration.rs
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -109,8 +109,9 @@ impl PendingHash {
             return false;
         }
 
-        match self.last_attempt_at {
-            Some(last) => now.duration_since(last) >= cfg.retry_cooldown,
+        let last_activity = self.last_attempt_at.max(self.last_failure_at);
+        match last_activity {
+            Some(last) => now.saturating_duration_since(last) >= cfg.retry_cooldown,
             None => true,
         }
     }
@@ -236,7 +237,10 @@ impl Hydration {
 
         match self.pending_by_hash.get_mut(&missing_hash) {
             Some(existing) => {
-                existing.origin_peer = origin_peer;
+                // Keep ownership stable until the outstanding request completes.
+                if !existing.in_flight {
+                    existing.origin_peer = origin_peer;
+                }
                 existing.source_height = existing.source_height.or(source_height);
                 existing.reason = reason;
                 existing.context = context;
@@ -271,7 +275,10 @@ impl Hydration {
         }
     }
 
-    /// Ask the hydration scheduler which hash should be requested next.
+    /// Select the next eligible hash without consuming its queue entry.
+    ///
+    /// The entry rotates to the back until `mark_issued` confirms a send.
+    /// Callers must bound each dispatch pass and may defer an unavailable peer.
     pub fn next_request(&mut self) -> Option<(PeerId, BlockHash)> {
         let now = Instant::now();
 
@@ -284,15 +291,50 @@ impl Hydration {
             };
 
             if pending.can_attempt_now(now, &self.cfg) {
-                return Some((pending.origin_peer, hash));
+                let peer = pending.origin_peer;
+                self.ready_queue.push_back(hash);
+                return Some((peer, hash));
             }
 
-            if !pending.exhausted && pending.retries_left > 0 {
+            if !pending.in_flight && !pending.exhausted && pending.retries_left > 0 {
                 self.ready_queue.push_back(hash);
             }
         }
 
         None
+    }
+
+    /// Defer unsent work for one cooldown without consuming a retry.
+    /// Returns false for unknown, in-flight, or exhausted work.
+    pub fn defer_request(&mut self, hash: &BlockHash) -> bool {
+        let Some(pending) = self.pending_by_hash.get_mut(hash) else {
+            return false;
+        };
+        if pending.in_flight || pending.exhausted || pending.retries_left == 0 {
+            return false;
+        }
+
+        pending.last_failure_at = Some(Instant::now());
+        self.enqueue_once(*hash);
+        true
+    }
+
+    /// Assign unsent work to a replacement peer selected by the caller.
+    ///
+    /// The caller must check connectivity and PQ readiness before sending.
+    /// This preserves the hash, retry budget, cooldown, and waiting children.
+    /// It never transfers an in-flight request or revives exhausted work.
+    pub fn reassign_request(&mut self, hash: &BlockHash, peer: PeerId) -> bool {
+        let Some(pending) = self.pending_by_hash.get_mut(hash) else {
+            return false;
+        };
+        if pending.in_flight || pending.exhausted || pending.retries_left == 0 {
+            return false;
+        }
+
+        pending.origin_peer = peer;
+        self.enqueue_once(*hash);
+        true
     }
 
     /// Mark that a network request was successfully issued for `hash`.
@@ -301,8 +343,13 @@ impl Hydration {
             return;
         };
 
+        if pending.in_flight || pending.exhausted || pending.retries_left == 0 {
+            return;
+        }
+
         pending.in_flight = true;
         pending.last_attempt_at = Some(Instant::now());
+        self.ready_queue.retain(|queued| queued != &hash);
         self.inflight_by_request.insert(request_id, hash);
     }
 
@@ -440,9 +487,14 @@ impl Hydration {
     pub fn clear_if_known(&mut self, hash: &BlockHash) {
         self.pending_by_hash.remove(hash);
         self.ready_queue.retain(|h| h != hash);
+        self.inflight_by_request
+            .retain(|_, requested| requested != hash);
     }
 
-    /// Drop all outstanding requests and pending hashes for a peer.
+    /// Cancel this peer's in-flight work and preserve unsent work.
+    ///
+    /// Only an interrupted in-flight request consumes a retry. Repeated
+    /// disconnect notifications without another send do not consume retries.
     pub fn on_peer_disconnected(&mut self, peer: PeerId) {
         let affected_hashes: Vec<BlockHash> = self
             .pending_by_hash
@@ -450,44 +502,26 @@ impl Hydration {
             .filter_map(|(hash, p)| (p.origin_peer == peer).then_some(*hash))
             .collect();
 
-        let mut hashes_to_requeue = Vec::new();
-
-        for hash in &affected_hashes {
-            let should_requeue = {
-                if let Some(p) = self.pending_by_hash.get_mut(hash) {
-                    p.in_flight = false;
-                    p.last_failure_at = Some(Instant::now());
-
-                    if p.retries_left > 0 {
-                        p.retries_left = p.retries_left.saturating_sub(1);
-                    }
-
-                    if p.retries_left == 0 {
-                        p.exhausted = true;
-                        false
-                    } else {
-                        true
-                    }
-                } else {
-                    false
-                }
-            };
-
-            if should_requeue {
-                hashes_to_requeue.push(*hash);
-            }
-        }
-
-        for hash in hashes_to_requeue {
-            self.enqueue_once(hash);
-        }
-
+        // Remove request IDs first so late failures/responses cannot charge
+        // the same interrupted attempt twice or complete reassigned work.
         self.inflight_by_request.retain(|_, hash| {
             self.pending_by_hash
                 .get(hash)
                 .map(|p| p.origin_peer != peer)
                 .unwrap_or(false)
         });
+
+        for hash in affected_hashes {
+            let Some(pending) = self.pending_by_hash.get(&hash) else {
+                continue;
+            };
+
+            if pending.in_flight {
+                _ = self.on_hash_request_failed(hash);
+            } else if !pending.exhausted && pending.retries_left > 0 {
+                self.enqueue_once(hash);
+            }
+        }
     }
 
     /// Human-friendly diagnostic snapshot.

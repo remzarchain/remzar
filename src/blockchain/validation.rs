@@ -1,4 +1,4 @@
-//! src/blockchain/blockchain_001_validation.rs
+//! src/blockchain/validation.rs
 
 use crate::blockchain::block_001_metadata::BlockMetadata;
 use crate::blockchain::block_002_blocks::Block;
@@ -19,6 +19,7 @@ use crate::utility::alpha_001_global_configuration::GlobalConfiguration;
 use crate::utility::alpha_002_error_detection_system::ErrorDetection;
 use crate::utility::alpha_003_detection_system::DetectionSystem;
 use crate::utility::helper::canon_wallet_id_checked;
+use crate::utility::time_policy::TimePolicy;
 
 use fips204::ml_dsa_65;
 use fips204::ml_dsa_65::PublicKey as VerifyingKey;
@@ -29,6 +30,9 @@ pub struct BlockchainValidation;
 
 pub struct FullBlockValidationContext<'a> {
     pub verifying_key: &'a VerifyingKey,
+    /// Timestamp of the verified parent identified by block.previous_hash.
+    /// Required for non-genesis blocks. The caller must establish parent
+    /// identity and height continuity before constructing this context.
     pub previous_timestamp: Option<u64>,
     pub detection: &'a DetectionSystem,
     pub validator_state: &'a ValidatorState,
@@ -645,15 +649,27 @@ impl BlockchainValidation {
     }
 
     // ─────────────────────────────────────────────────────────────
-    // Deterministic anti-timewarp gate (NO local wall clock)
+    // Deterministic parent ordering and schedule gate (NO local wall clock)
     // ─────────────────────────────────────────────────────────────
-    fn validate_block_timestamp_deterministic(
+    /// Validate timestamp structure, actual-parent ordering and height schedule.
+    ///
+    /// The nominal block interval is not a minimum parent gap. Non-genesis
+    /// blocks require verified parent context and use the shared strictly
+    /// increasing rule. Schedule boundaries are derived through LeaderSchedule,
+    /// which delegates to TimeManager; early timestamps are not clamped forward.
+    ///
+    /// Public so minting and historical audits can reuse this exact gate.
+    /// Success does not establish parent identity, proposer eligibility or
+    /// full block validity. Genesis receives timestamp structural checks here;
+    /// its remaining rules belong to dedicated genesis validation.
+    pub fn validate_block_timestamp_deterministic(
         metadata: &BlockMetadata,
         previous_timestamp: Option<u64>,
         tm: &TimeManager,
     ) -> Result<(), ErrorDetection> {
         let height = metadata.index;
         let ts = metadata.timestamp;
+        TimePolicy::validate_unix_secs_structural("BlockMetadata.timestamp", ts)?;
 
         if height == 0 {
             return Ok(());
@@ -667,35 +683,12 @@ impl BlockchainValidation {
             tx_id: None,
         })?;
 
-        let min_interval = GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS.max(1);
-        let min_by_parent = prev_ts.saturating_add(min_interval);
+        metadata.validate_timestamp(prev_ts)?;
 
-        // Keep deterministic schedule anchoring aligned with the leader schedule.
-        let drift = tm.slot_gate_drift_secs();
-        let height_start = LeaderSchedule::height_start_unix(tm, height);
-        let min_by_schedule = height_start.saturating_sub(drift);
-
-        let min_allowed = min_by_parent.max(min_by_schedule);
-
-        if ts < min_allowed {
-            return Err(ErrorDetection::ValidationError {
-                message: format!(
-                    "Deterministic timestamp gate failed at height {}: ts={} < min_allowed={}. \
-                     (prev_ts={}, min_by_parent=prev_ts+{}={}, height_start={}, drift={}s, min_by_schedule={})",
-                    height,
-                    ts,
-                    min_allowed,
-                    prev_ts,
-                    min_interval,
-                    min_by_parent,
-                    height_start,
-                    drift,
-                    min_by_schedule
-                ),
-                tx_id: None,
-            });
-        }
-
+        // Preserve the effective proposer boundary: the full validator already
+        // requires a timestamp at or after this height's nominal start through
+        // validate_proposer_from_block_timestamp. Do not duplicate its formula.
+        LeaderSchedule::round_for_height_from_timestamp(tm, height, ts)?;
         Ok(())
     }
 }

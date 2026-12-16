@@ -54,31 +54,37 @@ impl StartBlockchain {
         }
     }
 
-    /// Build a TimeManager:
-    fn build_time_manager(&self) -> Arc<TimeManager> {
-        // Try env var first
-        if let Ok(path) = std::env::var("REMZAR_GENESIS_PATH") {
-            match TimeManager::new_from_genesis_file(&path) {
-                Ok(tm) => return Arc::new(tm),
-                Err(e) => {
-                    eprintln!(
-                        "[BOOT][TIME] Failed to load TimeManager from {}: {:?}. Falling back to DB genesis…",
-                        path, e
-                    );
-                }
+    /// Build a checked slot clock from explicit or persisted genesis data.
+    fn build_time_manager(&self) -> Result<Arc<TimeManager>, ErrorDetection> {
+        let persisted = self.db_manager.get_block_by_index(0)?;
+        let configured = match std::env::var("REMZAR_GENESIS_PATH") {
+            Ok(path) => Some(TimeManager::new_from_genesis_file(&path)?),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(ErrorDetection::ValidationError {
+                    message: "REMZAR_GENESIS_PATH is not valid Unicode".into(),
+                    tx_id: None,
+                });
             }
+        };
+        if let Some(tm) = configured {
+            if let Some(block0) = persisted
+                && block0.metadata.timestamp != tm.cfg().genesis_time_unix
+            {
+                return Err(ErrorDetection::ValidationError {
+                    message: "Configured genesis timestamp differs from persisted block zero"
+                        .into(),
+                    tx_id: None,
+                });
+            }
+            return Ok(Arc::new(tm));
         }
-
-        // Try block #0 in DB
-        if let Ok(Some(block0)) = self.db_manager.get_block_by_index(0) {
-            let ts = block0.metadata.timestamp;
-            let cfg = TimeConfig::from_genesis_ts(ts);
-            return Arc::new(TimeManager::new(cfg));
-        }
-
-        // Last resort: current time
-        let fallback = TimeConfig::from_genesis_ts(TimeManager::now_unix());
-        Arc::new(TimeManager::new(fallback))
+        let block0 = persisted.ok_or_else(|| ErrorDetection::ValidationError {
+            message: "Cannot initialize chain time: persisted genesis and REMZAR_GENESIS_PATH are both absent".into(),
+            tx_id: None,
+        })?;
+        let cfg = TimeConfig::from_genesis_ts(block0.metadata.timestamp);
+        Ok(Arc::new(TimeManager::new_checked(cfg)?))
     }
 
     /// Kick off the unified orchestration loop. (async)
@@ -90,7 +96,7 @@ impl StartBlockchain {
         println!("[BOOT] StartBlockchain::run: Starting up…");
 
         /* 0️⃣ TimeManager (slot clock) */
-        let tm = self.build_time_manager();
+        let tm = self.build_time_manager()?;
 
         /* 1️⃣ Shared DetectionSystem (used by MemPool) */
         let detection_system = Arc::new(DetectionSystem::new());

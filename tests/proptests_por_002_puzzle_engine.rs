@@ -9,8 +9,6 @@ use remzar::consensus::por_002_puzzle_engine::{
 use std::time::Duration;
 
 const MAX_FIB_N_TEST: u32 = 44;
-const MAX_FACT_N_TEST: u64 = 1u64 << 48;
-const MAX_FACT_TRIAL_STEPS_TEST: u64 = 2_000_000;
 
 fn wallet(seed: u64) -> String {
     format!("r{seed:0128x}")
@@ -42,6 +40,14 @@ fn fib_engine_with_secs(secs: u64) -> PorPuzzleEngine {
     })
 }
 
+// Verification fixtures use an admissible network configuration.
+fn network_engine(soft_ms: u64) -> PorPuzzleEngine {
+    let mut cfg = PorConsensusConfig::from_globals();
+    cfg.max_local_puzzle_ms = soft_ms;
+    assert!(cfg.validate().is_ok(), "invalid verification fixture");
+    PorPuzzleEngine::new(cfg)
+}
+
 fn fact_engine_with_secs(secs: u64) -> PorPuzzleEngine {
     PorPuzzleEngine::new(PorConsensusConfig {
         target_block_time: Duration::from_secs(secs.max(1)),
@@ -69,55 +75,6 @@ fn fib_iter_for_test(n: u32) -> u128 {
     }
 
     a
-}
-
-fn derive_n_from_header_for_test(header: &PorPuzzleHeader) -> u64 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&header.prev_block_hash);
-    hasher.update(&header.height.to_be_bytes());
-    hasher.update(header.validator.as_bytes());
-
-    let seed = hasher.finalize();
-    let sb = seed.as_bytes();
-
-    let mut n: u64 = u64::from_be_bytes([sb[0], sb[1], sb[2], sb[3], sb[4], sb[5], sb[6], sb[7]]);
-
-    n |= 1;
-    n = n.max(3);
-
-    let shift = header.param & 0x03;
-    n >>= shift;
-
-    n
-}
-
-fn solve_factorization_for_test(header: &PorPuzzleHeader) -> Option<u128> {
-    let n = derive_n_from_header_for_test(header);
-
-    if n > MAX_FACT_N_TEST {
-        return None;
-    }
-
-    let mut candidate_p: u64 = 3;
-    let mut found_p: Option<u64> = None;
-    let mut steps: u64 = 0;
-
-    while candidate_p.saturating_mul(candidate_p) <= n {
-        if steps >= MAX_FACT_TRIAL_STEPS_TEST {
-            return None;
-        }
-
-        if n.is_multiple_of(candidate_p) {
-            found_p = Some(candidate_p);
-            break;
-        }
-
-        candidate_p = candidate_p.saturating_add(2);
-        steps = steps.saturating_add(1);
-    }
-
-    let p = found_p.unwrap_or(n);
-    Some(((n as u128) << 64) | (p as u128))
 }
 
 fn fib_solution(
@@ -487,9 +444,9 @@ proptest! {
         height in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in any::<u64>(),
-        secs in 1u64..=120u64,
+        soft_ms in 1u64..=3_600_000u64,
     ) {
-        let engine = fib_engine_with_secs(secs);
+        let engine = network_engine(soft_ms);
         let validator = wallet(validator_seed);
         let prev_hash = valid_hash(hash_seed);
 
@@ -514,13 +471,14 @@ proptest! {
         height in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in any::<u64>(),
-        secs in 1u64..=120u64,
+        soft_ms in 1u64..=3_600_000u64,
     ) {
-        let engine = fib_engine_with_secs(secs);
+        let engine = network_engine(soft_ms);
         let validator = wallet(validator_seed);
         let prev_hash = valid_hash(hash_seed);
 
         let solution = fib_solution(&engine, height, &validator, prev_hash);
+        prop_assert!(engine.verify(&solution, height, &validator, prev_hash));
 
         prop_assert!(
             engine
@@ -541,9 +499,9 @@ proptest! {
         height in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in any::<u64>(),
-        secs in 1u64..=120u64,
+        soft_ms in 1u64..=3_600_000u64,
     ) {
-        let engine = fib_engine_with_secs(secs);
+        let engine = network_engine(soft_ms);
         let validator = wallet(validator_seed);
         let wrong_validator = wallet(validator_seed.saturating_add(1));
         let prev_hash = valid_hash(hash_seed);
@@ -551,6 +509,7 @@ proptest! {
         prop_assume!(validator != wrong_validator);
 
         let solution = fib_solution(&engine, height, &validator, prev_hash);
+        prop_assert!(engine.verify(&solution, height, &validator, prev_hash));
 
         prop_assert!(
             engine
@@ -566,9 +525,9 @@ proptest! {
         height in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in any::<u64>(),
-        secs in 1u64..=120u64,
+        soft_ms in 1u64..=3_600_000u64,
     ) {
-        let engine = fib_engine_with_secs(secs);
+        let engine = network_engine(soft_ms);
         let validator = wallet(validator_seed);
         let prev_hash = valid_hash(hash_seed);
         let wrong_hash = valid_hash(hash_seed.saturating_add(1));
@@ -576,6 +535,7 @@ proptest! {
         prop_assume!(prev_hash != wrong_hash);
 
         let solution = fib_solution(&engine, height, &validator, prev_hash);
+        prop_assert!(engine.verify(&solution, height, &validator, prev_hash));
 
         prop_assert!(
             engine
@@ -591,14 +551,15 @@ proptest! {
         height in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in any::<u64>(),
-        secs in 1u64..=120u64,
+        soft_ms in 1u64..=3_600_000u64,
         delta in 1u128..=1_000_000u128,
     ) {
-        let engine = fib_engine_with_secs(secs);
+        let engine = network_engine(soft_ms);
         let validator = wallet(validator_seed);
         let prev_hash = valid_hash(hash_seed);
 
         let mut solution = fib_solution(&engine, height, &validator, prev_hash);
+        prop_assert!(engine.verify(&solution, height, &validator, prev_hash), "baseline must verify before mutation");
         solution.output = solution.output.saturating_add(delta);
 
         prop_assert!(
@@ -611,25 +572,26 @@ proptest! {
 
     // 17/25
     #[test]
-    fn test_017_verify_normalizes_solution_header_validator(
+    fn test_017_verify_rejects_noncanonical_solution_header_validator(
         height in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in any::<u64>(),
-        secs in 1u64..=120u64,
+        soft_ms in 1u64..=3_600_000u64,
     ) {
-        let engine = fib_engine_with_secs(secs);
+        let engine = network_engine(soft_ms);
         let validator = wallet(validator_seed);
         let messy = messy_wallet(validator_seed);
         let prev_hash = valid_hash(hash_seed);
 
         let mut solution = fib_solution(&engine, height, &validator, prev_hash);
+        prop_assert!(engine.verify(&solution, height, &validator, prev_hash), "baseline must verify before mutation");
         solution.header.validator = messy;
 
         prop_assert!(
             engine
                 .verify_checked(&solution, height, &validator, prev_hash)
-                .is_ok(),
-            "verify_checked must normalize canonical-equivalent solution header validator"
+                .is_err(),
+            "verify_checked must reject noncanonical solution header validator"
         );
     }
 
@@ -639,13 +601,14 @@ proptest! {
         height in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in any::<u64>(),
-        secs in 1u64..=120u64,
+        soft_ms in 1u64..=3_600_000u64,
     ) {
-        let engine = fib_engine_with_secs(secs);
+        let engine = network_engine(soft_ms);
         let validator = wallet(validator_seed);
         let prev_hash = valid_hash(hash_seed);
 
         let mut solution = fib_solution(&engine, height, &validator, prev_hash);
+        prop_assert!(engine.verify(&solution, height, &validator, prev_hash), "baseline must verify before mutation");
         solution.header.kind = PorPuzzleKind::FactorizationDelayDev;
 
         prop_assert!(
@@ -662,14 +625,15 @@ proptest! {
         height in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in any::<u64>(),
-        secs in 1u64..=120u64,
+        soft_ms in 1u64..=3_600_000u64,
         delta in 1u32..=100u32,
     ) {
-        let engine = fib_engine_with_secs(secs);
+        let engine = network_engine(soft_ms);
         let validator = wallet(validator_seed);
         let prev_hash = valid_hash(hash_seed);
 
         let mut solution = fib_solution(&engine, height, &validator, prev_hash);
+        prop_assert!(engine.verify(&solution, height, &validator, prev_hash), "baseline must verify before mutation");
         solution.header.param = solution.header.param.saturating_add(delta);
 
         prop_assert!(
@@ -686,14 +650,15 @@ proptest! {
         height in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in any::<u64>(),
-        secs in 1u64..=120u64,
+        soft_ms in 1u64..=3_600_000u64,
         solved_in_ms in any::<u64>(),
     ) {
-        let engine = fib_engine_with_secs(secs);
+        let engine = network_engine(soft_ms);
         let validator = wallet(validator_seed);
         let prev_hash = valid_hash(hash_seed);
 
         let mut solution = fib_solution(&engine, height, &validator, prev_hash);
+        prop_assert!(engine.verify(&solution, height, &validator, prev_hash), "baseline must verify before mutation");
         solution.solved_in_ms = solved_in_ms;
 
         prop_assert!(
@@ -706,97 +671,71 @@ proptest! {
 
     // 21/25
     #[test]
-    fn test_021_factorization_valid_solution_verifies_when_within_safety_bounds(
+    fn test_021_network_rejects_factorization_family_for_arbitrary_outputs(
         height in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in 0u64..=10_000u64,
-        secs in 1u64..=120u64,
+        output_seed in any::<u128>(),
     ) {
-        let engine = fact_engine_with_secs(secs);
+        let mut cfg = PorConsensusConfig::from_globals();
+        cfg.puzzle_kind = PorPuzzleKind::FactorizationDelayDev;
+        prop_assert!(cfg.validate().is_err());
+        let engine = PorPuzzleEngine::new(cfg);
         let validator = wallet(validator_seed);
         let prev_hash = valid_hash(hash_seed);
-
-        let header = engine.derive_puzzle(height, &validator, prev_hash);
-
-        if let Some(output) = solve_factorization_for_test(&header) {
-            let solution = PorPuzzleSolution {
-                header,
-                output,
-                solved_in_ms: 0,
-            };
-
-            prop_assert!(
-                engine
-                    .verify_checked(&solution, height, &validator, prev_hash)
-                    .is_ok(),
-                "valid bounded factorization solution must verify"
-            );
-        }
+        let solution = PorPuzzleSolution {
+            header: engine.derive_puzzle(height, &validator, prev_hash),
+            output: output_seed,
+            solved_in_ms: 0,
+        };
+        prop_assert!(engine.verify_checked(&solution, height, &validator, prev_hash).is_err());
+        prop_assert!(!engine.verify(&solution, height, &validator, prev_hash));
     }
 
     // 22/25
     #[test]
-    fn test_022_factorization_verify_rejects_wrong_packed_n_part(
+    fn test_022_network_rejects_factorization_with_wrong_packed_n(
         height in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in 0u64..=10_000u64,
-        secs in 1u64..=120u64,
+        output_seed in any::<u128>(),
     ) {
-        let engine = fact_engine_with_secs(secs);
+        let mut cfg = PorConsensusConfig::from_globals();
+        cfg.puzzle_kind = PorPuzzleKind::FactorizationDelayDev;
+        prop_assert!(cfg.validate().is_err());
+        let engine = PorPuzzleEngine::new(cfg);
         let validator = wallet(validator_seed);
         let prev_hash = valid_hash(hash_seed);
-
-        let header = engine.derive_puzzle(height, &validator, prev_hash);
-
-        if let Some(output) = solve_factorization_for_test(&header) {
-            let bad_output = output ^ (1u128 << 64);
-
-            let solution = PorPuzzleSolution {
-                header,
-                output: bad_output,
-                solved_in_ms: 0,
-            };
-
-            prop_assert!(
-                engine
-                    .verify_checked(&solution, height, &validator, prev_hash)
-                    .is_err(),
-                "factorization verify must reject wrong packed n part"
-            );
-        }
+        let solution = PorPuzzleSolution {
+            header: engine.derive_puzzle(height, &validator, prev_hash),
+            output: output_seed ^ (1u128 << 64),
+            solved_in_ms: 0,
+        };
+        prop_assert!(engine.verify_checked(&solution, height, &validator, prev_hash).is_err());
+        prop_assert!(!engine.verify(&solution, height, &validator, prev_hash));
     }
 
     // 23/25
     #[test]
-    fn test_023_factorization_verify_rejects_too_small_factor_part(
+    fn test_023_network_rejects_factorization_with_zero_factor(
         height in any::<u64>(),
         validator_seed in any::<u64>(),
         hash_seed in 0u64..=10_000u64,
-        secs in 1u64..=120u64,
+        output_seed in any::<u128>(),
     ) {
-        let engine = fact_engine_with_secs(secs);
+        let mut cfg = PorConsensusConfig::from_globals();
+        cfg.puzzle_kind = PorPuzzleKind::FactorizationDelayDev;
+        prop_assert!(cfg.validate().is_err());
+        let engine = PorPuzzleEngine::new(cfg);
         let validator = wallet(validator_seed);
         let prev_hash = valid_hash(hash_seed);
-
-        let header = engine.derive_puzzle(height, &validator, prev_hash);
-        let n = derive_n_from_header_for_test(&header);
-
-        if n <= MAX_FACT_N_TEST {
-            let bad_output = (n as u128) << 64;
-
-            let solution = PorPuzzleSolution {
-                header,
-                output: bad_output,
-                solved_in_ms: 0,
-            };
-
-            prop_assert!(
-                engine
-                    .verify_checked(&solution, height, &validator, prev_hash)
-                    .is_err(),
-                "factorization verify must reject factor part below 3"
-            );
-        }
+        let solution = PorPuzzleSolution {
+            header: engine.derive_puzzle(height, &validator, prev_hash),
+            output: output_seed & (u128::MAX << 64),
+            solved_in_ms: 0,
+        };
+        prop_assert!(engine.verify_checked(&solution, height, &validator, prev_hash).is_err());
+        prop_assert!(!engine.verify(&solution, height, &validator, prev_hash));
     }
 
     // 24/25
@@ -811,7 +750,7 @@ proptest! {
         kind_choice in 0usize..2usize,
         solved_in_ms in any::<u64>(),
     ) {
-        let engine = fib_engine_with_secs(1);
+        let engine = PorPuzzleEngine::from_globals();
         let expected_validator = wallet(expected_validator_seed);
         let prev_hash = valid_hash(hash_seed);
 
@@ -854,7 +793,7 @@ proptest! {
         param in any::<u32>(),
         kind_choice in 0usize..2usize,
     ) {
-        let engine = fib_engine_with_secs(1);
+        let engine = PorPuzzleEngine::from_globals();
         let prev_hash = valid_hash(hash_seed);
 
         let kind = if kind_choice == 0 {

@@ -25,7 +25,7 @@ impl S18Games {
     pub fn play_slot_machine(
         &mut self,
         opts: &NodeOpts,
-        db: &Arc<DB>,
+        _db: &Arc<DB>,
         db_manager: Arc<RockDBManager>,
         net_tx: Sender<NetCmd>,
         mut chain_opt: Option<&mut AccountModelTree>,
@@ -46,6 +46,7 @@ impl S18Games {
         };
 
         // Callback: canonical balance lookup (state snapshot preferred; chain fallback)
+        let sequence_manager = db_manager.clone();
         let mut bal_cb = move |addr: &str| -> u64 {
             match db_manager.load_state() {
                 Ok(state_tree) => state_tree.get_balance(addr),
@@ -68,7 +69,7 @@ impl S18Games {
         // Build the context the standalone game module needs
         let mut ctx = SlotMachineContext {
             opts,
-            db,
+            db_manager: &sequence_manager,
             json_logger,
             send_net_cmd: &mut send_cb,
             get_balance_micro: &mut bal_cb,

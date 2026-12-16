@@ -3,6 +3,7 @@
 
 use chrono::Utc;
 use fips204::ml_dsa_65;
+use fips204::traits::{KeyGen, SerDes};
 use futures::StreamExt;
 use libp2p::{
     Multiaddr, PeerId, Swarm,
@@ -10,6 +11,7 @@ use libp2p::{
     identity,
     swarm::{Config as SwarmConfig, SwarmEvent},
 };
+use remzar::utility::helper::derive_wallet_id_from_pubkey_bytes;
 use remzar::{
     blockchain::{
         block_001_metadata::BlockMetadata, block_002_blocks::Block,
@@ -353,8 +355,29 @@ async fn wait_for_remzar_message(
     RemzarMessage::decode_from_wire(&bytes).map_err(fmt_err)
 }
 
+// One signing identity for all transfers in this test target.
+static TRANSFER_SIGNER: std::sync::LazyLock<(String, ml_dsa_65::PrivateKey)> =
+    std::sync::LazyLock::new(|| {
+        let (public, private) = ml_dsa_65::KG::keygen_from_seed(&[0x31; 32]);
+        (
+            derive_wallet_id_from_pubkey_bytes(&public.into_bytes()),
+            private,
+        )
+    });
+
 fn transfer_tx(amount: u64) -> TestResult<Transaction> {
-    Transaction::new(genesis_wallet(), peer_wallet(), amount).map_err(fmt_err)
+    signed_transfer_to(peer_wallet(), amount)
+}
+
+fn signed_transfer_to(receiver: String, amount: u64) -> TestResult<Transaction> {
+    Transaction::new(
+        TRANSFER_SIGNER.0.clone(),
+        receiver,
+        amount,
+        0,
+        &TRANSFER_SIGNER.1,
+    )
+    .map_err(fmt_err)
 }
 
 fn register_tx() -> TestResult<RegisterNodeTx> {
@@ -2037,7 +2060,7 @@ fn p2p_80_008_broadcast_live_end_to_end_all_core_consensus_topics_once() -> Test
 fn p2p_81_008_broadcast_live_transaction_to_third_wallet_delivers_receiver() -> TestResult {
     run_async(async {
         let (mut sender, mut receiver) = setup_live_pair(TX_TOPIC_STR).await?;
-        let tx = Transaction::new(genesis_wallet(), third_wallet(), 81u64).map_err(fmt_err)?;
+        let tx = signed_transfer_to(third_wallet(), 81u64)?;
 
         Broadcaster::new(&mut sender.swarm)
             .send_transaction(&tx)
@@ -2060,7 +2083,7 @@ fn p2p_81_008_broadcast_live_transaction_to_third_wallet_delivers_receiver() -> 
 fn p2p_82_008_broadcast_live_txkind_transfer_to_third_wallet_touches_third() -> TestResult {
     run_async(async {
         let (mut sender, mut receiver) = setup_live_pair(TX_TOPIC_STR).await?;
-        let tx = Transaction::new(genesis_wallet(), third_wallet(), 82u64).map_err(fmt_err)?;
+        let tx = signed_transfer_to(third_wallet(), 82u64)?;
         let kind = TxKind::Transfer(tx);
 
         Broadcaster::new(&mut sender.swarm)
@@ -2073,7 +2096,7 @@ fn p2p_82_008_broadcast_live_txkind_transfer_to_third_wallet_touches_third() -> 
             RemzarMessage::TxKind(received) => {
                 let touched = received.touched_addresses();
 
-                assert!(touched.contains(&genesis_wallet()));
+                assert!(touched.contains(&TRANSFER_SIGNER.0));
                 assert!(touched.contains(&third_wallet()));
                 assert_eq!(received.normalized_receiver(), Some(third_wallet()));
                 Ok(())
@@ -2502,12 +2525,11 @@ fn p2p_100_008_broadcast_final_vector_all_payload_encoders_are_stable_and_capped
     )?;
 
     let remzar_messages = vec![
-        RemzarMessage::Transaction(
-            Transaction::new(genesis_wallet(), third_wallet(), 100u64).map_err(fmt_err)?,
-        ),
-        RemzarMessage::TxKind(TxKind::Transfer(
-            Transaction::new(genesis_wallet(), third_wallet(), 101u64).map_err(fmt_err)?,
-        )),
+        RemzarMessage::Transaction(signed_transfer_to(third_wallet(), 100u64)?),
+        RemzarMessage::TxKind(TxKind::Transfer(signed_transfer_to(
+            third_wallet(),
+            101u64,
+        )?)),
         RemzarMessage::RegisterNode(RegisterNodeTx::new(third_wallet()).map_err(fmt_err)?),
         RemzarMessage::Reward(
             RewardTx::new(third_wallet(), UNIT_DIVISOR, 100u64).map_err(fmt_err)?,

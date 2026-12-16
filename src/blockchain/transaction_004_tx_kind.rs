@@ -45,6 +45,11 @@ impl TxKind {
         }
 
         tx_kind.validate()?;
+        if tx_kind.serialize()? != bytes {
+            return Err(ErrorDetection::SerializationError {
+                details: "Noncanonical transaction encoding".into(),
+            });
+        }
         Ok(tx_kind)
     }
 

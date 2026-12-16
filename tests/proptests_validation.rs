@@ -14,6 +14,16 @@ use remzar::utility::alpha_003_detection_system::DetectionSystem;
 
 const VALIDATION_TIMESTAMP_FLOOR: u64 = 946_684_800;
 
+fn test_signer(label: &[u8]) -> (String, fips204::ml_dsa_65::PrivateKey) {
+    use fips204::traits::{KeyGen, SerDes};
+    let seed = blake3::hash(label);
+    let (public, secret) = fips204::ml_dsa_65::KG::keygen_from_seed(seed.as_bytes());
+    (
+        remzar::utility::helper::derive_wallet_id_from_pubkey_bytes(&public.into_bytes()),
+        secret,
+    )
+}
+
 fn detection() -> DetectionSystem {
     DetectionSystem::new()
 }
@@ -22,15 +32,15 @@ fn wallet(seed: u64) -> String {
     format!("r{:0128x}", seed)
 }
 
-fn wallet_pair(seed_a: u64, seed_b: u64) -> (String, String) {
-    let sender = wallet(seed_a);
+fn wallet_pair(seed_a: u64, seed_b: u64) -> (String, String, fips204::ml_dsa_65::PrivateKey) {
+    let (sender, key) = test_signer(&seed_a.to_be_bytes());
     let mut receiver = wallet(seed_b);
 
     if sender == receiver {
         receiver = wallet(seed_a.wrapping_add(1));
     }
 
-    (sender, receiver)
+    (sender, receiver, key)
 }
 
 fn valid_index(seed: u64) -> u64 {
@@ -169,7 +179,7 @@ fn err_contains<T>(result: Result<T, ErrorDetection>, needle: &str) -> bool {
 
 proptest! {
     #![proptest_config(Config {
-        cases: 10,
+        cases: 1000,
         failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
         .. Config::default()
     })]
@@ -852,10 +862,10 @@ proptest! {
     ) {
         prop_assume!(GlobalConfiguration::MAX_TX_AMOUNT > 0);
 
-        let (sender, receiver) = wallet_pair(sender_seed, receiver_seed);
+        let (sender, receiver, key) = wallet_pair(sender_seed, receiver_seed);
         let amount = valid_tx_amount(amount_seed);
 
-        let tx = Transaction::new(sender, receiver, amount)
+        let tx = Transaction::new(sender, receiver, amount, 0, &key)
             .expect("generated canonical transfer should construct");
 
         prop_assert!(
@@ -875,10 +885,10 @@ proptest! {
         prop_assume!(GlobalConfiguration::MAX_TX_AMOUNT > 0);
         prop_assume!(GlobalConfiguration::MAX_TX_AMOUNT < u64::MAX);
 
-        let (sender, receiver) = wallet_pair(sender_seed, receiver_seed);
+        let (sender, receiver, key) = wallet_pair(sender_seed, receiver_seed);
         let amount = valid_tx_amount(amount_seed);
 
-        let mut tx = Transaction::new(sender, receiver, amount)
+        let mut tx = Transaction::new(sender, receiver, amount, 0, &key)
             .expect("generated canonical transfer should construct");
 
         tx.amount = GlobalConfiguration::MAX_TX_AMOUNT.saturating_add(extra);
@@ -898,10 +908,10 @@ proptest! {
     ) {
         prop_assume!(GlobalConfiguration::MAX_TX_AMOUNT > 0);
 
-        let (sender, receiver) = wallet_pair(sender_seed, receiver_seed);
+        let (sender, receiver, key) = wallet_pair(sender_seed, receiver_seed);
         let amount = valid_tx_amount(amount_seed);
 
-        let mut tx = Transaction::new(sender, receiver, amount)
+        let mut tx = Transaction::new(sender, receiver, amount, 0, &key)
             .expect("generated canonical transfer should construct");
 
         tx.receiver = tx.sender;
@@ -922,10 +932,10 @@ proptest! {
     ) {
         prop_assume!(GlobalConfiguration::MAX_TX_AMOUNT > 0);
 
-        let (sender, receiver) = wallet_pair(sender_seed, receiver_seed);
+        let (sender, receiver, key) = wallet_pair(sender_seed, receiver_seed);
         let amount = valid_tx_amount(amount_seed);
 
-        let mut tx = Transaction::new(sender, receiver, amount)
+        let mut tx = Transaction::new(sender, receiver, amount, 0, &key)
             .expect("generated canonical transfer should construct");
 
         tx.receiver[byte_index] = b'Z';

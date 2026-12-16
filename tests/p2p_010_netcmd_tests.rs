@@ -3,7 +3,9 @@
 
 use chrono::Utc;
 use fips204::ml_dsa_65;
+use fips204::traits::{KeyGen, SerDes};
 use libp2p::{Multiaddr, PeerId, identity};
+use remzar::utility::helper::derive_wallet_id_from_pubkey_bytes;
 use remzar::{
     blockchain::{
         block_001_metadata::BlockMetadata, block_002_blocks::Block,
@@ -134,8 +136,18 @@ fn wallet(ch: char) -> String {
     format!("r{}", ch.to_string().repeat(128usize))
 }
 
+// One signing identity for all transfers in this test target.
+static TRANSFER_SIGNER: std::sync::LazyLock<(String, ml_dsa_65::PrivateKey)> =
+    std::sync::LazyLock::new(|| {
+        let (public, private) = ml_dsa_65::KG::keygen_from_seed(&[0x31; 32]);
+        (
+            derive_wallet_id_from_pubkey_bytes(&public.into_bytes()),
+            private,
+        )
+    });
+
 fn sender_wallet() -> String {
-    wallet('1')
+    TRANSFER_SIGNER.0.clone()
 }
 
 fn receiver_wallet() -> String {
@@ -157,11 +169,25 @@ fn make_multiaddr(port: u16) -> TestResult<Multiaddr> {
 }
 
 fn make_transaction(amount: u64) -> TestResult<Transaction> {
-    Transaction::new(sender_wallet(), receiver_wallet(), amount).map_err(fmt_err)
+    Transaction::new(
+        sender_wallet(),
+        receiver_wallet(),
+        amount,
+        0,
+        &TRANSFER_SIGNER.1,
+    )
+    .map_err(fmt_err)
 }
 
 fn make_transaction_to_third(amount: u64) -> TestResult<Transaction> {
-    Transaction::new(sender_wallet(), third_wallet(), amount).map_err(fmt_err)
+    Transaction::new(
+        sender_wallet(),
+        third_wallet(),
+        amount,
+        0,
+        &TRANSFER_SIGNER.1,
+    )
+    .map_err(fmt_err)
 }
 
 fn make_register_node() -> TestResult<RegisterNodeTx> {

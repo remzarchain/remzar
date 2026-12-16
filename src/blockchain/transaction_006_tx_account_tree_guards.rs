@@ -72,7 +72,7 @@ const MAX_ACCOUNT_KEY_BYTES: usize = 256;
 const MAX_TOUCHED_ACCOUNTS_PER_TX: usize = 4;
 
 /// Fingerprint domain separator.
-const ACCOUNT_STATE_FINGERPRINT_DOMAIN: &str = "REMZAR_ACCOUNT_STATE_FINGERPRINT_V2";
+const ACCOUNT_STATE_FINGERPRINT_DOMAIN: &str = "REMZAR_ACCOUNT_STATE_FINGERPRINT_V3";
 
 impl AccountGuard {
     pub fn new() -> Self {
@@ -94,10 +94,6 @@ impl AccountGuard {
     }
 
     /// Deterministic validator for a batch before state mutation.
-    ///
-    /// This version keeps the duplicate-reward policy explicit because replay
-    /// and migration code may need a narrow compatibility escape hatch, while
-    /// normal live consensus should reject multiple rewards in one batch.
     pub(crate) fn validate_batch_structure_with_reward_policy(
         &self,
         batch: &TransactionBatch,
@@ -125,6 +121,7 @@ impl AccountGuard {
         for kind in &batch.transactions {
             match kind {
                 TxKind::Transfer(tx) => {
+                    tx.validate()?;
                     let sender = normalize_wallet_bytes(&tx.sender);
                     let receiver = normalize_wallet_bytes(&tx.receiver);
 
@@ -214,11 +211,6 @@ impl AccountGuard {
     }
 
     /// Deterministic batch application into a provided state snapshot.
-    ///
-    /// Compact-state rule:
-    /// `InnerTree.blocks` is only a bounded recent cache. This method therefore
-    /// validates account/supply invariants using compact tip metadata instead
-    /// of assuming `blocks.len() == chain height + 1`.
     pub(crate) fn apply_batch_to_state(
         &self,
         state: &mut InnerTree,
@@ -304,34 +296,49 @@ impl AccountGuard {
                 validate_account_key_string(&sender, "Transfer sender")?;
                 validate_account_key_string(&receiver, "Transfer receiver")?;
 
-                let sender_entry = state.balances.entry(sender.clone()).or_insert(0);
-                *sender_entry = sender_entry.checked_sub(tx.amount).ok_or_else(|| {
-                    ErrorDetection::ValidationError {
-                        message: format!("Transfer underflow on sender {}", sender),
-                        tx_id: None,
-                    }
-                })?;
-
-                let receiver_entry = state.balances.entry(receiver.clone()).or_insert(0);
-                *receiver_entry = receiver_entry.checked_add(tx.amount).ok_or_else(|| {
-                    ErrorDetection::ValidationError {
-                        message: format!(
-                            "Transfer overflow crediting receiver {} by {}",
-                            receiver, tx.amount
-                        ),
-                        tx_id: None,
-                    }
-                })?;
-
-                if *receiver_entry > GlobalConfiguration::MAX_SUPPLY {
+                tx.validate()?;
+                let expected = state.sequences.get(&sender).copied().unwrap_or(0);
+                if tx.sequence != expected {
                     return Err(ErrorDetection::ValidationError {
                         message: format!(
-                            "Receiver {} balance exceeds MAX_SUPPLY after transfer",
-                            receiver
+                            "Transfer sequence mismatch: expected {}, got {}",
+                            expected, tx.sequence
                         ),
                         tx_id: None,
                     });
                 }
+                let next_sequence =
+                    expected
+                        .checked_add(1)
+                        .ok_or_else(|| ErrorDetection::ValidationError {
+                            message: "Transfer sequence exhausted".into(),
+                            tx_id: None,
+                        })?;
+                let debit = state
+                    .balances
+                    .get(&sender)
+                    .copied()
+                    .unwrap_or(0)
+                    .checked_sub(tx.amount)
+                    .ok_or_else(|| ErrorDetection::ValidationError {
+                        message: "Insufficient transfer balance".into(),
+                        tx_id: None,
+                    })?;
+                let credit = state
+                    .balances
+                    .get(&receiver)
+                    .copied()
+                    .unwrap_or(0)
+                    .checked_add(tx.amount)
+                    .filter(|v| *v <= GlobalConfiguration::MAX_SUPPLY)
+                    .ok_or_else(|| ErrorDetection::ValidationError {
+                        message: "Transfer receiver balance overflow".into(),
+                        tx_id: None,
+                    })?;
+                // All checks precede mutation. Balance and sequence share one snapshot.
+                state.balances.insert(sender.clone(), debit);
+                state.balances.insert(receiver.clone(), credit);
+                state.sequences.insert(sender.clone(), next_sequence);
 
                 touched.insert(sender);
                 touched.insert(receiver);
@@ -408,12 +415,6 @@ impl AccountGuard {
     }
 
     /// Hard invariant checks after state mutation, replay, or migration.
-    ///
-    /// Compact-state rule:
-    /// - `state.tip_height`, `state.tip_hash`, and `state.prev_tip_hash` are the
-    ///   canonical compact chain metadata.
-    /// - `state.blocks` is only a bounded recent cache. It may be empty after
-    ///   loading a compact snapshot and must never be treated as full history.
     pub(crate) fn verify_state_invariants(
         &self,
         state: &InnerTree,
@@ -452,6 +453,16 @@ impl AccountGuard {
             }
         }
 
+        let ordered_sequences: BTreeMap<_, _> = state.sequences.iter().collect();
+        for (sender, sequence) in ordered_sequences {
+            validate_account_key_string(sender, "Sequence account")?;
+            if *sequence == 0 || !state.balances.contains_key(sender) {
+                return Err(ErrorDetection::ValidationError {
+                    message: "Invalid account sequence state".into(),
+                    tx_id: None,
+                });
+            }
+        }
         let total_supply = sum_balances_checked(&state.balances)?;
 
         if total_supply > GlobalConfiguration::MAX_SUPPLY {
@@ -551,10 +562,6 @@ impl AccountGuard {
     }
 
     /// Idempotency helper aligned with compact state.
-    ///
-    /// For old heights outside the bounded recent cache, this returns `Ok(true)`.
-    /// That means "already handled / do not re-apply from RAM-only guard view".
-    /// Reorg and historical conflict checks must use the DB-backed chain path.
     pub(crate) fn check_canonical_idempotency(
         &self,
         state: &InnerTree,
@@ -807,6 +814,7 @@ impl AccountGuard {
         for (acct, bal) in &touched {
             hasher.update_str(acct);
             hasher.update_u64(*bal);
+            hasher.update_u64(state.sequences.get(acct).copied().unwrap_or(0));
         }
 
         Ok(StateFingerprint {

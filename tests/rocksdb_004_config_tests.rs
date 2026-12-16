@@ -22,9 +22,13 @@ impl TempTree {
     fn new(test_name: &str) -> Result<Self, String> {
         let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "remzar_rocksdb_004_config_{test_name}_{}_{}",
+            "remzar_rocksdb_004_config_{test_name}_{}_{}_{}",
             std::process::id(),
-            id
+            id,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(debug_err)?
+                .as_nanos()
         ));
 
         if root.exists() {
@@ -1566,37 +1570,65 @@ fn rocksdb_config_075_expected_full_cf_set_does_not_contain_unknown_names() -> T
     Ok(())
 }
 
+// Retry only Windows CURRENT-rename access denial during fresh fixture creation.
+// Every successful attempt still has to produce the full schema. Persistent
+// failures and all other errors fail the test; existing-DB tests never retry.
+fn open_fresh_load_fixture<F>(temp: &TempTree, name: &str, mut open: F) -> Result<PathBuf, String>
+where
+    F: FnMut(
+        &str,
+    )
+        -> Result<(Arc<DB>, remzar::storage::rocksdb_003_batches::RockBatch), ErrorDetection>,
+{
+    for attempt in 0..3 {
+        let path = temp.child(&format!("{name}_attempt_{attempt}"));
+        match open(&path_string(&path)) {
+            Ok((db, batch)) => {
+                drop(batch);
+                drop(db);
+                assert_eq!(list_cf_set(&path)?, expected_full_cf_set());
+                return Ok(path);
+            }
+            Err(err) => {
+                let retry = match &err {
+                    ErrorDetection::DatabaseError { details } => {
+                        cfg!(windows)
+                            && details.contains("Failed to rename:")
+                            && details.contains(".dbtmp")
+                            && details.contains("CURRENT")
+                            && details.contains("Access is denied")
+                    }
+                    _ => false,
+                };
+                if !retry || attempt == 2 {
+                    return Err(debug_err(err));
+                }
+                eprintln!(
+                    "fresh DB fixture {name}: Windows rename denied; retrying on a new path (attempt {})",
+                    attempt + 2
+                );
+                thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
+            }
+        }
+    }
+    unreachable!("bounded fixture attempts always return")
+}
+
 #[test]
 fn rocksdb_config_076_load_repeated_wrapper_opens_use_full_schema() -> TestResult {
     let temp = TempTree::new("rocksdb_config_076")?;
     let config = RockSDBConfig::new();
 
     for index in 0..12 {
-        let blockchain_path = temp.child(&format!("blockchain_{index:02}"));
-        let accountmodel_path = temp.child(&format!("accountmodel_{index:02}"));
-        let registry_path = temp.child(&format!("registry_{index:02}"));
-
-        let (blockchain_db, blockchain_batch) = config
-            .open_db_blockchain(&path_string(&blockchain_path))
-            .map_err(debug_err)?;
-        drop(blockchain_batch);
-        drop(blockchain_db);
-
-        let (accountmodel_db, accountmodel_batch) = config
-            .open_db_accountmodel(&path_string(&accountmodel_path))
-            .map_err(debug_err)?;
-        drop(accountmodel_batch);
-        drop(accountmodel_db);
-
-        let (registry_db, registry_batch) = config
-            .open_db_registry(&path_string(&registry_path))
-            .map_err(debug_err)?;
-        drop(registry_batch);
-        drop(registry_db);
-
-        assert_eq!(list_cf_set(&blockchain_path)?, expected_full_cf_set());
-        assert_eq!(list_cf_set(&accountmodel_path)?, expected_full_cf_set());
-        assert_eq!(list_cf_set(&registry_path)?, expected_full_cf_set());
+        open_fresh_load_fixture(&temp, &format!("blockchain_{index:02}"), |p| {
+            config.open_db_blockchain(p)
+        })?;
+        open_fresh_load_fixture(&temp, &format!("accountmodel_{index:02}"), |p| {
+            config.open_db_accountmodel(p)
+        })?;
+        open_fresh_load_fixture(&temp, &format!("registry_{index:02}"), |p| {
+            config.open_db_registry(p)
+        })?;
     }
 
     Ok(())

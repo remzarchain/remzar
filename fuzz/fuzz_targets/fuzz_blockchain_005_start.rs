@@ -153,16 +153,10 @@ mod commandline {
 // ─────────────────────────────────────────────────────────────────────────────
 
 mod utility {
+    pub mod time_policy { pub use crate::real_time_policy::*; }
     pub mod alpha_001_global_configuration {
-        pub struct GlobalConfiguration;
-
-        impl GlobalConfiguration {
-            pub const STATE_COLUMN_NAME: &'static str = "state_data";
-            pub const MAX_BLOCK_SIZE: u64 = 7_500;
-            pub const BLOCK_CREATION_INTERVAL_SECS: u64 = 30;
-            pub const FAILOVER_WINDOW_SECS: u64 = 7;
-            pub const FAILOVER_PROPOSAL_DEADLINE_SECS: u64 = 24;
-        }
+        // Keep harness limits and timing tied to the production configuration.
+        include!("../../src/utility/alpha_001_global_configuration.rs");
     }
 
     pub mod alpha_002_error_detection_system {
@@ -170,6 +164,7 @@ mod utility {
 
         #[derive(Debug, Clone, PartialEq, Eq)]
         pub enum ErrorDetection {
+            TimestampError { message: String, details: String, source: Option<String> },
             ValidationError {
                 message: String,
                 tx_id: Option<String>,
@@ -191,6 +186,7 @@ mod utility {
         impl fmt::Display for ErrorDetection {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 match self {
+                    Self::TimestampError { message, details, .. } => write!(f, "{message}: {details}"),
                     Self::ValidationError { message, .. } => write!(f, "{message}"),
                     Self::SerializationError { details } => write!(f, "{details}"),
                     Self::StorageError { message } => write!(f, "{message}"),
@@ -215,6 +211,7 @@ mod utility {
     }
 
     pub mod helper {
+        pub const UNIT_DIVISOR: u64 = 100_000_000;
         use crate::utility::alpha_002_error_detection_system::ErrorDetection;
 
         pub const REMZAR_WALLET_LEN: usize = 129;
@@ -345,86 +342,7 @@ mod consensus {
     }
 
     pub mod por_005_time_management {
-        use crate::utility::alpha_001_global_configuration::GlobalConfiguration;
-        use crate::utility::alpha_002_error_detection_system::ErrorDetection;
-        use std::time::Duration;
-
-        #[derive(Debug, Clone)]
-        pub struct TimeConfig {
-            genesis_time_unix: u64,
-            block_interval_secs: u64,
-            failover_window_secs: u64,
-            proposal_deadline_secs: u64,
-        }
-
-        impl TimeConfig {
-            pub fn from_genesis_ts(genesis_time_unix: u64) -> Self {
-                Self {
-                    genesis_time_unix: genesis_time_unix.max(1),
-                    block_interval_secs: GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS,
-                    failover_window_secs: GlobalConfiguration::FAILOVER_WINDOW_SECS,
-                    proposal_deadline_secs: GlobalConfiguration::FAILOVER_PROPOSAL_DEADLINE_SECS,
-                }
-            }
-        }
-
-        #[derive(Debug, Clone)]
-        pub struct TimeManager {
-            cfg: TimeConfig,
-        }
-
-        impl TimeManager {
-            pub fn new(cfg: TimeConfig) -> Self {
-                Self { cfg }
-            }
-
-            pub fn new_from_genesis_file(path: &str) -> Result<Self, ErrorDetection> {
-                let data = std::fs::read_to_string(path).map_err(|e| {
-                    ErrorDetection::SerializationError {
-                        details: e.to_string(),
-                    }
-                })?;
-
-                let mut ts = 946_684_800u64;
-
-                if let Some(pos) = data.find("timestamp") {
-                    let tail = &data[pos..];
-                    let digits: String = tail.chars().filter(|c| c.is_ascii_digit()).collect();
-                    if let Ok(parsed) = digits.parse::<u64>() {
-                        ts = parsed.max(1);
-                    }
-                }
-
-                Ok(Self::new(TimeConfig::from_genesis_ts(ts)))
-            }
-
-            pub fn now_unix() -> u64 {
-                946_684_800 + 300
-            }
-
-            pub fn current_slot(&self, now: u64) -> u64 {
-                now.saturating_sub(self.cfg.genesis_time_unix)
-                    / self.cfg.block_interval_secs.max(1)
-            }
-
-            pub fn slot_start_unix(&self, slot: u64) -> u64 {
-                self.cfg
-                    .genesis_time_unix
-                    .saturating_add(slot.saturating_mul(self.cfg.block_interval_secs.max(1)))
-            }
-
-            pub fn block_interval(&self) -> Duration {
-                Duration::from_secs(self.cfg.block_interval_secs.max(1))
-            }
-
-            pub fn failover_window_secs(&self) -> u64 {
-                self.cfg.failover_window_secs.max(1)
-            }
-
-            pub fn proposal_deadline_secs(&self) -> u64 {
-                self.cfg.proposal_deadline_secs.max(1)
-            }
-        }
+        pub use crate::real_time_management::*;
     }
 }
 
@@ -544,7 +462,7 @@ mod storage {
 mod reorganization {
     pub mod reorg_006_manager {
         use crate::storage::rocksdb_005_manager::RockDBManager;
-        use std::sync::{Arc, Mutex, MutexGuard};
+        use std::sync::Arc;
 
         #[derive(Debug, Clone)]
         pub struct ReorgManager {
@@ -619,6 +537,31 @@ mod runtime {
 // ─────────────────────────────────────────────────────────────────────────────
 
 mod blockchain {
+    pub mod genesis_002_file {
+        use crate::utility::alpha_002_error_detection_system::ErrorDetection;
+        pub struct GenesisBlock { pub timestamp: u64 }
+        pub struct GenesisFile { pub genesis_block: GenesisBlock }
+        impl GenesisFile {
+            pub fn from_json_file(path: &str) -> Result<Self, ErrorDetection> {
+                // Narrow fixture grammar; never silently substitute a timestamp
+                // when input is malformed. This does not model genesis signatures.
+                let bad = || ErrorDetection::SerializationError {
+                    details: "invalid fuzz genesis timestamp fixture".into(),
+                };
+                let text = std::fs::read_to_string(path).map_err(|_| bad())?;
+                let digits = text.trim()
+                    .strip_prefix("{\"genesis_block\":{\"timestamp\":")
+                    .and_then(|s| s.strip_suffix("}}"))
+                    .ok_or_else(bad)?;
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(bad());
+                }
+                let timestamp = digits.parse::<u64>().map_err(|_| bad())?;
+                Ok(Self { genesis_block: GenesisBlock { timestamp } })
+            }
+        }
+    }
+
     pub mod block_001_metadata {
         use serde::{Deserialize, Serialize};
 
@@ -696,7 +639,7 @@ mod blockchain {
     pub mod mempool {
         use crate::storage::rocksdb_005_manager::RockDBManager;
         use crate::utility::alpha_003_detection_system::DetectionSystem;
-        use std::sync::{Arc, Mutex, MutexGuard};
+        use std::sync::Arc;
 
         #[derive(Debug)]
         pub struct MemPool {
@@ -762,7 +705,7 @@ mod blockchain {
         use crate::utility::alpha_002_error_detection_system::ErrorDetection;
         use crate::Swarm;
         use fips204::ml_dsa_65;
-        use std::sync::{Arc, Mutex, MutexGuard};
+        use std::sync::Arc;
         use tokio::sync::{mpsc, Mutex as TokioMutex};
 
         pub struct OrchestrationLoopArgs {
@@ -941,7 +884,7 @@ fn maybe_set_genesis_env(data: &[u8]) -> Option<std::path::PathBuf> {
             };
 
             let json = if byte_at(data, 202, 0) & 1 == 1 {
-                format!(r#"{{"timestamp":{ts},"data":"genesis"}}"#)
+                format!(r#"{{"genesis_block":{{"timestamp":{ts}}}}}"#)
             } else {
                 String::from_utf8_lossy(&data[..data.len().min(256)]).to_string()
             };
@@ -1044,3 +987,8 @@ fn exercise_start(data: &[u8]) {
 fuzz_target!(|data: &[u8]| {
     exercise_start(data);
 });
+#[path = "../../src/consensus/por_005_time_management.rs"]
+mod real_time_management;
+
+#[path = "../../src/utility/time_policy.rs"]
+mod real_time_policy;

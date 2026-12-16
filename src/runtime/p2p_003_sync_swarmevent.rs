@@ -47,6 +47,10 @@ const PQ_HANDSHAKE_COST_TOKENS: u32 = 2;
 /// Extra score for a peer that responds on a request id that belonged to a different peer.
 const RESPONSE_PEER_MISMATCH_BADNESS: i32 = 10;
 
+/// Bound queue work per event while allowing replacement batches to arrive together.
+const MAX_BATCH_RETRY_SENDS_PER_EVENT: usize = 8;
+const MAX_BATCH_RETRY_SCANS_PER_EVENT: usize = 128;
+
 impl P2pSync {
     #[inline]
     fn is_sync_by_index_request(request: &BlockTxRequest) -> bool {
@@ -404,16 +408,92 @@ impl P2pSync {
         self.begin_sync_to_target(swarm, peer, effective_target);
     }
 
+    /// Dispatch queued canonical and hash-based requests without converting one
+    /// mode into the other. Pop before admission so the request does not conflict
+    /// with its own queue entry. Unsatisfied sends retain their retry budget.
+    fn dispatch_queued_batch_retries(&mut self, swarm: &mut Swarm<RemzarBehaviour>) {
+        let scans = self.batch_queue.len().min(MAX_BATCH_RETRY_SCANS_PER_EVENT);
+        let mut sent = 0usize;
+        for _ in 0..scans {
+            if sent >= MAX_BATCH_RETRY_SENDS_PER_EVENT
+                || self
+                    .pending_batches
+                    .len()
+                    .saturating_add(self.reserved_batch_requests.len())
+                    >= MAX_PENDING_BATCHES
+            {
+                break;
+            }
+            let Some(mut req) = self.batch_queue.pop_front() else {
+                break;
+            };
+            if req.expected_block_hash.is_none() {
+                match self.db.get_addr_index_height() {
+                    Ok(applied) if req.idx <= applied => continue,
+                    Ok(_) => {}
+                    Err(error) => {
+                        warn!(
+                            "[SYNC][BATCH_RETRY] cannot read applied height: {:?}",
+                            error
+                        );
+                        self.batch_queue.push_back(req);
+                        break;
+                    }
+                }
+            }
+            if self
+                .is_batch_request_in_flight_or_reserved_or_queued(req.idx, req.expected_block_hash)
+            {
+                // An equivalent request already represents this work.
+                continue;
+            }
+            if !swarm.is_connected(&req.peer) || !self.is_pq_ready(&req.peer) {
+                let replacement = self
+                    .pq_ready_peers
+                    .iter()
+                    .copied()
+                    .find(|peer| swarm.is_connected(peer));
+                let Some(peer) = replacement else {
+                    self.batch_queue.push_back(req);
+                    continue;
+                };
+                req.peer = peer;
+            }
+            let issued = match req.expected_block_hash {
+                Some(hash) => self.issue_batch_request_by_hash_if_absent(
+                    swarm,
+                    req.peer,
+                    req.idx,
+                    hash,
+                    req.retries_left,
+                ),
+                None => {
+                    self.issue_batch_request_if_absent(swarm, req.peer, req.idx, req.retries_left)
+                }
+            };
+            if issued {
+                sent = sent.saturating_add(1);
+            } else {
+                self.batch_queue.push_back(req);
+            }
+        }
+    }
+
     pub fn on_swarm_event(
         &mut self,
         event: libp2p::swarm::SwarmEvent<crate::network::p2p_003_behaviour::OutEvent>,
         swarm: &mut Swarm<RemzarBehaviour>,
-        miner: Option<&mut BlockchainBuilder>,
+        mut miner: Option<&mut BlockchainBuilder>,
     ) {
         use libp2p::request_response::{Event, OutboundFailure};
 
         let local_wallet_for_mesh: Option<String> =
             miner.as_ref().map(|m| m.consensus().local_wallet().clone());
+
+        // Run before event-specific early returns. The recovery driver retains
+        // original tip hashes and paces reconsideration while data is missing.
+        self.drive_pending_reorg_recovery(swarm, &mut miner);
+        self.dispatch_queued_batch_retries(swarm);
 
         match event {
             libp2p::swarm::SwarmEvent::ConnectionEstablished {
@@ -476,13 +556,23 @@ impl P2pSync {
                 self.drive_branch_hydration_requests(swarm);
             }
 
-            libp2p::swarm::SwarmEvent::ConnectionClosed { peer_id, .. } => {
+            libp2p::swarm::SwarmEvent::ConnectionClosed {
+                peer_id,
+                num_established,
+                ..
+            } => {
+                // The guard counts connections, so every close must reach it.
                 self.conn_guard.on_connection_closed(peer_id);
-                self.last_resort.on_peer_disconnected(peer_id);
-                self.admitted_peers.remove(&peer_id);
-                self.peer_ip.remove(&peer_id);
-                self.clear_pq_peer_state(&peer_id);
-                self.cleanup_pending_for_peer(&*swarm, peer_id, true);
+
+                // Admission, PQ sessions and requests belong to the peer.
+                // Preserve them while any established connection remains.
+                if num_established == 0 && !swarm.is_connected(&peer_id) {
+                    self.last_resort.on_peer_disconnected(peer_id);
+                    self.admitted_peers.remove(&peer_id);
+                    self.peer_ip.remove(&peer_id);
+                    self.clear_pq_peer_state(&peer_id);
+                    self.cleanup_pending_for_peer(&*swarm, peer_id, true);
+                }
 
                 self.autodial_known_peers(swarm);
                 self.kad_periodic_bootstrap(swarm);
@@ -493,14 +583,17 @@ impl P2pSync {
             libp2p::swarm::SwarmEvent::OutgoingConnectionError {
                 peer_id: Some(pid), ..
             } => {
-                if let Ok(mut pb) = self.peerbook.lock() {
-                    pb.observe_failure(&pid);
-                    _ = pb.save();
+                // A failed additional dial does not make an established peer
+                // offline or invalidate its existing authenticated PQ session.
+                if !swarm.is_connected(&pid) {
+                    if let Ok(mut pb) = self.peerbook.lock() {
+                        pb.observe_failure(&pid);
+                        _ = pb.save();
+                    }
+
+                    self.clear_pq_peer_state(&pid);
+                    _ = self.janitor.sweep_stale_peers(&JanitorConfig::default());
                 }
-
-                self.clear_pq_peer_state(&pid);
-
-                _ = self.janitor.sweep_stale_peers(&JanitorConfig::default());
 
                 self.autodial_known_peers(swarm);
                 self.kad_periodic_bootstrap(swarm);
@@ -884,7 +977,7 @@ impl P2pSync {
                                         idx,
                                         retries_left,
                                         response,
-                                        miner,
+                                        miner.as_deref_mut(),
                                     );
                                 } else if let Some(pending_batch) =
                                     self.pending_batches.remove(&request_id)
@@ -901,14 +994,21 @@ impl P2pSync {
                                         "BlockTx(BatchResponse)",
                                     ) {
                                         let applied = self.db.get_addr_index_height().unwrap_or(0);
-                                        if retries_left > 0 && idx > applied {
+                                        if retries_left > 0
+                                            && (expected_block_hash.is_some() || idx > applied)
+                                        {
                                             let next_retries = retries_left.saturating_sub(1);
-                                            self.push_batch_retry(origin_peer, idx, next_retries);
+                                            self.push_batch_retry(
+                                                origin_peer,
+                                                idx,
+                                                expected_block_hash,
+                                                next_retries,
+                                            );
                                         }
                                         return;
                                     }
 
-                                    // Current handler API is still idx-based.
+                                    // Preserve the exact batch identity through response validation.
                                     self.handle_batch_tx_response(
                                         swarm,
                                         BatchTxResponseContext {
@@ -1303,6 +1403,7 @@ impl P2pSync {
                             let origin_peer = pending_batch.peer;
                             let idx = pending_batch.idx;
                             let retries_left = pending_batch.retries_left;
+                            let expected_block_hash = pending_batch.expected_block_hash;
 
                             if let Ok(mut pb) = self.peerbook.lock() {
                                 pb.observe_failure(&origin_peer);
@@ -1315,16 +1416,25 @@ impl P2pSync {
                             }
 
                             let applied = self.db.get_addr_index_height().unwrap_or(0);
-                            if retries_left > 0 && idx > applied {
+                            if retries_left > 0 && (expected_block_hash.is_some() || idx > applied)
+                            {
                                 let next_retries = retries_left.saturating_sub(1);
 
-                                let retry_peer = self.pick_retry_peer(&*swarm, origin_peer).filter(
-                                    |candidate| *candidate != origin_peer && *candidate != peer,
+                                // Prefer an alternative, but keep the request if the
+                                // original peer is the only source. Dispatch waits for
+                                // a connected PQ-ready peer instead of losing the hash.
+                                let retry_peer = self
+                                    .pick_retry_peer(&*swarm, origin_peer)
+                                    .filter(|candidate| {
+                                        swarm.is_connected(candidate) && self.is_pq_ready(candidate)
+                                    })
+                                    .unwrap_or(origin_peer);
+                                self.push_batch_retry(
+                                    retry_peer,
+                                    idx,
+                                    expected_block_hash,
+                                    next_retries,
                                 );
-
-                                if let Some(retry_peer) = retry_peer {
-                                    self.push_batch_retry(retry_peer, idx, next_retries);
-                                }
                             }
                         } else {
                             match self.branch_hydration.on_request_failed(request_id) {
@@ -1357,7 +1467,32 @@ impl P2pSync {
             && self.pending_blocks.is_empty()
             && self.pending_blocks.len() < MAX_PENDING_BLOCKS
         {
-            while let Some((peer, idx, retries_left)) = self.block_queue.pop_front() {
+            // Scan each queued item at most once. A disconnected/unready owner
+            // must not consume a new request slot or burn its remaining retries.
+            let scans = self.block_queue.len();
+            for _ in 0..scans {
+                let Some((mut peer, idx, retries_left)) = self.block_queue.pop_front() else {
+                    break;
+                };
+                // Retire completed work even while every peer is unavailable.
+                // Otherwise stale entries would keep background sync active.
+                if self.db_has_block_index(idx)
+                    && idx <= self.db.get_addr_index_height().unwrap_or(0)
+                {
+                    continue;
+                }
+                if !swarm.is_connected(&peer) || !self.is_pq_ready(&peer) {
+                    let replacement = self
+                        .pq_ready_peers
+                        .iter()
+                        .copied()
+                        .find(|candidate| swarm.is_connected(candidate));
+                    let Some(ready_peer) = replacement else {
+                        self.block_queue.push_back((peer, idx, retries_left));
+                        continue;
+                    };
+                    peer = ready_peer;
+                }
                 if self.db_has_block_index(idx) {
                     let applied = self.db.get_addr_index_height().unwrap_or(0);
 
@@ -1381,24 +1516,7 @@ impl P2pSync {
             }
         }
 
-        if self.syncing
-            && self.pending_batches.is_empty()
-            && self.pending_batches.len() < MAX_PENDING_BATCHES
-        {
-            while let Some((peer, idx, retries_left)) = self.batch_queue.pop_front() {
-                let applied = self.db.get_addr_index_height().unwrap_or(0);
-
-                if idx <= applied {
-                    continue;
-                }
-
-                let issued = self.issue_batch_request_if_absent(swarm, peer, idx, retries_left);
-
-                if issued {
-                    break;
-                }
-            }
-        }
+        self.dispatch_queued_batch_retries(swarm);
 
         self.reissue_idle_sync_work_if_needed(swarm);
 

@@ -29,7 +29,7 @@ impl S02GenerateWallet {
         Self
     }
 
-    fn read_line_capped_prompt(prompt: &str, cap: usize) -> Result<String, ErrorDetection> {
+    fn read_line_capped_prompt(prompt: &str, cap: usize) -> Result<Option<String>, ErrorDetection> {
         use std::io::{self, Write};
 
         print!("{prompt}");
@@ -40,13 +40,17 @@ impl S02GenerateWallet {
         })?;
 
         let mut s = String::new();
-        io::stdin()
+        let bytes_read = io::stdin()
             .read_line(&mut s)
             .map_err(|e| ErrorDetection::IoError {
                 message: format!("Failed to read input: {}", e),
                 code: e.raw_os_error(),
                 source: Some(Box::new(e)),
             })?;
+
+        if bytes_read == 0 {
+            return Ok(None);
+        }
 
         if s.len() > cap {
             return Err(ErrorDetection::ValidationError {
@@ -55,13 +59,17 @@ impl S02GenerateWallet {
             });
         }
 
-        Ok(s.trim().to_string())
+        Ok(Some(s.trim().to_string()))
     }
 
     fn confirm_yes_no(prompt: &str) -> Result<bool, ErrorDetection> {
         loop {
             let answer =
-                Self::read_line_capped_prompt(prompt, GlobalConfiguration::MAX_YN_INPUT_LEN)?;
+                match Self::read_line_capped_prompt(prompt, GlobalConfiguration::MAX_YN_INPUT_LEN)?
+                {
+                    Some(answer) => answer,
+                    None => return Ok(false),
+                };
 
             match answer.to_lowercase().as_str() {
                 "yes" => return Ok(true),
@@ -188,7 +196,8 @@ impl S02GenerateWallet {
             "Enter wallet: ",
             GlobalConfiguration::MAX_INPUT_BYTES,
         ) {
-            Ok(v) => v,
+            Ok(Some(v)) => v,
+            Ok(None) => return,
             Err(e) => {
                 println!(
                     "{}",
@@ -413,7 +422,8 @@ impl S02GenerateWallet {
             "Enter your MAIN owner wallet address: ",
             GlobalConfiguration::MAX_INPUT_BYTES,
         ) {
-            Ok(v) => v,
+            Ok(Some(v)) => v,
+            Ok(None) => return Ok(()),
             Err(e) => {
                 println!(
                     "{}",
@@ -596,7 +606,7 @@ impl S02GenerateWallet {
         opts: &NodeOpts,
         json_logger: &JsonLogger,
     ) -> Result<(), ErrorDetection> {
-        fn read_line_capped(prompt: &str, cap: usize) -> Result<String, ErrorDetection> {
+        fn read_line_capped(prompt: &str, cap: usize) -> Result<Option<String>, ErrorDetection> {
             use std::io::{self, Write};
 
             print!("{prompt}");
@@ -607,13 +617,18 @@ impl S02GenerateWallet {
             })?;
 
             let mut s = String::new();
-            io::stdin()
-                .read_line(&mut s)
-                .map_err(|e| ErrorDetection::IoError {
-                    message: format!("Failed to read input: {}", e),
-                    code: e.raw_os_error(),
-                    source: Some(Box::new(e)),
-                })?;
+            let bytes_read =
+                io::stdin()
+                    .read_line(&mut s)
+                    .map_err(|e| ErrorDetection::IoError {
+                        message: format!("Failed to read input: {}", e),
+                        code: e.raw_os_error(),
+                        source: Some(Box::new(e)),
+                    })?;
+
+            if bytes_read == 0 {
+                return Ok(None);
+            }
 
             if s.len() > cap {
                 return Err(ErrorDetection::ValidationError {
@@ -622,7 +637,7 @@ impl S02GenerateWallet {
                 });
             }
 
-            Ok(s.trim().to_string())
+            Ok(Some(s.trim().to_string()))
         }
 
         println!("{}", "🔹 Wallet Generation".cyan());
@@ -633,7 +648,8 @@ impl S02GenerateWallet {
                 "💳 Do you want to generate a new wallet, private receive address, or wallet QR code? (yes/no): ",
                 GlobalConfiguration::MAX_YN_INPUT_LEN,
             ) {
-                Ok(v) => v,
+                Ok(Some(v)) => v,
+                Ok(None) => return Ok(()),
                 Err(e) => {
                     println!("{}", format!("❌ {}", e).red());
                     json_logger
@@ -670,7 +686,8 @@ impl S02GenerateWallet {
                 "Enter choice (1-5): ",
                 GlobalConfiguration::MAX_MODE_INPUT_LEN,
             ) {
-                Ok(v) => v,
+                Ok(Some(v)) => v,
+                Ok(None) => return Ok(()),
                 Err(e) => {
                     println!("{}", format!("❌ {}", e).red());
                     json_logger
@@ -692,7 +709,8 @@ impl S02GenerateWallet {
                             "🔢 How many wallets do you want to generate? (2-10): ",
                             GlobalConfiguration::MAX_BATCH_INPUT_LEN,
                         ) {
-                            Ok(v) => v,
+                            Ok(Some(v)) => v,
+                            Ok(None) => return Ok(()),
                             Err(e) => {
                                 println!("{}", format!("❌ {}", e).red());
                                 json_logger
@@ -724,7 +742,8 @@ impl S02GenerateWallet {
                             &format!("🔁 {} wallets will be generated. Proceed? (yes/no): ", n),
                             GlobalConfiguration::MAX_YN_INPUT_LEN,
                         ) {
-                            Ok(v) => v,
+                            Ok(Some(v)) => v,
+                            Ok(None) => return Ok(()),
                             Err(e) => {
                                 println!("{}", format!("❌ {}", e).red());
                                 json_logger
@@ -774,7 +793,8 @@ impl S02GenerateWallet {
     Proceed? (yes/no): ",
                 GlobalConfiguration::MAX_YN_INPUT_LEN,
             ) {
-                Ok(v) => v,
+                Ok(Some(v)) => v,
+                Ok(None) => return Ok(()),
                 Err(e) => {
                     println!("{}", format!("❌ {}", e).red());
                     json_logger

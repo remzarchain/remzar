@@ -83,6 +83,12 @@ fn sample_tx(kind: &str, amount: Option<u64>) -> AuditTransaction {
         sender: Some("sender-wallet".to_owned()),
         receiver: Some("receiver-wallet".to_owned()),
         amount,
+        public_key: None,
+        signature: None,
+        authorization_version: None,
+        genesis_hash: None,
+        sequence: None,
+        timestamp: None,
     }
 }
 
@@ -486,6 +492,12 @@ fn s17_34_export_json_handles_unicode_transaction_fields() -> TestResult {
         sender: Some("送信者".to_owned()),
         receiver: Some("受信者".to_owned()),
         amount: None,
+        public_key: None,
+        signature: None,
+        authorization_version: None,
+        genesis_hash: None,
+        sequence: None,
+        timestamp: None,
     };
     let report = AuditReport {
         blocks: vec![sample_block_with_transaction(1, 1_700_000_010, tx)],

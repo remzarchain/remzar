@@ -1,9 +1,12 @@
 #![cfg(test)]
 #![deny(unsafe_code)]
 
+use fips204::ml_dsa_65;
+use fips204::traits::SerDes;
 use libp2p::{
     Multiaddr, PeerId, gossipsub::IdentTopic, identity, multiaddr::Protocol, swarm::Swarm,
 };
+use remzar::utility::helper::derive_wallet_id_from_pubkey_bytes;
 use remzar::{
     blockchain::{
         transaction_001_tx::Transaction, transaction_002_tx_register::RegisterNodeTx,
@@ -32,10 +35,6 @@ fn fmt_err<E: std::fmt::Debug>(err: E) -> String {
 
 fn wallet(ch: char) -> String {
     format!("r{}", ch.to_string().repeat(128))
-}
-
-fn sender_wallet() -> String {
-    wallet('1')
 }
 
 fn receiver_wallet() -> String {
@@ -67,7 +66,9 @@ fn memory_addr(id: u64) -> Multiaddr {
 }
 
 fn tx(amount: u64) -> TestResult<Transaction> {
-    Transaction::new(sender_wallet(), receiver_wallet(), amount).map_err(fmt_err)
+    let (public_key, signing_key) = ml_dsa_65::try_keygen().map_err(fmt_err)?;
+    let sender = derive_wallet_id_from_pubkey_bytes(&public_key.into_bytes());
+    Transaction::new(sender, receiver_wallet(), amount, 0, &signing_key).map_err(fmt_err)
 }
 
 fn register_tx() -> TestResult<RegisterNodeTx> {

@@ -152,30 +152,8 @@ mod commandline {
 
 mod utility {
     pub mod alpha_001_global_configuration {
-        pub struct GlobalConfiguration;
-
-        impl GlobalConfiguration {
-            pub const BLOCK_CREATION_INTERVAL_SECS: u64 = 30;
-            pub const GENESIS_VALIDATOR: &'static str = "r72656d7a6172626c6f636b636861696e6279726f6e616c6464656c616d6f7474656c61756e636865646a756e65323632303236746f323230306d61696e6e6574";
-
-            // Required by the real src/utility/time_policy.rs.
-            pub const SLOT_GATE_DRIFT_SECS: u64 = 2;
-            pub const MAX_FUTURE_SKEW_SECS: u64 = 2 * 60 * 60;
-            pub const HEARTBEAT_TX_INTERVAL_SECS: u64 = 300;
-            pub const CANONICAL_RENEW_INTERVAL_BLOCKS: u64 = 10;
-            pub const DEAD_PEER_EVICTION_SECS: u64 = 60;
-            pub const HEARTBEAT_GRACE_SECS: u64 = 0;
-
-            pub const MAX_BLOCK_SIZE: u64 = 2 * 1024 * 1024;
-            pub const MIN_BLOCK_SIZE: u64 = 64;
-            pub const MAX_TXS_PER_BLOCK: u64 = 7_500;
-            pub const BLOCK_OVERHEAD_RESERVE: usize = 16 * 1024;
-            pub const MAX_BLOCK_REWARD: u64 = 5_000_000_000;
-
-            pub const BLOCKMINT_DATA_COLUMN_NAME: &'static str = "blockmint_data";
-            pub const TRANSACTION_BATCH_COLUMN_NAME: &'static str = "transaction_batch";
-            pub const GLOBAL_COLUMN_NAME: &'static str = "global";
-        }
+        // Keep harness limits and timing tied to the production configuration.
+        include!("../../src/utility/alpha_001_global_configuration.rs");
     }
 
     pub mod alpha_002_error_detection_system {
@@ -247,6 +225,7 @@ mod utility {
     }
 
     pub mod helper {
+        pub const UNIT_DIVISOR: u64 = 100_000_000;
         use crate::utility::alpha_002_error_detection_system::ErrorDetection;
 
         pub const REMZAR_WALLET_LEN: usize = 129;
@@ -478,120 +457,7 @@ mod consensus {
     }
 
     pub mod por_005_time_management {
-        use crate::utility::alpha_002_error_detection_system::ErrorDetection;
-        use crate::utility::time_policy::TimePolicy;
-        use std::time::Duration;
-
-        #[derive(Debug, Clone)]
-        pub struct TimeConfig {
-            genesis_time_unix: u64,
-            block_interval_secs: u64,
-            failover_window_secs: u64,
-            proposal_deadline_secs: u64,
-        }
-
-        impl TimeConfig {
-            pub fn from_genesis_ts(genesis_time_unix: u64) -> Self {
-                Self {
-                    genesis_time_unix: genesis_time_unix.max(946_684_800),
-                    block_interval_secs: 30,
-                    failover_window_secs: 7,
-                    proposal_deadline_secs: 24,
-                }
-            }
-        }
-
-        #[derive(Debug, Clone)]
-        pub struct TimeManager {
-            cfg: TimeConfig,
-        }
-
-        impl TimeManager {
-            pub fn new(cfg: TimeConfig) -> Self {
-                Self { cfg }
-            }
-
-            pub fn now_unix() -> u64 {
-                946_684_800 + 300
-            }
-
-            pub fn current_slot(&self, now: u64) -> u64 {
-                now.saturating_sub(self.cfg.genesis_time_unix)
-                    / self.cfg.block_interval_secs.max(1)
-            }
-
-            pub fn current_slot_checked(&self, now: u64) -> Result<u64, ErrorDetection> {
-                TimePolicy::validate_unix_secs_structural("fuzz_current_slot_now", now)?;
-
-                if now < self.cfg.genesis_time_unix {
-                    return Err(ErrorDetection::ValidationError {
-                        message: format!(
-                            "timestamp before genesis in fuzz TimeManager: now={} genesis={}",
-                            now, self.cfg.genesis_time_unix
-                        ),
-                        tx_id: None,
-                    });
-                }
-
-                Ok(self.current_slot(now))
-            }
-
-            pub fn slot_start_unix(&self, slot: u64) -> u64 {
-                self.cfg.genesis_time_unix.saturating_add(
-                    slot.saturating_mul(self.cfg.block_interval_secs.max(1)),
-                )
-            }
-
-            pub fn slot_start_unix_checked(&self, slot: u64) -> Result<u64, ErrorDetection> {
-                let start = self.slot_start_unix(slot);
-                TimePolicy::validate_unix_secs_structural("fuzz_slot_start", start)?;
-                Ok(start)
-            }
-
-            pub fn secs_into_slot_checked(
-                &self,
-                slot: u64,
-                now: u64,
-            ) -> Result<u64, ErrorDetection> {
-                TimePolicy::validate_unix_secs_structural("fuzz_secs_into_slot_now", now)?;
-                let start = self.slot_start_unix_checked(slot)?;
-
-                if now < start {
-                    return Ok(0);
-                }
-
-                Ok(now.saturating_sub(start))
-            }
-
-            pub fn block_interval(&self) -> Duration {
-                Duration::from_secs(self.cfg.block_interval_secs.max(1))
-            }
-
-            pub fn block_interval_secs(&self) -> u64 {
-                self.cfg.block_interval_secs.max(1)
-            }
-
-            pub fn failover_window_secs(&self) -> u64 {
-                self.cfg.failover_window_secs.max(1)
-            }
-
-            pub fn proposal_deadline_secs(&self) -> u64 {
-                self.cfg.proposal_deadline_secs.max(1)
-            }
-
-            pub fn failover_max_rounds(&self) -> u64 {
-                self.proposal_deadline_secs()
-                    .div_euclid(self.failover_window_secs())
-                    .max(1)
-            }
-
-            pub fn round_in_slot(&self, slot: u64, now: u64) -> u64 {
-                let slot_start = self.slot_start_unix(slot);
-                let elapsed = now.saturating_sub(slot_start);
-                let raw_round = elapsed.div_euclid(self.failover_window_secs());
-                raw_round.min(self.failover_max_rounds().saturating_sub(1))
-            }
-        }
+        pub use crate::real_time_management::*;
     }
 
     pub mod por_006_committee_eligibility {
@@ -1310,6 +1176,32 @@ mod runtime {
 // ─────────────────────────────────────────────────────────────────────────────
 
 mod blockchain {
+    pub mod validatorstate { pub use super::blockchain_001_builder::ValidatorState; }
+    pub mod genesis_002_file {
+        use crate::utility::alpha_002_error_detection_system::ErrorDetection;
+        pub struct GenesisBlock { pub timestamp: u64 }
+        pub struct GenesisFile { pub genesis_block: GenesisBlock }
+        impl GenesisFile {
+            pub fn from_json_file(path: &str) -> Result<Self, ErrorDetection> {
+                // Narrow fixture grammar; never silently substitute a timestamp
+                // when input is malformed. This does not model genesis signatures.
+                let bad = || ErrorDetection::SerializationError {
+                    details: "invalid fuzz genesis timestamp fixture".into(),
+                };
+                let text = std::fs::read_to_string(path).map_err(|_| bad())?;
+                let digits = text.trim()
+                    .strip_prefix("{\"genesis_block\":{\"timestamp\":")
+                    .and_then(|s| s.strip_suffix("}}"))
+                    .ok_or_else(bad)?;
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(bad());
+                }
+                let timestamp = digits.parse::<u64>().map_err(|_| bad())?;
+                Ok(Self { genesis_block: GenesisBlock { timestamp } })
+            }
+        }
+    }
+
     pub mod transaction_001_tx {
         #[derive(Debug, Clone, PartialEq, Eq)]
         pub struct Transaction {
@@ -1449,7 +1341,7 @@ mod blockchain {
 
                 Self {
                     index,
-                    timestamp: 946_684_800 + index.saturating_mul(30),
+                    timestamp: 946_684_800 + index.saturating_mul(crate::utility::alpha_001_global_configuration::GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS),
                     previous_hash,
                     merkle_root,
                     guardian_signature: vec![0u8; ml_dsa_65::SIG_LEN],
@@ -1698,16 +1590,66 @@ mod blockchain {
 
         #[derive(Debug, Clone)]
         pub struct ValidatorState {
+            db: Arc<RockDBManager>,
+            verified_tip: Option<(u64, [u8; 64])>,
             multi_seen: bool,
             rebuild_ok: bool,
+            records: std::collections::BTreeMap<String, ValidatorMeta>,
         }
 
+        #[derive(Debug, Clone)]
+        pub struct ValidatorMeta {
+            pub join_height: u64,
+            pub last_renew_height: u64,
+            pub exit_height: Option<u64>,
+        }
         impl ValidatorState {
-            pub fn new() -> Self {
+            pub fn load_state(_db: RockDBManager) -> Result<Self, ErrorDetection> {
+                // This isolated DB fixture has no persisted validator map.
+                Err(ErrorDetection::NotFound { resource: "validator state".into() })
+            }
+            pub fn len(&self) -> usize { self.records.len() }
+            pub fn meta_for(&self, wallet: &str) -> Option<ValidatorMeta> {
+                let wallet = crate::utility::helper::canon_wallet_id_checked(wallet).ok()?;
+                self.records.get(&wallet).cloned()
+            }
+            pub fn registration_due_at(&self, wallet: &str, height: u64) -> Result<bool, ErrorDetection> {
+                use crate::utility::alpha_001_global_configuration::GlobalConfiguration as G;
+                let wallet = crate::utility::helper::canon_wallet_id_checked(wallet)?;
+                let interval = G::CANONICAL_RENEW_INTERVAL_BLOCKS.min((G::CANONICAL_LEASE_BLOCKS / 2).max(1));
+                Ok(self.records.get(&wallet).is_none_or(|m|
+                    height.saturating_sub(m.last_renew_height) >= interval
+                    || m.exit_height.is_some_and(|exit| height >= exit)))
+            }
+            pub fn proposable_at(&self, height: u64, delay: u64) -> Vec<String> {
+                use crate::utility::alpha_001_global_configuration::GlobalConfiguration as G;
+                self.records.iter().filter(|(_, m)|
+                    m.join_height <= height
+                    && (m.join_height == 0 || height >= m.join_height.saturating_add(delay))
+                    && m.exit_height.is_none_or(|exit| height < exit)
+                    && height <= m.last_renew_height.saturating_add(G::CANONICAL_LEASE_BLOCKS)
+                ).map(|(wallet, _)| wallet.clone()).collect()
+            }
+
+            pub fn new(db: Arc<RockDBManager>) -> Self {
                 Self {
+                    db,
+                    verified_tip: None,
                     multi_seen: false,
                     rebuild_ok: true,
+                    records: std::collections::BTreeMap::new(),
                 }
+            }
+
+            fn current_tip(&self) -> Result<Option<(u64, [u8; 64])>, ErrorDetection> {
+                let height = self.db.get_tip_height()?;
+                Ok(self.db.get_block_by_index(height)?
+                    .filter(|block| block.metadata.index == height)
+                    .map(|block| (height, block.block_hash)))
+            }
+
+            pub fn is_verified_at_current_tip(&self) -> Result<bool, ErrorDetection> {
+                Ok(self.verified_tip.is_some() && self.verified_tip == self.current_tip()?)
             }
 
             pub fn rebuild_from_chain(
@@ -1715,6 +1657,7 @@ mod blockchain {
                 _chain: Option<&AccountModelTree>,
             ) -> Result<(), ErrorDetection> {
                 if self.rebuild_ok {
+                    self.verified_tip = self.current_tip()?;
                     Ok(())
                 } else {
                     Err(ErrorDetection::ValidationError {
@@ -1730,9 +1673,18 @@ mod blockchain {
 
             pub fn apply_block(
                 &mut self,
-                _block: &Block,
-                _batch: &TransactionBatch,
+                block: &Block,
+                batch: &TransactionBatch,
             ) -> Result<(), ErrorDetection> {
+                self.verified_tip = None;
+                for kind in &batch.transactions {
+                    if let crate::blockchain::transaction_004_tx_kind::TxKind::RegisterNode(tx) = kind {
+                        let wallet = crate::utility::helper::canon_wallet_id_checked(tx.wallet_str())?;
+                        self.records.entry(wallet).and_modify(|m| m.last_renew_height = block.metadata.index)
+                            .or_insert(ValidatorMeta { join_height: block.metadata.index, last_renew_height: block.metadata.index, exit_height: None });
+                    }
+                }
+                self.multi_seen |= self.records.len() > 1;
                 Ok(())
             }
         }
@@ -1741,8 +1693,10 @@ mod blockchain {
         pub struct ConsensusFacade {
             eligibility: CommitteeEligibility,
             pending: Option<PorPuzzleProof>,
+            outbound: Option<PorPuzzleProof>,
             runtime_tip: Option<(u64, [u8; 64])>,
             rebuilt_at_tip: Option<u64>,
+            local_wallet: String,
         }
 
         impl ConsensusFacade {
@@ -1750,11 +1704,19 @@ mod blockchain {
                 Self {
                     eligibility: CommitteeEligibility::new(),
                     pending: None,
+                    outbound: None,
                     runtime_tip: None,
                     rebuilt_at_tip: None,
+                    local_wallet: String::new(),
                 }
             }
 
+            pub fn local_mint_stage(&self, height: u64, prev_hash: [u8; 64]) -> crate::real_time_management::LocalMintStage {
+                if self.pending.as_ref().is_some_and(|p| p.height == height
+                    && p.prev_block_hash == prev_hash && p.validator.eq_ignore_ascii_case(&self.local_wallet)) {
+                    crate::real_time_management::LocalMintStage::PuzzleStaged
+                } else { crate::real_time_management::LocalMintStage::NeedsPuzzle }
+            }
             pub fn committee_eligibility_mut(&mut self) -> &mut CommitteeEligibility {
                 &mut self.eligibility
             }
@@ -1785,10 +1747,25 @@ mod blockchain {
             }
 
             pub fn take_pending_puzzle_proof(&mut self) -> Option<PorPuzzleProof> {
+                self.outbound.take()
+            }
+
+            pub fn clear_pending_puzzle_proof(&mut self) -> Option<PorPuzzleProof> {
+                self.outbound = None;
                 self.pending.take()
             }
 
+            pub fn retry_puzzle_proof_gossip(&mut self, proof: PorPuzzleProof) {
+                if self.pending.as_ref().is_some_and(|staged|
+                    staged.height == proof.height && staged.prev_block_hash == proof.prev_block_hash
+                    && staged.validator.eq_ignore_ascii_case(&proof.validator) && staged.output == proof.output)
+                {
+                    self.outbound = Some(proof);
+                }
+            }
+
             pub fn set_pending_puzzle_proof(&mut self, proof: Option<PorPuzzleProof>) {
+                self.outbound = proof.clone();
                 self.pending = proof;
             }
 
@@ -1860,11 +1837,13 @@ mod blockchain {
                 _tm: Arc<TimeManager>,
                 _signing_key: Arc<ml_dsa_65::PrivateKey>,
             ) -> Result<Self, ErrorDetection> {
+                let mut consensus = ConsensusFacade::new();
+                consensus.local_wallet = local_wallet.clone();
                 Ok(Self {
+                    validator_state: ValidatorState::new(Arc::clone(&db)),
                     db,
                     local_wallet,
-                    validator_state: ValidatorState::new(),
-                    consensus: ConsensusFacade::new(),
+                    consensus,
                     can_create_block: false,
                 })
             }
@@ -1880,6 +1859,8 @@ mod blockchain {
             pub fn consensus_mut(&mut self) -> &mut ConsensusFacade {
                 &mut self.consensus
             }
+
+            pub fn validator_state(&self) -> &ValidatorState { &self.validator_state }
 
             pub fn validator_state_mut(&mut self) -> &mut ValidatorState {
                 &mut self.validator_state
@@ -2186,7 +2167,12 @@ fn make_engine(data: &[u8]) -> (OrchestrationEngine, Arc<RockDBManager>, Arc<Mem
     )));
 
     let signing_key = Arc::new(make_signing_key(data));
-    let tm = Arc::new(TimeManager::new(TimeConfig::from_genesis_ts(946_684_800)));
+    // Cover on-time and late attempts with the real stage-aware timing policy.
+    let now = utility::time_policy::TimePolicy::now_unix_secs_runtime().expect("runtime clock");
+    let slot_secs = utility::alpha_001_global_configuration::GlobalConfiguration::BLOCK_CREATION_INTERVAL_SECS;
+    let elapsed = u64::from(byte_at(data, 131, 0)) % slot_secs;
+    let genesis = now.checked_sub(tip * slot_secs + elapsed).expect("fixture genesis");
+    let tm = Arc::new(TimeManager::new_checked(TimeConfig::from_genesis_ts(genesis)).expect("valid fixture clock"));
     let reorg_manager = ReorgManager::mainnet_default(Arc::clone(&db));
 
     let engine = OrchestrationEngine::new(OrchestrationEngineArgs {
@@ -2379,3 +2365,5 @@ fn exercise_engine(data: &[u8]) {
 fuzz_target!(|data: &[u8]| {
     exercise_engine(data);
 });
+#[path = "../../src/consensus/por_005_time_management.rs"]
+mod real_time_management;
